@@ -4,11 +4,12 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from english_pipeline import memory_query
 from english_pipeline.errors import ValidationError
 from english_pipeline.memory_query import query_memory_context
-from english_pipeline.memory_store import build_memory_projection
+from english_pipeline.memory_store import build_memory_projection, source_dependents
 from english_pipeline.personal_summary import query_personal_summary
-from english_pipeline.util import canonical_bytes
+from english_pipeline.util import canonical_bytes, file_sha256
 from tests.english_pipeline.test_memory_store import MemoryFixture
 
 
@@ -49,6 +50,33 @@ class MemoryQueryTests(MemoryFixture):
         self.assertNotIn("teaching_hint", second["matched"][0])
         self.assertLessEqual(len(canonical_bytes(first)), 3000)
         self.assertLessEqual(len(canonical_bytes(second)), 3000)
+
+    def test_review_history_pages_oversized_points_with_same_generation_and_source_refs(self):
+        from english_pipeline.review_history import history_page
+        self.record["episodes"] = [
+            {**self.record["episodes"][0], "episode_id": f"E-{i:02}", "first_attempt": "较长的真实观察" * 75}
+            for i in range(16)
+        ]
+        self.build()
+        first = history_page(self.repo, self.state, limit=1)
+        detail = first["incomplete"][0]["continuation"]
+        args = dict(generation=detail["generation"], point_key=detail["point_key"], limit=6)
+        found = []
+        offset = 0
+        while offset is not None:
+            page = history_page(self.repo, self.state, offset=offset, **args)
+            point = page["points"][0]
+            found.extend(e["episode_id"] for e in point["episodes"])
+            self.assertEqual(point["sources"][0]["sha256"], file_sha256(self.source))
+            self.assertFalse(page["incomplete"])
+            offset = page["next_offset"]
+        self.assertEqual(found, sorted(e["episode_id"] for e in self.record["episodes"]))
+        with self.assertRaisesRegex(ValidationError, "preceding page"):
+            history_page(self.repo, self.state, offset=1)
+        self.publish({**self.record, "teaching_hint": "更新的提示"})
+        build_memory_projection(self.repo, self.state)
+        with self.assertRaisesRegex(ValidationError, "generation changed"):
+            history_page(self.repo, self.state, offset=1, **args)
 
     def test_distinct_query_terms_beat_repeating_one_rare_term(self):
         self.record["teaching_hint"] = "alpha beta gamma 的不同证据。"
@@ -91,6 +119,20 @@ class MemoryQueryTests(MemoryFixture):
         self.assertNotIn("本次独立识别", json.dumps(old, ensure_ascii=False))
         self.assertEqual(self.query(keys=[self.record["key"]], as_of="2026-08-01")["status"], "no_evidence")
 
+    def test_separately_received_earlier_batch_cannot_publish_its_own_hint_as_current(self):
+        new = copy.deepcopy(self.record)
+        new["episodes"][0].update(episode_id="corrected",study_date="2026-11-01")
+        new.update(latest_episode_id="corrected",teaching_hint="订正后核对代词所指的对象。")
+        self.publish(new)
+        backfill = {**self.record,"latest_episode_id":"E-OLD","teaching_hint":"早期归因。"}
+        self.publish(backfill)
+        build_memory_projection(self.repo,self.state)
+        point, = self.query(keys=[new["key"]])["matched"]
+        self.assertEqual((point["latest_observation"]["episode_id"],point["teaching_hint"]),
+                         ("corrected",new["teaching_hint"]))
+        history, = self.query(keys=[new["key"]],view="history")["matched"]
+        self.assertEqual({e["episode_id"] for e in history["episodes"]},{"corrected","E-OLD"})
+
     def test_cross_article_scope_returns_only_bound_observations(self):
         later = copy.deepcopy(self.record["episodes"][0])
         later.update(episode_id="E-B", study_date="2026-10-01", source_id="ARTICLE-B", unit_id="S09", first_attempt="另一篇的真实首答")
@@ -107,6 +149,134 @@ class MemoryQueryTests(MemoryFixture):
         self.assertNotIn("contrasts", repeated["matched"][0])
         self.assertEqual(self.query(query="同位语", source_id="OTHER")["status"], "not_found")
         self.assertEqual(self.query(keys=[self.record["key"]], source_id="OTHER")["status"], "no_evidence")
+
+    def test_diagram_prefers_exact_unit_and_labels_legacy_article_observations(self):
+        exact = self.record["episodes"][0]
+        container = {**exact, "episode_id": "WHOLE", "unit_id": "ARTICLE-A", "study_date": "2026-09-03"}
+        sibling = {**exact, "episode_id": "SIBLING", "unit_id": "S09", "study_date": "2026-09-04"}
+        question = {**container, "episode_id": "QUESTION", "question_id": "Q22", "study_date": "2026-09-05"}
+        self.record["episodes"].extend([container, sibling, question])
+        self.build()
+        base = {"keys": [self.record["key"]], "source_id": "ARTICLE-A"}
+        no_match = self.query(**base, unit_id="S24")
+        self.assertEqual(no_match["status"], "no_evidence")
+        for unit_id, identity, scope in (("S01", "E-OLD", "exact_unit"), ("S24", "WHOLE", "same_article")):
+            with self.subTest(unit_id=unit_id):
+                result = self.query(**base, unit_id=unit_id, diagram=True, article_container_id="ARTICLE-A")
+                point, = result["matched"]
+                self.assertEqual(point["latest_observation"]["episode_id"], identity)
+                self.assertEqual(point["scope_match"], scope)
+                self.assertNotIn("teaching_hint", point)
+        with self.assertRaises(ValidationError):
+            self.query(**base, unit_id="S24", question_id="Q22", diagram=True, article_container_id="ARTICLE-A")
+        with self.assertRaises(ValidationError):
+            self.query(**base, diagram=True, unlocked_question_ids=["Q22"])
+
+    def test_answer_free_question_observations_still_require_the_requested_question(self):
+        first = self.record["episodes"][0]
+        first["question_id"] = "Q21"
+        sibling = {**first, "episode_id": "SIBLING", "question_id": "Q22", "study_date": "2026-10-01"}
+        other = {**first, "episode_id": "OTHER-ARTICLE", "source_id": "ARTICLE-B", "study_date": "2026-10-02"}
+        self.record["episodes"].extend([sibling, other])
+        self.build()
+        request = {"keys": [self.record["key"]], "question_id": "Q21"}
+        result = self.query(**request, source_id="ARTICLE-A")
+        observation = result["matched"][0]
+        self.assertEqual(observation["latest_observation"]["episode_id"], "E-OLD")
+        self.assertNotIn("teaching_hint", observation)
+        self.assertFalse(self.query(**request)["matched"])
+        self.assertFalse(self.query(keys=request["keys"], source_id="ARTICLE-A", question_id="Q23")["matched"])
+
+    def test_alias_requires_the_captured_article_version_and_never_unlocks_a_range(self):
+        from english_pipeline.sources import resolve_article_source
+        article = self.source.relative_to(self.repo).as_posix()
+        self.source.write_text("# Synthetic passage\nreference_id: EXAM-READING-2014-T2\n\nOnly when the condition holds.\n")
+        raw = self.repo / "raw/articles/exam-reading-corpus/2014/text-2.json"
+        raw.parent.mkdir(parents=True)
+        document = {"schema": "exam_reading_practice_safe_v1", "visibility": "practice_safe",
+                    "article_path": article, "reference_id": "EXAM-READING-2014-T2",
+                    "source_id": "CANONICAL-T2", "passage_paragraphs": ["Only when the condition holds."],
+                    "questions": []}
+        raw.write_text(json.dumps(document))
+        binding = resolve_article_source(self.repo, article)
+        episode = self.record["episodes"][0]
+        episode.update(source_id=binding["reference_id"], source_hash=binding["source_hash"],
+                       question_id="Q26", unit_id="Q26-Q30-FULL-REVIEW")
+        from english_pipeline.util import file_sha256
+        episode["evidence"][0]["sha256"] = file_sha256(self.source)
+        self.build()
+        request = {"keys": [self.record["key"]], "source_id": binding["source_id"]}
+        self.assertEqual(self.query(**request)["matched"][0]["latest_observation"]["episode_id"], "E-OLD")
+        self.assertFalse(self.query(**request, question_id="Q26")["matched"])
+
+        document["passage_paragraphs"] = ["Only when the revised condition holds."]
+        raw.write_text(json.dumps(document))
+        rebuilt = build_memory_projection(self.repo, self.state, keys=[])
+        self.assertEqual(rebuilt["updated_keys"], [self.record["key"]])
+        self.assertFalse(self.query(**request)["matched"])
+        self.assertTrue(self.query(keys=request["keys"], source_id=binding["reference_id"])["matched"])
+
+    def test_claims_require_all_observations_in_the_returned_context(self):
+        second = {**self.record["episodes"][0], "episode_id": "NEW", "study_date": "2026-10-01"}
+        second["first_attempt"] = "A fully retained observation. " * 20
+        self.record["episodes"].append(second)
+        self.build()
+        claim = {"claim_id": "two-observations", "point_key": self.record["key"],
+                 "content": "本判断需要两次真实观察。", "basis": "inference", "status": "candidate",
+                 "evidence_episode_ids": ["E-OLD", "NEW"]}
+        (self.state / "memory/claims.json").write_text(json.dumps({"claims": {"two-observations": claim}}))
+        result = self.query(keys=[self.record["key"]])
+        point = result["matched"][0]
+        self.assertEqual(point["latest_observation"]["episode_id"], "NEW")
+        self.assertEqual(point["claims"], [])
+        self.assertEqual(point["dependent_items_omitted"], 1)
+        result = self.query(keys=[self.record["key"]], view="history", max_bytes=4096)
+        self.assertEqual(result["matched"][0]["claims"][0]["claim_id"], claim["claim_id"])
+        result = self.query(keys=[self.record["key"]], view="history", max_bytes=2800)
+        self.assertEqual(len(result["matched"][0]["episodes"]), 1)
+        self.assertEqual(result["matched"][0]["claims"], [])
+
+    def test_replay_checks_both_occurrence_and_ready_time_without_falling_back(self):
+        publication = "EN-MEMORY-" + "A" * 24
+        with patch("english_pipeline.memory_store.utc_now", return_value="2026-09-02T10:00:00Z"):
+            snapshot = self.build()
+        receipts = self.state / "memory/publications"
+        receipts.mkdir()
+        path = receipts / f"{publication}.json"
+        receipt = {"publication_id": publication, "status": "ready", "pending_component": None,
+                   "ready_at": "2026-09-03T10:00:00Z", "memory_generation": snapshot["generation"],
+                   "summary_index_sha256": snapshot["summary_index_sha256"]}
+        path.write_text(json.dumps(receipt))
+        late_import = {**self.record["episodes"][0], "episode_id": "LATE-IMPORT", "study_date": "2026-08-30"}
+        self.record["episodes"].append(late_import)
+        self.build()
+        kwargs = {"keys": [self.record["key"]], "view": "history", "as_of": "2026-09-10"}
+
+        retrospective = self.query(**kwargs)
+        self.assertIn("LATE-IMPORT", [e["episode_id"] for e in retrospective["matched"][0]["episodes"]])
+        pinned = self.query(**kwargs, known_publication=publication)
+        self.assertEqual(pinned["generation"], snapshot["generation"])
+        self.assertEqual(pinned["coverage"]["publication_ready_at"], receipt["ready_at"])
+        self.assertEqual([e["episode_id"] for e in pinned["matched"][0]["episodes"]], ["E-OLD"])
+        kwargs["as_of"] = "2026-09-02"
+        early = self.query(**kwargs, known_publication=publication)
+        self.assertEqual(early["status"], "unavailable")
+        self.assertFalse(early["matched"])
+        kwargs["as_of"] = "2026-09-10"
+        receipt.pop("ready_at")
+        path.write_text(json.dumps(receipt))
+        self.assertFalse(self.query(**kwargs, known_publication=publication)["matched"])
+        receipt["ready_at"] = "2026-09-03T10:00:00Z"
+        path.write_text(json.dumps(receipt))
+        self.lifecycle(invalidated_episode_ids=["E-OLD"])
+        self.assertFalse(self.query(**kwargs, known_publication=publication)["matched"])
+        self.lifecycle()
+        database = Path(snapshot["database_path"])
+        with database.open("ab") as stream:
+            stream.write(b"unexpected data")
+        damaged = self.query(**kwargs, known_publication=publication)
+        self.assertEqual(damaged["unavailable"], [{"reason": "historical_generation_unavailable"}])
+        self.assertFalse(damaged["matched"])
 
     def test_protected_never_retrieved_by_natural_or_external_candidates(self):
         self.record["visibility"] = "protected"
@@ -211,6 +381,63 @@ class MemoryQueryTests(MemoryFixture):
         self.assertEqual([c["claim_id"] for c in result["matched"][0]["claims"]], ["good"])
         self.assertEqual(result["matched"][0]["claims"][0]["status"], "candidate")
 
+    def test_claims_load_once_per_request_only_for_eligible_points(self):
+        records = []
+        for i in range(8):
+            key = f"word:w{i}"
+            self.raw_publish({
+                "key": key, "visibility": "answer_free", "teaching_hint": "句义",
+                "episodes": [{"episode_id": f"E{i}", "study_date": "2026-09-01",
+                              "correction": "辨义", "evidence": [{"path": "articles/record.md",
+                              "sha256": self.record["episodes"][0]["evidence"][0]["sha256"], "locator": "lines/1-2"}]}],
+            })
+            records.append(key)
+        build_memory_projection(self.repo, self.state)
+        path = (self.state / "memory/claims.json").resolve()
+
+        def save(text):
+            claims = {
+                str(i): {"claim_id": str(i), "point_key": key, "status": "confirmed", "content": text,
+                         "evidence_episode_ids": [f"E{i}"]}
+                for i, key in enumerate(records)
+            }
+            path.write_bytes(canonical_bytes({"claims": claims}))
+
+        save("old")
+        for size in (1, 3, 8):
+            with self.subTest(size=size), patch.object(memory_query, "load_json", wraps=memory_query.load_json) as read:
+                result = self.query(keys=records[:size], max_bytes=6144)
+                reads = [call for call in read.call_args_list if call.args == (path,)]
+                self.assertEqual(len(reads), 1)
+                self.assertEqual(result["coverage"]["points_in_scope"], size)
+                returned = len(result["matched"])
+                if size == 8:
+                    self.assertEqual(result["status"], "partial")
+                    self.assertTrue(result["coverage"]["budget_limited"])
+                else:
+                    self.assertEqual(returned, size)
+                self.assertGreater(returned, 0)
+                self.assertEqual([p["claims"][0]["claim_id"] for p in result["matched"]], [str(i) for i in range(returned)])
+                self.assertLessEqual(len(canonical_bytes(result)), 6144)
+
+        with patch.object(memory_query, "load_json", wraps=memory_query.load_json) as read:
+            self.assertFalse(self.query(keys=["word:unknown"])["matched"])
+            self.assertFalse(self.query(keys=records[:1], source_id="OTHER-ARTICLE")["matched"])
+            self.assertFalse(any(call.args == (path,) for call in read.call_args_list))
+
+        original = memory_query._claims
+
+        def replace_after_read(*args, **kwargs):
+            if args[1] == records[0]:
+                save("new")
+            return original(*args, **kwargs)
+
+        with patch.object(memory_query, "_claims", side_effect=replace_after_read):
+            raced = self.query(keys=records[:3])
+        self.assertEqual(raced["matched"], [])
+        self.assertEqual(raced["pending"], [{"reason": "memory_state_changed_during_query"}])
+        self.assertEqual(self.query(keys=records[:1])["matched"][0]["claims"][0]["content"], "new")
+
     def test_whole_envelope_budget_and_complete_observations(self):
         self.record["episodes"][0]["later_observation"] = "提示后复述；尚未独立验证。" * 80
         self.build()
@@ -230,6 +457,90 @@ class MemoryQueryTests(MemoryFixture):
         self.assertFalse((self.state / "memory").exists())
         self.assertEqual(before, {p: p.read_bytes() for p in self.repo.rglob("*") if p.is_file()})
 
+    def test_legacy_fallback_discards_observations_if_retracted_during_read(self):
+        from english_pipeline import memory_query
+
+        self.publish()
+        key = self.record["key"]
+        original = memory_query._read_record
+
+        def retract(*args, **kwargs):
+            self.lifecycle(invalidated_episode_ids=["E-OLD"])
+            return original(*args, **kwargs)
+
+        with patch.object(memory_query, "_read_record", side_effect=retract):
+            result = self.query(keys=[key])
+        self.assertEqual(result["status"], "pending")
+        self.assertEqual(result["matched"], [])
+        self.assertIn({"reason": "memory_state_changed_during_query"}, result["pending"])
+        self.assertFalse(self.query(keys=[key])["matched"])
+
+    def test_pinned_history_and_corrupt_projection_respect_current_source_audit(self):
+        other_source = self.source.with_name("other.md")
+        other_source.write_text("Independent evidence.\n", encoding="utf-8")
+        other = copy.deepcopy(self.record)
+        other.update(key="syntax:contrast", aliases=[])
+        other["episodes"][0]["evidence"] = [{"path": "articles/other.md", "sha256": file_sha256(other_source),
+                                             "locator": "lines/1-1"}]
+        self.raw_publish(other)
+        with patch("english_pipeline.memory_store.utc_now", return_value="2026-09-02T10:00:00Z"):
+            snapshot = self.build()
+        publication = "EN-MEMORY-" + "B" * 24
+        receipts = self.state / "memory/publications"
+        receipts.mkdir()
+        (receipts / f"{publication}.json").write_bytes(canonical_bytes({
+            "publication_id": publication, "status": "ready", "pending_component": None,
+            "ready_at": "2026-09-03T10:00:00Z", "memory_generation": snapshot["generation"],
+            "summary_index_sha256": snapshot["summary_index_sha256"],
+        }))
+        keys = [self.record["key"], other["key"]]
+        request = {"keys": keys, "view": "history", "as_of": "2026-09-10", "known_publication": publication}
+        self.assertEqual([point["key"] for point in self.query(**request)["matched"]], keys)
+
+        self.source.write_text("A different version.\n", encoding="utf-8")
+        protected_hash = file_sha256(self.source)
+        impacted = source_dependents(self.repo, self.state, [self.source])
+        self.assertEqual(impacted, keys[:1])
+        rebuilt = build_memory_projection(self.repo, self.state, keys=impacted)
+        self.assertEqual(rebuilt["updated_keys"], keys[:1])
+        self.assertEqual(file_sha256(self.source), protected_hash)
+        self.assertEqual(file_sha256(other_source), other["episodes"][0]["evidence"][0]["sha256"])
+
+        history = self.query(**request)
+        self.assertEqual([point["key"] for point in history["matched"]], keys[1:])
+        self.assertIn({"key": keys[0], "reason": "historical_evidence_no_longer_verified"}, history["unavailable"])
+        self.assertEqual(self.query(keys=keys[:1])["status"], "conflict")
+
+        Path(rebuilt["database_path"]).write_bytes(b"corrupt index fixture")
+        for request in ({"keys": keys[:1]}, request):
+            result = self.query(**request)
+            self.assertEqual(result["unavailable"], [{"reason": "published_source_audit_unavailable"}])
+            self.assertFalse(result["matched"])
+        (self.state / "memory/current.json").unlink()
+        self.assertFalse(self.query(keys=keys[:1])["matched"])
+        (self.state / "memory/enabled.json").write_bytes(canonical_bytes({"enabled": True}))
+        self.assertFalse(query_personal_summary(self.state, keys=keys[:1], view="teaching")["matched"])
+
+    def test_pinned_history_applies_current_answer_protection(self):
+        with patch("english_pipeline.memory_store.utc_now", return_value="2026-09-02T10:00:00Z"):
+            snapshot = self.build()
+        publication = "EN-MEMORY-" + "C" * 24
+        receipts = self.state / "memory/publications"
+        receipts.mkdir()
+        (receipts / f"{publication}.json").write_bytes(canonical_bytes({
+            "publication_id": publication, "status": "ready", "pending_component": None,
+            "ready_at": "2026-09-03T10:00:00Z", "memory_generation": snapshot["generation"],
+            "summary_index_sha256": snapshot["summary_index_sha256"],
+        }))
+        request = {"keys": [self.record["key"]], "view": "history", "as_of": "2026-09-10",
+                   "known_publication": publication}
+        self.assertTrue(self.query(**request)["matched"])
+
+        self.publish({**self.record, "visibility": "protected"})
+        build_memory_projection(self.repo, self.state)
+        self.assertFalse(self.query(**request)["matched"])
+        self.assertFalse(self.query(**request, question_id="Q21", unlocked_question_ids=["Q21"])["matched"])
+
     def test_query_does_not_read_original_sources(self):
         self.build()
         self.source.unlink()
@@ -238,7 +549,8 @@ class MemoryQueryTests(MemoryFixture):
         self.assertEqual(result["status"], "ready")
         self.assertFalse(result["coverage"]["original_sources_reopened"])
         self.assertEqual(result["matched"][0]["sources"][0]["verification"], "verified_at_build")
-        self.assertEqual(result["matched"][0]["sources"][0]["current_access"], "source_unavailable_now")
+        expected = "not_reopened" if self.source.resolve().as_posix().startswith("/Volumes/") else "source_unavailable_now"
+        self.assertEqual(result["matched"][0]["sources"][0]["current_access"], expected)
 
     def test_preference_id_is_not_mastery_and_fits_whole_sections(self):
         path = self.state / "personal-summary/teaching-preferences.md"

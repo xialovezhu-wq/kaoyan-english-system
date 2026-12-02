@@ -1,24 +1,25 @@
 # Package-Backed Article Completion
 
-For the new web-review workflow, use the stronger formal-ready gate:
+For a formal-ready vocabulary export, use the stronger formal-ready gate:
 
 ```text
-python3 /Users/your-user/Documents/kaoyan-english/scripts/english_vocab_handoff.py --source-id <source_id>
+python3 scripts/english_vocab_handoff.py --source-id <source_id>
 ```
 
-It revalidates every required `review_route=web` package through the native writer,
+The catalog may bind a canonical source_id and an older reference_id to the same article. Collect locally staged and pointer-verified archived packages under both names, check the source hash, and count each package ID once. A conflicting source version or ambiguous alias needs source review. A pending member under either name keeps the formal-ready handoff pending.
+
+It revalidates every package included in the exact article through the native writer,
 sentence-support, display and verified archive-cleanup chain before creating one
 idempotent article package snapshot and one handoff receipt. Use the returned
-`handoff_path` to start a new task with the user's selected DeepSeek V4.1 Flash
-provider. A pending or local-only package is not formal-ready.
+`handoff_path` to continue in the current session. A pending package keeps this handoff pending.
 
 The older output-only snapshot route remains available when explicitly requested:
 
 Run:
 
 ```text
-python3 /Users/your-user/Documents/kaoyan-english/scripts/english_learning_pipeline.py complete-article \
-  --state-dir /Users/your-user/Documents/kaoyan-english/intake \
+python3 scripts/english_learning_pipeline.py complete-article \
+  --state-dir intake \
   --source-id <source_id> \
   --idempotency-key <stable-completion-key> \
   [--date YYYY-MM-DD]
@@ -26,7 +27,7 @@ python3 /Users/your-user/Documents/kaoyan-english/scripts/english_learning_pipel
 
 Require english_article_completion_receipt_v2, status created or idempotent_noop, exact package_ids/package_sha256s, formal_write_count=0 and background_processing=none.
 
-This older receipt proves the package snapshot only. It does not prove that a web
+This older receipt proves the package snapshot only. It does not prove that a
 review was formally applied or that support/archive closure completed.
 
 The JSON and Markdown snapshots list immutable conversation packages and do not authorize formal entry. Completion starts no external or background processing.

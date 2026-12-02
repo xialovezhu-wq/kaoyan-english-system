@@ -219,6 +219,34 @@ class MemoryStoreTests(MemoryFixture):
         self.assertEqual(audit["status"], "coverage_limited")
         self.assertNotIn("learning_error", json.dumps(audit))
 
+    def test_bank_row_requires_the_exact_old_image_and_the_same_whole_row(self):
+        from english_pipeline.constants import MASTER_HEADER
+        from english_pipeline.formal import serialize_csv
+        from english_pipeline.memory_store import _SourceAudit
+        from english_pipeline.util import atomic_write_json
+        bank = self.repo / "bank/master_bank.csv"
+        bank.parent.mkdir(exist_ok=True)
+        row = {"id":"20261130-001","item":"vehicles","meaning":"车辆"}
+        bank.write_bytes(serialize_csv([row], MASTER_HEADER))
+        ref = {"path":"bank/master_bank.csv","locator":"id=20261130-001; item=vehicles","sha256":file_sha256(bank)}
+        day, rid, batch = "2026-11-30", "EN-RECEIPT-1234567812345678", "EN-BATCH-20261130-AABBCCDDEEFF"
+        image = self.state / "nightly" / day / batch / "transactions" / rid / "preimages/master_bank.csv"
+        image.parent.mkdir(parents=True)
+        image.write_bytes(bank.read_bytes())
+        atomic_write_json(self.state/"receipts/nightly"/day/(rid+".json"),
+                          {"mode":"apply","status":"APPLIED","receipt_id":rid,"batch_id":batch,
+                           "formal_prehashes":{"master_bank":ref["sha256"]}})
+        other = {"id":"20261130-002","item":"vehicle","meaning":"载体"}
+        def audit(rows):
+            bank.write_bytes(serialize_csv(rows, MASTER_HEADER))
+            return _SourceAudit(self.repo,self.state,True).audit(ref)[0]
+        self.assertEqual(audit([other,row])["row_check"],"referenced_rows_unchanged")
+        changed = audit([{**row,"meaning":"载体"},other])
+        self.assertEqual((changed["status"],changed["row_check"]),("mutable_revision_drift","referenced_rows_changed"))
+        self.assertEqual(audit([row,row,other])["status"],"mutable_revision_drift")
+        image.write_bytes(b"wrong prior version")
+        self.assertEqual(audit([row,other])["status"],"mutable_revision_drift")
+
     def test_immutable_hash_conflict_excluded_from_safe_mirror(self):
         source = self.repo / "proof.json"
         source.write_text('{"value":"first"}')

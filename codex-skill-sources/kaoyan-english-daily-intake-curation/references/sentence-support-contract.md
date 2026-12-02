@@ -5,9 +5,9 @@ conversation packages, formal files, writer receipts and verified archives remai
 truth. The projection exists only to let `kaoyan-english-intensive-reading` obtain one
 small, evidence-bound record without scanning Obsidian, formal tables or T9.
 
-## Same-Sol proposal
+## Same-reviewer proposal
 
-For every frozen daily manifest, the same Sol that emits `english_sol_actions_v2`
+For every frozen daily manifest, the local reviewer who prepares `english_sol_actions_v2`
 also emits one package-bound `english_sentence_support_proposal_v1`. It adds no model
 call and carries no write authority. Every proposed correct-part, confirmed breakpoint,
 outcome state, vocabulary link or structure link must use the same exact package
@@ -20,6 +20,17 @@ sentence-pattern links, and optional question-sidecar locators. It must not cont
 future tutoring reply, a unique mandatory Chinese translation, a predicted future
 error, an unsupported learner profile, a mastery claim, or protected answers and
 publisher analysis.
+
+Answer-free sentence proposals can include `display_review` with exact
+Unicode code-point spans `{id,start,end,text,role}`, up to two relationships
+`{head,dependent,relation}`, highlighted span IDs and direct evidence indexes.
+For a reviewed public sentence, write its complete natural Chinese `translation` once. Select only decisive English pieces with `focus_span_ids` (at most two existing span IDs). Optional `translation_focus` is a short exact, unique phrase from that translation. Add one short `reading_cue` only if the translation and highlighted pieces leave a real ambiguity. Keep provenance, frequency and additional readings in their existing data layers.
+
+Reviewed occurrences use `{start,end,text}` and can include a sense ID and short
+label supported by the cited source. `evidence_roles` can bind the exact first
+attempt, actual hints, correction and later independent use by index in this
+proposal's evidence refs. An independent follow-up requires the original
+tagged user message. Protected sidecars have no display review.
 
 ## Durable preflight and writer binding
 
@@ -55,12 +66,26 @@ is valuable even when no formal row changes. A PARTIAL batch refreshes only its
 completed package subset; needs-user packages remain local and cannot contribute an
 unverified ready episode.
 
+Verified sentence support triggers the offline visual and concordance build.
+The generator reuses unchanged dependencies and switches the current pointer
+after readback. The two derived stages publish receipts under
+`intake/sentence-teaching/receipts/<writer-receipt-id>/`. Report both with the
+formal, support and memory status. Use `rebuild-sentence-teaching --writer-receipt
+<canonical receipt>` or the existing `recover-nightly` to resume the derived stages
+from the committed evidence.
+
 Support records store formal and SP identities as locators only; they do not cache
-formal row meanings, mastery state or row hashes. A tutoring or vocabulary consumer
-uses `query-learning-context` to resolve related stable bank/SP/concept IDs against
-current formal sources and recorded events, with a fresh formal_version every turn.
-Therefore an unrelated formal-row update does not require rewriting old sentence
-objects and cannot leave a cached semantic snapshot stale.
+formal row meanings, mastery state or row hashes. A formal maintenance or vocabulary
+consumer uses `query-learning-context` when current formal values are required.
+Sentence support is a bounded aid, not the full personal trajectory. Choice
+answers or elimination evidence do not belong in its answer-safe text or cues;
+question-bound support remains a locator-only sidecar. A content signal on read
+withholds the affected result even if an old record used a safe label.
+Ordinary tutoring uses `query-memory-context`, with bounded version/coverage checks
+and same-unit reuse governed by the shared memory-context contract. It does not
+reread all formal files on every turn. An unrelated formal-row update does not
+require rewriting old sentence objects; affected personal projections are tracked
+separately by the personal-summary/memory-index closeout.
 
 ## Completion and recovery
 
@@ -88,17 +113,15 @@ date and excluded no package. Package-subset or needs-user refreshes use
 ## Tutoring read boundary
 
 The current sentence and the user's current first translation are always evaluated
-before history. The actual teaching entry uses `query-learning-context` once for
-related current formal values, source-bound support and recorded trajectories.
-Its formal_version is obtained again on the next relevant turn, including an already
-open conversation. Bind a current article locator or both hashes for external text;
-missing/deleted/changed evidence cannot be proved fresh by the cache's old hash.
-Use the exact paragraph window and one or two relevant episodes in the explanation,
+before history. The actual teaching entry is `query-memory-context`; reuse an
+already-read, applicable record within the same unit and query only new points,
+known updates or explicit refreshes. Its source, scope, generation and pending/stale
+states determine what can be used. Bind a current article locator or both hashes
+when exact source text is needed; missing/deleted/changed evidence cannot be proved
+fresh by the cache's old hash. Use the exact paragraph window and relevant episodes,
 retaining reported history coverage. History changes teaching, not the question's answer.
 
 Missing, stale, ambiguous, tampered or no-match support fails soft immediately to the
 current sentence and current translation. Do not rebuild while the learner waits. An
 exact archived package may be reopened only through an already named locator and only
 when the bounded record plus current evidence are insufficient.
-
-Ordinary teaching uses `query-memory-context --view teaching`. Sentence support is a bounded locator and context aid. Protected question sidecars contain no teaching prose. The answer-safe reader also withholds a legacy record when actual answer content is detected.

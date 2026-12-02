@@ -1,0 +1,57 @@
+<div id="__ROOT_ID__">
+  <div class="nav nav-pills" role="tablist" aria-label="题干与选项">
+__TABS__
+  </div>
+__PANELS__
+</div>
+<style>
+  #__ROOT_ID__ [hidden] { display: none; }
+  #__ROOT_ID__ [role="tablist"] { display: flex; gap: .4em; flex-wrap: wrap; }
+  #__ROOT_ID__ [role="tab"] { cursor: pointer; font: 600 1em/1.4 "Instrument Sans", "PingFang SC", system-ui, sans-serif;
+    padding: .28em .82em; border: 1px solid var(--border, #d5dce2); border-radius: .55em;
+    color: var(--foreground, #18212a); background: var(--background, #fff); }
+  #__ROOT_ID__ [role="tab"][aria-selected="true"] { color: #075fa9; background: #eef6ff; border-color: #0a6abe; }
+  #__ROOT_ID__ [role="tab"]:focus-visible { outline: 2px solid #086bc1; outline-offset: 2px; }
+  #__ROOT_ID__ [role="tabpanel"] { min-inline-size: 0; margin-block-start: 0.75em; }
+</style>
+<script>
+(() => {
+  const root = document.getElementById('__ROOT_ID__');
+  const list = root.querySelector('[role="tablist"]');
+  const tabs = [...list.querySelectorAll('[role="tab"]')];
+
+  function select(tab) {
+    for (const button of tabs) {
+      const active = tab === button;
+      const panel = document.getElementById(button.getAttribute('aria-controls'));
+      if (!active && panel.contains(document.activeElement)) tab.focus({ preventScroll: true });
+      button.tabIndex = active ? 0 : -1;
+      button.classList.toggle('active', active);
+      button.setAttribute('aria-selected', String(active));
+      panel.hidden = !active;
+    }
+  }
+
+  // Own focus and selection locally. The Visualize host skips handled events.
+  list.addEventListener('click', event => {
+    const tab = event.target.closest('[role="tab"]');
+    if (!tabs.includes(tab)) return;
+    event.preventDefault();
+    select(tab);
+    tab.focus({ preventScroll: true });
+  });
+  list.addEventListener('keydown', event => {
+    const index = tabs.indexOf(event.target);
+    if (index < 0) return;
+    const offsets = { ArrowLeft: -1, ArrowRight: 1, ArrowUp: -1, ArrowDown: 1 };
+    let next;
+    if (event.key === 'Home') next = 0;
+    else if (event.key === 'End') next = tabs.length - 1;
+    else if (Object.hasOwn(offsets, event.key)) next = (index + offsets[event.key] + tabs.length) % tabs.length;
+    else return;
+    event.preventDefault();
+    select(tabs[next]);
+    tabs[next].focus();
+  });
+})();
+</script>

@@ -1,0 +1,768 @@
+<div id="__ROOT_ID__">
+  <div class="lesson-columns">
+    <aside class="reading-feedback" hidden>
+      <h3>这次翻译要补的地方</h3>
+      <div data-reading-points></div>
+    </aside>
+    <div class="sentence-analysis">
+      <div class="sentence-heading">
+        <h3 data-analysis-title hidden>本句关系图</h3>
+        <a data-article-link target="_blank" rel="noopener noreferrer" hidden>查看完整精读</a>
+      </div>
+      <p data-sentence lang="en"></p>
+      <p data-sentence-translation lang="zh-Hans"></p>
+      <div data-structure>
+        <div class="sentence-map" role="group" aria-label="句子结构">
+          <svg class="sentence-edges" aria-hidden="true"></svg>
+          <div class="sentence-nodes"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+<style>
+  #__ROOT_ID__ {
+    --sentence-ink: var(--foreground, #18212a);
+    --sentence-muted: var(--muted-foreground, #526170);
+    --sentence-line: var(--border, #d5dce2);
+    --sentence-accent: #086bc1;
+    color: var(--sentence-ink); container: lesson / inline-size;
+    font: 400 clamp(16px, .85vw + 9px, 20px)/1.52 "Instrument Sans", "PingFang SC", system-ui, sans-serif;
+  }
+  #__ROOT_ID__ *, #__ROOT_ID__ *::before, #__ROOT_ID__ *::after { box-sizing: border-box; }
+  #__ROOT_ID__ button, #__ROOT_ID__ select { font: inherit; color: inherit; }
+  #__ROOT_ID__ .lesson-columns { display: grid; min-width: 0; gap: 1em; }
+  #__ROOT_ID__ .sentence-analysis { container: sentence / inline-size; min-width: 0; }
+  #__ROOT_ID__ .lesson-columns h3 { font: 650 1.13em/1.35 "Instrument Sans", "PingFang SC", system-ui, sans-serif;
+    color: var(--sentence-ink); margin: 0 0 .58em; }
+  #__ROOT_ID__ .sentence-heading { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: .2em .8em; }
+  #__ROOT_ID__ [data-article-link] { color: var(--sentence-accent); font-size: .85em; text-underline-offset: .18em; }
+  #__ROOT_ID__.relation-only .sentence-heading h3 { margin-bottom: 0; }
+  #__ROOT_ID__.relation-only [data-structure] { margin-block-start: .15em; }
+  #__ROOT_ID__ .reading-feedback { padding: .85em 1em; background: var(--secondary, #f1f6f3);
+    border-inline-start: 3px solid #36806a; align-self: start; }
+  #__ROOT_ID__ .reading-point + .reading-point { border-top: 1px solid var(--sentence-line); padding-top: .6em; margin-top: .6em; }
+  #__ROOT_ID__ .point-header { display: flex; flex-wrap: wrap; align-items: baseline; gap: .1em .5em; }
+  #__ROOT_ID__ .point-header small { color: var(--sentence-muted); flex: none; }
+  #__ROOT_ID__ .point-trigger { border: 0; border-bottom: 1px solid #83a7be; padding: 0; background: transparent;
+    color: var(--sentence-accent); font-weight: 650; cursor: pointer; text-align: left; }
+  #__ROOT_ID__ .reading-point p { margin: .25em 0; overflow-wrap: anywhere; }
+  #__ROOT_ID__ .point-quote { color: var(--sentence-muted); font-size: .91em; }
+  #__ROOT_ID__ .point-meaning { font-weight: 600; }
+  #__ROOT_ID__ .point-cue { font-size: .92em; }
+  #__ROOT_ID__ .point-comparison { margin-block-start: .22em; font-size: .91em; }
+  #__ROOT_ID__ .point-comparison summary { color: #21536e; cursor: pointer; overflow-wrap: anywhere; }
+  #__ROOT_ID__ .point-comparison[open] p { margin-inline-start: 1em; }
+  @container lesson (min-width: 880px) {
+    #__ROOT_ID__ .lesson-columns.with-feedback { grid-template-columns: minmax(0,.37fr) minmax(0,.63fr);
+      gap: clamp(22px, 2.1cqi, 40px); align-items: start; }
+  }
+  #__ROOT_ID__ [data-sentence], #__ROOT_ID__ [data-sentence-translation] { overflow-wrap: anywhere; margin: 0.3em 0; line-height: 1.55; }
+  #__ROOT_ID__ [data-sentence] { font-family: Georgia, "Times New Roman", serif; font-size: 1.24em; }
+  #__ROOT_ID__ strong { font-weight: 750; }
+  #__ROOT_ID__ [data-structure] { margin-block: .7em .25em; }
+  #__ROOT_ID__ .sentence-inline {
+    display: inline; font: inherit; color: inherit; text-align: start; overflow-wrap: anywhere;
+    cursor: pointer; text-underline-offset: 0.18em;
+  }
+  #__ROOT_ID__ .sentence-inline:is([aria-expanded="true"],[aria-pressed="true"]) {
+    box-shadow: inset 0 -.14em var(--border, #cbd6cf);
+  }
+  #__ROOT_ID__ .sentence-inline:is(:hover,:focus-visible) { text-decoration: underline; }
+  #__ROOT_ID__ :is(button, .sentence-inline, summary):focus-visible { outline: 2px solid var(--sentence-accent); outline-offset: 3px; }
+  #__ROOT_ID__ .sentence-map { position: relative; padding: 22px 8px 12px 30px; }
+  #__ROOT_ID__ .sentence-nodes { display: flex; flex-direction: column; align-items: center; gap: 1.45em; }
+  #__ROOT_ID__ .sentence-node { inline-size: 100%; max-inline-size: 34em; min-inline-size: 0; display: grid;
+    gap: .28em; position: relative; justify-self: center; text-align: center; overflow-wrap: break-word; }
+  #__ROOT_ID__ .sentence-node .viz-tile { appearance: none; display: block; inline-size: 100%;
+    min-block-size: 2.12em; padding: .26em .42em; border: 1px solid var(--sentence-line);
+    border-radius: .62em; background: var(--background, #fff); color: var(--sentence-ink);
+    font: inherit; line-height: 1.32; text-align: center; white-space: normal; cursor: pointer;
+    box-shadow: none; overflow-wrap: break-word; }
+  #__ROOT_ID__ .sentence-node .viz-tile:hover { border-color: var(--sentence-accent); }
+  #__ROOT_ID__ .sentence-node .viz-tile[aria-pressed="true"],
+  #__ROOT_ID__ .sentence-node[data-focus="true"] .viz-tile { border-color: var(--sentence-accent);
+    box-shadow: inset 0 0 0 1.5px var(--sentence-accent); }
+  #__ROOT_ID__ .sentence-node .sentence-node-translation { font-weight: 400; }
+  #__ROOT_ID__ .sentence-role { font-weight: 500; }
+  #__ROOT_ID__ .sentence-relations { display: grid; gap: .14em; font-size: .85em; color: var(--sentence-muted); }
+  #__ROOT_ID__ .sentence-edges { display: block; position: absolute; z-index: 1; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+  #__ROOT_ID__ .sentence-node[data-related="true"] .sentence-role {
+    text-decoration: underline; text-underline-offset: 0.2em; font-weight: 500;
+  }
+  #__ROOT_ID__ .sentence-edges [data-related="false"] { opacity: 0.55; }
+  #__ROOT_ID__ .sentence-detail {
+    display: grid; grid-template-columns: minmax(0, 1fr); gap: 0.55em;
+    border-block-start: 1px solid var(--sentence-line); padding-block-start: 0.65em;
+    margin-block: 0.7em; min-inline-size: 0; overflow-wrap: anywhere;
+  }
+  #__ROOT_ID__ .sentence-detail p { margin-block: .2em; }
+  #__ROOT_ID__ .sentence-breakdown { min-width: 0; border-inline-start: 2px solid var(--sentence-line); padding-inline-start: .65em; }
+  #__ROOT_ID__ .sentence-breakdown [data-structure] { margin-block-start: 0; }
+  #__ROOT_ID__ .word-columns { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,16em),1fr)); gap: .75em; }
+  #__ROOT_ID__ .contrast-overview { margin-block-end: .9em; }
+  #__ROOT_ID__ .contrast-overview h3 { font-size: 1.08em; margin: 0 0 .38em; }
+  #__ROOT_ID__ .contrast-list {
+    display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,17em),1fr)); gap: .45em;
+  }
+  #__ROOT_ID__ .contrast-button { appearance: none; border: 0; background: transparent; cursor: pointer; padding: 0; text-align: start; }
+  #__ROOT_ID__ .contrast-card {
+    display: block; padding: .45em .62em; border: 1px solid #80a7c2;
+    border-inline-start: 3px solid #146293; border-radius: .35em; background: #edf5fa; color: #152e43;
+    overflow-wrap: anywhere;
+  }
+  #__ROOT_ID__ .contrast-button[aria-expanded="true"] .contrast-card { box-shadow: inset 0 0 0 1px #075486; }
+  #__ROOT_ID__ .contrast-sides { display: flex; flex-wrap: wrap; gap: .12em .72em; }
+  #__ROOT_ID__ .contrast-side { display: inline-flex; flex-wrap: wrap; align-items: baseline; gap: .1em .3em; }
+  #__ROOT_ID__ .contrast-card small { display: block; margin-block-end: .18em; color: #415d72; }
+  #__ROOT_ID__ .contrast-card p, #__ROOT_ID__ .contrast-example { margin: .26em 0; }
+  #__ROOT_ID__ .contrast-mark { color: #075486; text-decoration: underline; text-underline-offset: .15em; }
+  #__ROOT_ID__ .word-entry { min-width: 0; border-inline-start: 2px solid var(--sentence-line); padding-inline-start: .7em; }
+  #__ROOT_ID__ .word-entry[data-focus="true"] { border-color: var(--sentence-accent); }
+  #__ROOT_ID__ .word-entry h4, #__ROOT_ID__ .sentence-detail h5 { font-weight: 650; margin: 0 0 .18em; }
+  #__ROOT_ID__ .word-entry h4 { font: 650 1.04em/1.4 system-ui,sans-serif; }
+  #__ROOT_ID__ .sentence-detail h5 { font-size: .91em; font-family: inherit; color: var(--sentence-muted); }
+  #__ROOT_ID__ .word-entry section + section { margin-block-start: .65em; }
+  #__ROOT_ID__ .sentence-detail-header {
+    display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 0.3em 0.75em;
+  }
+  #__ROOT_ID__ .sentence-detail-title {
+    display: flex; flex-wrap: wrap; align-items: baseline; gap: 0.2em 0.75em; min-inline-size: 0;
+  }
+  #__ROOT_ID__ .sentence-detail .btn {
+    display: inline-block; max-inline-size: 100%; white-space: normal; overflow-wrap: anywhere; text-align: start;
+    cursor: pointer; border: 1px solid var(--sentence-line); border-radius: .45em; padding: .15em .55em;
+    background: var(--background, #fff); font-size: .87em;
+  }
+  #__ROOT_ID__ .sentence-part { display: flex; flex-wrap: wrap; gap: .15em .75em; align-items: baseline; margin: .2em 0; }
+  #__ROOT_ID__ .sentence-part-cue { flex-basis: 100%; }
+  #__ROOT_ID__ :is(.sentence-part-cue,.sentence-sense-cue) { white-space: pre-line; padding-inline-start: .65em; border-inline-start: 2px solid #438373; }
+  #__ROOT_ID__ .sentence-vocabulary { display: grid; gap: 0.8em; }
+  #__ROOT_ID__ .sentence-meaning { display: grid; gap: calc(var(--font-size-base, 14px) * 0.25); }
+  #__ROOT_ID__ .exam-use { padding-block: .5em; border-bottom: 1px solid var(--sentence-line); }
+  #__ROOT_ID__ .exam-use small { display: block; font-size: .8em; color: var(--sentence-muted); }
+  #__ROOT_ID__ .exam-toggle { cursor: pointer; display: block; width: 100%; padding: .25em .5em;
+    text-align: start; color: inherit; background: transparent; border: 1px solid var(--sentence-line); border-radius: .4em; }
+  #__ROOT_ID__ .exam-toggle[aria-expanded="true"] { border-color: var(--sentence-accent); }
+  #__ROOT_ID__ .word-columns > .word-entry:has(.exam-toggle[aria-expanded="true"]) { grid-column: 1 / -1; }
+  #__ROOT_ID__ .exam-map { margin: .6em 0; min-width: 0; padding: .45em; border: 1px solid var(--sentence-line); }
+  #__ROOT_ID__ .exam-use [lang="en"] { font-family: Georgia,serif; }
+  #__ROOT_ID__ .exam-use [lang="en"] strong { color: var(--sentence-accent); }
+  #__ROOT_ID__ [hidden] { display: none; }
+  @container sentence (min-width: 520px) {
+    #__ROOT_ID__ .sentence-map { padding-inline: 8px; }
+    #__ROOT_ID__ .sentence-nodes {
+      display: grid; grid-template-columns: repeat(6, minmax(0, 1fr));
+      column-gap: clamp(20px, 3.5cqi, 34px); row-gap: clamp(48px, 8cqi, 102px); align-items: start;
+    }
+    #__ROOT_ID__ .sentence-node { grid-area: var(--node-area); }
+  }
+</style>
+<script type="application/json" id="__ROOT_ID__-data">__SENTENCE_DATA__</script>
+<script>
+(function mount(root, data, primary, shell = root.querySelector('.lesson-columns').cloneNode(true), isBreakdown = false) {
+  const relationOnly = data.relation_only === true;
+  const diagram = root.querySelector('.sentence-map');
+  const grid = root.querySelector('.sentence-nodes');
+  const svg = root.querySelector('.sentence-edges');
+  const structure = root.querySelector('[data-structure]');
+  const nodeById = new Map(data.nodes.map(node => [node.id, node]));
+  const subgraphs = new Map();
+  for (const node of data.nodes) {
+    const graph = node.breakdown || (!relationOnly && partFlow(node));
+    if (graph) subgraphs.set(node.id, graph);
+  }
+  const predicates = data.nodes.filter(node => /^(?:主句|主干)?(?:谓语|系动词)(?:动词)?$/.test(node.role));
+  const readingFocus = data.initial_node || (predicates.length === 1 ? predicates[0].id :
+    data.nodes.length === 1 ? data.nodes[0].id : null);
+  const elements = new Map();
+  const triggers = new Map(data.nodes.map(node => [node.id, []]));
+  let selected = null;
+  let opener = null;
+  const childMaps = [];
+  const translation = entry => entry.translation_protected ? '中文暂不展示' : entry.translation;
+  const fingerprint = '__DATA_VERSION__';
+
+  function element(tag, text, cls) {
+    const el = document.createElement(tag);
+    if (text !== undefined) el.textContent = text;
+    if (cls) el.className = cls;
+    return el;
+  }
+
+  function partFlow(node) {
+    if (node.translation_protected || data.translation_protected) return null;
+    const parts = (node.parts || []).filter(part => !part.translation_protected &&
+      part.text !== node.text && node.text.includes(part.text));
+    if (parts.length < 2) return null;
+    const nodes = parts.map((part, index) => {
+      const row = Math.floor(index / 3);
+      const count = Math.min(3, parts.length - row * 3);
+      return {...part, id:'part-' + index, row, column:(index % 3) * (6 / count), span:6 / count, parts:[part]};
+    });
+    const edges = nodes.slice(1).map((next, i) =>
+      ({from:nodes[i].id, to:next.id, kind:'backbone', label:'阅读顺序'}));
+    return {nodes, edges};
+  }
+
+  function mountChild(container, childData, breakdown = false) {
+    container.append(shell.cloneNode(true));
+    childMaps.push(mount(container, childData, false, shell, breakdown));
+  }
+
+  function addTrigger(button, node, lang, wordForm = null) {
+    if (button.tagName === 'BUTTON') button.type = 'button';
+    button.lang = lang;
+    button.dataset.nodeId = node.id;
+    if (relationOnly) button.setAttribute('aria-pressed', 'false');
+    if (!relationOnly || subgraphs.has(node.id)) {
+      button.setAttribute('aria-controls', detailId);
+      button.setAttribute('aria-expanded', 'false');
+    }
+    button.addEventListener('click', () => {
+      const close = selected === node.id && (!opener || opener === button);
+      select(close ? null : node.id, true, close ? null : button, wordForm);
+    });
+    triggers.get(node.id).push(button);
+    return button;
+  }
+
+  function inlineTrigger(node, text, lang) {
+    // Inline controls wrap with the sentence and share the graph's existing selection.
+    const span = addTrigger(element('span', text, 'sentence-inline cursor-interaction'), node, lang);
+    if (node.id === readingFocus) span.replaceChildren(element('strong', text));
+    span.tabIndex = 0;
+    span.setAttribute('role', 'button');
+    span.addEventListener('keydown', event => {
+      if (event.key !== 'Enter' && event.key !== ' ') return;
+      event.preventDefault();
+      if (!event.repeat) span.click();
+    });
+    return span;
+  }
+
+  function sentenceLine(selector, field, fallback, lang) {
+    const line = root.querySelector(selector);
+    for (const [id, text] of data.aligned_text?.[field] ?? [[null, fallback]]) {
+      if (!id) {
+        line.append(text);
+        continue;
+      }
+      line.append(inlineTrigger(nodeById.get(id), text, lang));
+    }
+  }
+  const detailId = root.id + '-detail';
+  const detail = element('section', undefined, 'sentence-detail');
+  detail.id = detailId;
+  detail.hidden = true;
+  detail.setAttribute('aria-live', 'polite');
+  const header = element('div', undefined, 'sentence-detail-header');
+  const heading = element('div', undefined, 'sentence-detail-title');
+  const detailTitle = element('span', undefined, 'sentence-role');
+  detailTitle.id = detailId + '-title';
+  detailTitle.lang = 'en';
+
+  const detailTranslation = element('span');
+  detailTranslation.lang = 'zh-Hans';
+  heading.append(detailTitle, detailTranslation);
+  const close = element('button', '收起', 'btn btn-ghost');
+  close.type = 'button';
+  close.addEventListener('click', closeDetail);
+  header.append(heading, close);
+  const follow = element('div');
+  follow.hidden = true;
+  const parts = element('section');
+  const comparisons = element('div');
+  const history = element('section');
+  history.hidden = true;
+  const vocabulary = element('section', undefined, 'sentence-vocabulary');
+  vocabulary.setAttribute('data-vocabulary', '');
+  vocabulary.setAttribute('aria-label', '词义与用法');
+  const currentSenses = element('div', undefined, 'word-columns');
+  const extras = element('div', undefined, 'word-columns');
+  vocabulary.append(comparisons, currentSenses, history);
+  detail.append(header, follow, vocabulary, parts, extras);
+  if (!relationOnly || subgraphs.size) structure.after(detail);
+  const highlighted = data.nodes.flatMap(node => (node.comparisons || [])
+    .filter(comparison => comparison.highlight).map(comparison => ({node, comparison})));
+  const feedback = data.reading_feedback || [];
+  const matchesPoint = (point, {node, comparison}) =>
+    point.node === node.id && (point.span === comparison.target_text ||
+      (point.kind && (node.vocabulary || []).some(word =>
+        word.evidence_kind === 'current_translation' && word.source_form === comparison.target_text &&
+        point.span.includes(word.source_form) && point.quote.includes(word.user_translation) &&
+        point.correction.includes(word.context_meaning))));
+  const standalone = highlighted.filter(pair => !feedback.some(point => matchesPoint(point, pair)));
+  if (primary && standalone.length) {
+    const overview = element('section', undefined, 'contrast-overview');
+    overview.append(element('h3', '本句错词对照'));
+    const list = element('div', undefined, 'contrast-list');
+    for (const {node, comparison} of standalone) {
+      const button = addTrigger(element('button', undefined, 'contrast-button'), node, 'zh-Hans', comparison.target_text);
+      button.append(contrastCard(comparison));
+      button.addEventListener('click', () => {
+        if (selected === node.id) detail.scrollIntoView({block: 'nearest'});
+      });
+      list.append(button);
+    }
+    overview.append(list);
+    root.prepend(overview);
+  }
+  if (data.reading_feedback?.length) {
+    root.querySelector('.lesson-columns').classList.add('with-feedback');
+    root.querySelector('.reading-feedback').hidden = false;
+    root.querySelector('[data-analysis-title]').hidden = false;
+    const list = root.querySelector('[data-reading-points]');
+    for (const point of data.reading_feedback) {
+      const item = element('div', undefined, 'reading-point');
+      const title = element('div', undefined, 'point-header');
+      const phrase = addTrigger(element('button', point.span, 'point-trigger'), nodeById.get(point.node), 'en', point.span);
+      const contrasts = highlighted.filter(pair => matchesPoint(point, pair));
+      title.append(element('small', point.label === '句子结构' || point.label === '漏译成分' ? '本句读法' : '原文在这里的意思'), phrase,
+                   element('strong', '＝' + point.correction, 'point-meaning'));
+      item.append(title, element('p', '你的原译：' + point.quote, 'point-quote'));
+
+      for (const {comparison} of contrasts) {
+        const entry = element('details', undefined, 'point-comparison');
+        const summary = element('summary');
+        summary.append(element('small', comparison.status === 'confirmed' ? '已确认的易混词　' : '对比记忆　'), element('strong', comparison.text), ' ＝ ' + comparison.translation);
+        entry.append(summary, element('p', comparison.distinction));
+        item.append(entry);
+      }
+      list.append(item);
+    }
+  }
+  if (relationOnly && !isBreakdown) {
+    root.classList.add('relation-only');
+    root.querySelector('[data-analysis-title]').hidden = false;
+    if (data.article_url) {
+      const link = root.querySelector('[data-article-link]');
+      link.href = data.article_url;
+      link.hidden = false;
+    }
+  }
+  if (!isBreakdown) {
+    sentenceLine('[data-sentence]', 'sentence', data.sentence, 'en');
+    sentenceLine('[data-sentence-translation]', 'translation', translation(data), 'zh-Hans');
+  }
+
+  function select(id, persist, trigger = null, wordForm = null) {
+    const next = nodeById.has(id) ? id : null;
+    if (next === selected && !persist && !wordForm) return;
+    const oldOpener = opener;
+    const focusInside = detail.contains(document.activeElement);
+    selected = next;
+    opener = persist ? trigger : null;
+    const branch = subgraphs.get(selected);
+    const edges = selected ? data.edges.filter(edge => (relationOnly || edge.kind !== 'backbone') &&
+      (edge.from === selected || edge.to === selected)) : [];
+    const relevant = new Set(edges.map(edge => edge.from === selected ? edge.to : edge.from));
+    for (const [key, cell] of elements) {
+      for (const button of triggers.get(key)) {
+        const active = key === selected;
+        if (relationOnly) button.setAttribute('aria-pressed', String(active));
+        if (!relationOnly || subgraphs.has(key)) button.setAttribute('aria-expanded', String(active));
+        if (relevant.has(key)) button.dataset.related = 'true';
+        else delete button.dataset.related;
+        if (button.classList.contains('sentence-inline')) {
+          const emphasized = active || (!selected && key === readingFocus) || (relevant.size === 1 && relevant.has(key));
+          if (emphasized !== Boolean(button.querySelector('strong'))) {
+            const text = button.textContent;
+            button.replaceChildren(emphasized ? element('strong', text) : document.createTextNode(text));
+          }
+        }
+      }
+      if (!relationOnly) cell.button.setAttribute('aria-pressed', String(key === selected));
+      const related = relevant.has(key) && key !== selected;
+      cell.cell.dataset.related = String(related);
+      cell.cell.dataset.focus = String(!selected && key === readingFocus);
+    }
+    detail.hidden = !selected || (relationOnly && !branch);
+    for (const dispose of childMaps.splice(0)) dispose();
+    follow.replaceChildren();
+    follow.hidden = !branch;
+    parts.replaceChildren();
+    parts.hidden = true;
+    history.replaceChildren();
+    history.hidden = true;
+    currentSenses.replaceChildren();
+    comparisons.replaceChildren();
+    extras.replaceChildren();
+    extras.hidden = true;
+    vocabulary.hidden = true;
+    if (!detail.hidden) {
+      const node = nodeById.get(selected);
+      detailTitle.textContent = node.text;
+      detailTranslation.textContent = node.translation_protected ? '' : translation(node);
+      detail.setAttribute('aria-label', node.text);
+      if (branch) {
+        const child = element('div', undefined, 'sentence-breakdown');
+        child.id = root.id + '-breakdown-' + node.id;
+        follow.append(child);
+        mountChild(child, branch, true);
+      }
+      if (!relationOnly) showWordDetails(node, wordForm, branch);
+    }
+    if (focusInside) (trigger || oldOpener || elements.get(next)?.button)?.focus({ preventScroll: true });
+    draw();
+    if (primary && persist && window.openai?.setWidgetState) {
+      const active = selected ? nodeById.get(selected) : null;
+      window.openai.setWidgetState({
+        modelContent: { sentence: data.sentence, selectedFragment: active?.text ?? null },
+        privateContent: { diagramId: root.id, fingerprint, selected }
+      }).catch(() => {});
+    }
+  }
+
+  function showWordDetails(node, wordForm, branch) {
+    if (!branch) {
+      const wordForms = new Set((node.vocabulary || []).map(word => word.source_form.toLowerCase()));
+      for (const part of node.parts) {
+        if (part.translation_protected || wordForms.has(part.text.toLowerCase())) continue;
+        const inHeading = part.text === node.text && translation(part) === translation(node);
+        if (inHeading && !part.sense_cue) continue;
+        const cell = element('div', undefined, 'sentence-part');
+        if (!inHeading) {
+          const en = element('span', part.text);
+          en.lang = 'en';
+          const zh = element('span', translation(part), 'sentence-part-translation');
+          zh.lang = 'zh-Hans';
+          cell.append(en, zh);
+        }
+        if (part.sense_cue) cell.append(element('p', part.sense_cue, 'sentence-part-cue'));
+        parts.append(cell);
+      }
+      parts.hidden = !parts.childElementCount;
+      if (!parts.hidden && node.parts.some(part => part.text !== node.text)) {
+        parts.prepend(element('h5', '单词和词组'));
+      }
+    }
+    const observation = node.personal_observation;
+    const term = observation?.key?.match(/^(?:word|phrase):(.+)$/)?.[1];
+    if (term) {
+      history.append(element('h5', term + ' · 上次读法'));
+      if (observation.first_attempt) history.append(element('p', observation.first_attempt));
+      if (observation.correction) history.append(element('p', observation.correction));
+      if (['prompted','independent','self_corrected'].includes(observation.followup_status) && observation.later_observation) {
+        history.append(element('p', observation.later_observation));
+      }
+      if (!observation.correction && observation.contrasts?.length) {
+        const c = observation.contrasts[0];
+        history.append(element('p', c.distinction || c.target_meaning));
+      }
+      history.hidden = false;
+    }
+    showComparisons(node);
+    showVocabulary(node, wordForm);
+    extras.hidden = !extras.childElementCount;
+  }
+
+  function closeDetail() {
+    if (!selected) return;
+    const fallback = opener || elements.get(selected).button;
+    select(null, true);
+    fallback.focus();
+  }
+
+  root.addEventListener('keydown', event => {
+    const activeControl = '.sentence-detail, [aria-expanded="true"][data-node-id], [aria-pressed="true"][data-node-id]';
+    if (event.defaultPrevented || event.key !== 'Escape' || !selected || !event.target.closest(activeControl)) return;
+    event.preventDefault();
+    closeDetail();
+  });
+
+  function contrastCard(comparison, detail = false) {
+    const states = {confirmed:'你读成的词', candidate:'候选词', recorded_form_uncertain:'候选词 · 词形待核',
+      sense:'原译用义', usage:'对照用法'};
+    const card = element(detail ? 'div' : 'span', undefined, 'contrast-card');
+    card.append(element('small', '本句用法 / ' + states[comparison.status]));
+    const sides = element('span', undefined, 'contrast-sides');
+    const pairs = [[comparison.target_text, comparison.target_translation], [comparison.text, comparison.translation]];
+    for (const [index, [word, meaning]] of pairs.entries()) {
+      const side = element('span', undefined, 'contrast-side');
+      const mark = comparison.highlight[index];
+      const english = element('span'); english.lang = 'en';
+      const chinese = element('span'); chinese.lang = 'zh-Hans';
+      const englishMark = word.includes(mark);
+      for (const [span, text, emphasize] of [[english, word, englishMark], [chinese, meaning, !englishMark]]) {
+        const at = emphasize ? text.indexOf(mark) : -1;
+        if (at < 0) span.textContent = text;
+        else span.append(text.slice(0, at), element('strong', mark, 'contrast-mark'), text.slice(at + mark.length));
+      }
+      side.append(english, chinese);
+      sides.append(side);
+    }
+    card.append(sides);
+    if (detail) card.append(element('p', comparison.distinction));
+    return card;
+  }
+
+  function showComparisons(node) {
+    const highlighted = element('div', undefined, 'contrast-list');
+    for (const comparison of node.comparisons || []) {
+      if (comparison.highlight) highlighted.append(contrastCard(comparison, true));
+    }
+    if (highlighted.childElementCount) comparisons.append(highlighted);
+    for (const c of node.comparisons || []) {
+      if (c.highlight) continue;
+      if (node.vocabulary?.some(v => v.user_translation === c.translation && c.status === 'sense')) continue;
+      const line = element('p');
+      const labels = {confirmed:'当时读成', sense:'当时译作', candidate:'可能混淆', recorded_form_uncertain:'词形待核'};
+      line.append(element('strong', c.target_text || node.text), ' ' + (c.target_translation || translation(node)),
+                  ' · ' + (labels[c.status] || c.label) + ' ', element('strong', c.text), ' ' + c.translation);
+      comparisons.append(line);
+      if (c.distinction && !node.vocabulary?.length) comparisons.append(element('p', c.distinction));
+    }
+  }
+
+  function showVocabulary(node, wordForm) {
+    const position = entry => {
+      const index = node.text.toLowerCase().indexOf(entry.source_form.toLowerCase());
+      return index < 0 ? Infinity : index;
+    };
+    const entries = [...(node.vocabulary || [])].sort((a,b) => position(a) - position(b));
+    entries.push(...(node.comparison_vocabulary || []));
+    const hasContrast = node.comparisons?.some(comparison => comparison.highlight);
+    vocabulary.hidden = !entries.length && history.hidden && !comparisons.childElementCount;
+    if (!entries.length) return;
+
+    const lexicalKey = node.personal_observation?.key?.match(/^(?:word|phrase):(.+)$/)?.[1];
+    if (entries.length > 1 && lexicalKey && !entries.some(e =>
+      [e.item,e.source_form].some(form => form.toLowerCase() === lexicalKey.toLowerCase()))) history.hidden = true;
+    for (const entry of entries) {
+      const chosen = element('div', undefined, 'word-entry');
+      chosen.dataset.focus = String(entry.source_form === wordForm);
+      const resources = element('div', undefined, 'word-entry');
+      resources.dataset.focus = String(entry.source_form === wordForm);
+      const head = entry.source_form;
+      const heading = element('h4', head); heading.lang = 'en';
+      chosen.append(heading);
+      currentSenses.append(chosen);
+      if (entry.evidence_kind !== 'language_reference') {
+        const line = element('p');
+        const label = entry.evidence_kind === 'demo' ? '示例' : entry.issue === 'uncertain' ? '原译待核' : '原译';
+        line.append(label + '「' + entry.user_translation + '」 → ', element('strong',entry.context_meaning));
+        chosen.append(line);
+      } else {
+        chosen.append(element('p',entry.context_meaning));
+      }
+      if (entry.sense_cue) chosen.append(element('p', entry.sense_cue, 'sentence-sense-cue'));
+      const ref = entry.reference;
+      const dictionary = element('section');
+      dictionary.append(element('h5','真题词典 · 义项与例句'));
+      const uses = entry.exam_usages || [];
+      for (const [i,use] of uses.entries()) {
+        const row = element('div',undefined,'exam-use');
+        const summary = element('button',undefined,'exam-toggle');
+        summary.type = 'button';
+        summary.setAttribute('aria-expanded','false');
+        const map = element('div',undefined,'exam-map');
+        map.id = root.id + '-example-' + node.id + '-' + entries.indexOf(entry) + '-' + i;
+        map.hidden = true;
+        summary.setAttribute('aria-controls',map.id);
+        summary.append(element('strong',use.meaning),element('small',use.locator + ' · 查看例句与结构'));
+        if (hasContrast) {
+          const en = element('p', use.example, 'contrast-example'); en.lang = 'en';
+          const zh = element('p', use.translation, 'contrast-example'); zh.lang = 'zh-Hans';
+          row.append(en, zh);
+        }
+        row.append(summary,map);
+        summary.addEventListener('click', () => {
+          map.hidden = !map.hidden;
+          summary.setAttribute('aria-expanded',String(!map.hidden));
+          if (!map.hidden && !map.hasChildNodes()) mountChild(map, use.diagram);
+        });
+        dictionary.append(row);
+      }
+      if (!uses.length) dictionary.append(element('small','当前篇之前，暂无已核例句。'));
+      resources.append(dictionary);
+      const senses = entry.meanings || [];
+      const examples = element('section');
+      if (senses.length) {
+        const other = senses.some(s => s.meaning !== entry.context_meaning);
+        examples.append(element('h5',other ? '补充义项与例句' : '补充例句'));
+        for (const sense of senses) {
+          const row = element('div', undefined, 'sentence-meaning');
+          row.append(element('strong', sense.pos + ' · ' + sense.meaning));
+          if (sense.cue && sense.cue !== entry.sense_cue) row.append(element('p',sense.cue));
+          const en = element('p',sense.example); en.lang='en';
+          const zh = element('p',sense.translation); zh.lang='zh-Hans';
+          row.append(en,zh);
+          if (sense.source?.startsWith('oewn-')) row.append(element('small','词典例句 · Open English Wordnet'));
+          examples.append(row);
+        }
+        resources.append(examples);
+      }
+      if (ref?.status === 'ready' && ref.counts) {
+        const frequency = element('section');
+        frequency.append(element('h5','词频'));
+        const differentForm = head.toLowerCase() !== (ref.item || entry.item).toLowerCase();
+        const showSurfaceFirst = hasContrast && differentForm && ref.source_form_counts && ref.count_mode === 'lemma';
+        if (showSurfaceFirst) {
+          frequency.append(element('strong', head + ' 原词形 · 英一 ' + ref.source_form_counts.I +
+            ' 次 · 英二 ' + ref.source_form_counts.II + ' 次'));
+          frequency.append(element('p', (ref.item || entry.item) + ' 归并词条 · 英一 ' + ref.counts.I +
+            ' 次 · 英二 ' + ref.counts.II + ' 次'));
+        } else {
+          frequency.append(element('strong','英一 ' + ref.counts.I + ' 次 · 英二 ' + ref.counts.II + ' 次'));
+        }
+        frequency.append(element('p','英语一 ' + ref.coverage.I + '；英语二 ' + ref.coverage.II + '。' +
+          (ref.count_mode === 'lemma' ? '含词形变化。' : '按原词形统计。') + '计数涵盖该词条各义项。'));
+        if (ref.source_form_counts && !showSurfaceFirst && (differentForm || ref.ambiguous_forms?.length)) {
+          frequency.append(element('p',head + ' 原词形：英一 ' + ref.source_form_counts.I + ' 次，英二 ' + ref.source_form_counts.II + ' 次。'));
+        }
+        if (ref.match_type === 'contiguous_phrase') frequency.append(element('p','词组统计连续出现的序列。'));
+        if (ref.ambiguous_forms?.length) frequency.append(element('p','同形词待定处单列：' + ref.ambiguous_forms.map(f => f.surface + ' ' + f.n + ' 处').join('、')));
+        if (ref.forms?.length) frequency.append(element('p','归并词形（两卷合计）：' + ref.forms.map(f => f.surface + ' ' + f.n).join('、')));
+        frequency.append(element('small','旧统考参考 ' + ref.counts.I_legacy + ' 次。' + ref.coverage.legacy));
+        resources.append(frequency);
+      } else if (hasContrast) {
+        resources.append(element('p', '词频暂不可用。'));
+      }
+      if (resources.childElementCount) {
+        if (entries.length > 1) resources.prepend(element('h4',head));
+        extras.append(resources);
+      }
+    }
+  }
+
+  for (const node of [...data.nodes].sort((a, b) => a.row - b.row || a.column - b.column)) {
+    const cell = element('div', undefined, 'sentence-node');
+    cell.style.setProperty('--node-area', `${node.row + 1} / ${node.column + 1} / span 1 / span ${node.span}`);
+    const url = data.node_links?.[node.id];
+    const tile = element(url ? 'a' : 'button', node.text, 'btn viz-tile');
+    if (url) {
+      tile.href = url;
+      tile.draggable = false;
+      tile.style.webkitUserDrag = 'none';
+      tile.addEventListener('dragstart', event => event.preventDefault());
+      tile.target = '_blank';
+      tile.rel = 'noopener';
+      tile.style.textDecoration = 'none';
+      tile.style.textAlign = 'center';
+      tile.style.boxSizing = 'border-box';
+    }
+    const button = addTrigger(tile, node, 'en');
+    button.id = root.id + '-' + node.id;
+    button.setAttribute('aria-pressed', 'false');
+    const role = element('div', node.role, 'sentence-role');
+    role.id = button.id + '-role';
+    role.lang = 'zh-Hans';
+    button.setAttribute('aria-describedby', role.id);
+    const chinese = element('div', translation(node), 'sentence-node-translation');
+    chinese.lang = 'zh-Hans';
+    cell.append(button, chinese, role);
+    const relations = element('div', undefined, 'sentence-relations');
+    for (const edge of data.edges.filter(e => e.from === node.id && e.kind !== 'backbone')) {
+      relations.append(element('div', edge.label + ' → ' + nodeById.get(edge.to).text));
+    }
+    if (relations.childElementCount) cell.append(relations);
+    cell.dataset.focus = String(node.id === readingFocus);
+    grid.append(cell);
+    elements.set(node.id, { cell, button });
+  }
+
+  function svgElement(tag, attributes) {
+    const el = document.createElementNS('http://www.w3.org/2000/svg', tag);
+    for (const [key, value] of Object.entries(attributes)) el.setAttribute(key, value);
+    return el;
+  }
+
+  function draw() {
+    if (!svg.getClientRects().length) return;
+    const box = diagram.getBoundingClientRect();
+    if (!box.width) return;
+    svg.setAttribute('viewBox', `0 0 ${box.width} ${box.height}`);
+    svg.replaceChildren();
+    const defs = svgElement('defs', {});
+    const colors = { backbone: '#89939b', modifier: '#086bc1', content: '#086bc1', reference: '#086bc1', logic: '#086bc1' };
+    for (const [kind, color] of Object.entries(colors)) {
+      const marker = svgElement('marker', { id: root.id + '-arrow-' + kind, viewBox: '0 0 10 10', refX: 9, refY: 5, markerWidth: 6, markerHeight: 6, orient: 'auto-start-reverse' });
+      marker.append(svgElement('path', { d: 'M 1 1 L 9 5 L 1 9', fill: 'none', stroke: color, 'stroke-width': 1.5 }));
+      defs.append(marker);
+    }
+    svg.append(defs);
+    const isRelevant = edge => edge.from === selected || edge.to === selected;
+    const selectedHasLinks = data.edges.some(isRelevant);
+    const stacked = getComputedStyle(grid).display !== 'grid';
+    for (const edge of data.edges) {
+      const startNode = nodeById.get(edge.from), endNode = nodeById.get(edge.to);
+      const a = elements.get(edge.from).button.getBoundingClientRect();
+      const b = elements.get(edge.to).button.getBoundingClientRect();
+      let x1, y1, x2, y2, d;
+      if (stacked) {
+        x1 = a.left - box.left - 3; x2 = b.left - box.left - 4;
+        y1 = a.top - box.top + a.height / 2; y2 = b.top - box.top + b.height / 2;
+        const lane = Math.max(2, Math.min(x1,x2) - Math.min(23, 8 + Math.abs(y1-y2) / 30));
+        const bend = Math.min(9, Math.abs(y2-y1)/3) * Math.sign(y2-y1);
+        d = `M ${x1} ${y1} Q ${lane} ${y1} ${lane} ${y1+bend} L ${lane} ${y2-bend} Q ${lane} ${y2} ${x2} ${y2}`;
+      } else if (startNode.row === endNode.row) {
+        const forward = a.left < b.left;
+        x1 = (forward ? a.right + 4 : a.left - 4) - box.left;
+        x2 = (forward ? b.left - 5 : b.right + 5) - box.left;
+        y1 = a.top - box.top + a.height / 2;
+        y2 = b.top - box.top + b.height / 2;
+        const adjacent = forward ? startNode.column + startNode.span === endNode.column
+                                 : endNode.column + endNode.span === startNode.column;
+        if (adjacent) d = `M ${x1} ${y1} L ${x2} ${y2}`;
+        else {
+          x1 = a.left - box.left + a.width / 2; x2 = b.left - box.left + b.width / 2;
+          y1 = a.top - box.top - 3; y2 = b.top - box.top - 3;
+          d = `M ${x1} ${y1} C ${x1} ${y1-20} ${x2} ${y2-20} ${x2} ${y2}`;
+        }
+      } else {
+        const upward = a.top > b.top;
+        x1 = a.left + a.width / 2 - box.left;
+        x2 = b.left + b.width / 2 - box.left;
+        const fromCell = elements.get(edge.from).cell.getBoundingClientRect();
+        const toCell = elements.get(edge.to).cell.getBoundingClientRect();
+        y1 = (upward ? a.top - 4 : fromCell.bottom + 5) - box.top;
+        y2 = (upward ? toCell.bottom + 5 : b.top - 5) - box.top;
+        const middle = (y1 + y2) / 2;
+        d = `M ${x1} ${y1} C ${x1} ${middle} ${x2} ${middle} ${x2} ${y2}`;
+      }
+      const emphasized = isRelevant(edge);
+      const path = svgElement('path', { d, fill: 'none', stroke: colors[edge.kind], 'stroke-width': emphasized ? 3 : 1.5,
+        'marker-end': `url(#${root.id}-arrow-${edge.kind})` });
+      if (selectedHasLinks) path.dataset.related = String(emphasized);
+      svg.append(path);
+    }
+  }
+
+  function restore(state) {
+    const stored = state?.privateContent;
+    if (stored?.diagramId === root.id && stored?.fingerprint === fingerprint) {
+      select(stored.selected, false);
+    }
+  }
+  if (primary) restore(window.openai?.widgetState);
+  if (primary) window.addEventListener('openai:set_globals', event => {
+    if (event.detail?.globals && Object.prototype.hasOwnProperty.call(event.detail.globals, 'widgetState')) restore(event.detail.globals.widgetState);
+  });
+  const layoutObserver = new ResizeObserver(draw);
+  layoutObserver.observe(diagram);
+  // The standalone reader owns scrolling. Report the authorized fragment's intrinsic height.
+  if (primary && window.parent !== window && location.pathname.startsWith('/english/a/')) {
+    window.addEventListener('message', event => {
+      if (event.source !== window.parent || event.data?.type !== 'english-focus-word') return;
+      const form = event.data.form;
+      const node = data.nodes.find(n => n.vocabulary?.some(w => w.source_form === form));
+      if (node) select(node.id, false, null, form);
+    });
+    let reportedHeight = 0;
+    new ResizeObserver(() => {
+      const bounds = root.getBoundingClientRect();
+      if (!bounds.width) return;
+      const height = Math.ceil(bounds.height + 20);
+      if (height !== reportedHeight) {
+        reportedHeight = height;
+        window.parent.postMessage({type:'english-figure-height', height}, '*');
+      }
+    }).observe(root);
+  }
+  return () => {
+    layoutObserver.disconnect();
+    for (const dispose of childMaps.splice(0)) dispose();
+  };
+})(document.getElementById('__ROOT_ID__'), JSON.parse(document.getElementById('__ROOT_ID__-data').textContent), true);
+</script>

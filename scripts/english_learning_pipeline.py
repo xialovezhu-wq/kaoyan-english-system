@@ -11,6 +11,8 @@ if str(ROOT) not in sys.path:
 
 if len(sys.argv) > 1 and sys.argv[1] in {"query-memory-context", "build-memory-index", "memory-status", "recover-memory-closeout"}:
     from english_pipeline.memory_cli import main
+elif len(sys.argv) > 1 and sys.argv[1] in {"query-sentence-visual", "query-concordance", "rebuild-sentence-teaching"}:
+    from english_pipeline.sentence_teaching_cli import main
 elif len(sys.argv) > 1 and sys.argv[1] == "query-personal-summary":
     from english_pipeline.teaching_query_cli import main
 else:

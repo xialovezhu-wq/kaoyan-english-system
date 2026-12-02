@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 NAMES = (
     "kaoyan-english-intensive-reading", "kaoyan-english-reading-intake",
     "kaoyan-english-vocab-export", "kaoyan-english-daily-intake-curation",
+    "kaoyan-english-web-bundle", "kaoyan-english-web-return",
 )
 
 
@@ -23,7 +24,12 @@ def verify(skills_root: Path, installed_root: Path | None = None) -> dict:
     failures = []
     references = set()
     checked = []
-    for name in NAMES:
+    def english_dirs(root):
+        return {p.name for p in root.glob("kaoyan-english-*") if p.is_dir()}
+
+    source_names = english_dirs(skills_root)
+    installed_names = english_dirs(installed_root) if installed_root is not None else set()
+    for name in sorted(set(NAMES) | source_names | installed_names):
         folder = skills_root / name
         path = folder / "SKILL.md"
         if not path.is_file():
@@ -36,12 +42,13 @@ def verify(skills_root: Path, installed_root: Path | None = None) -> dict:
         if front is None or not re.search(r"(?m)^description:\s*\S.+$", front.group(1)):
             failures.append(f"missing trigger description: {name}")
         yaml = folder / "agents/openai.yaml"
-        if not yaml.is_file() or "$" + name not in yaml.read_text(encoding="utf-8"):
+        if not yaml.is_file() or not re.search(
+                r"\$" + re.escape(name) + r"(?![\w-])", yaml.read_text(encoding="utf-8")):
             failures.append(f"missing matching UI invocation: {name}")
         for source in folder.rglob("*.md"):
             body = source.read_text(encoding="utf-8")
-            for reference in re.findall(r"\breferences/[A-Za-z0-9_.-]+\.md", body):
-                target = folder / reference
+            for owner, reference in re.findall(r"(?:(kaoyan-english-[a-z-]+)/)?\b(references/[A-Za-z0-9_.-]+\.md)", body):
+                target = (skills_root / owner if owner else folder) / reference
                 references.add(str(target))
                 if not target.is_file():
                     failures.append(f"broken reference: {name}/{reference}")
@@ -64,9 +71,15 @@ def verify(skills_root: Path, installed_root: Path | None = None) -> dict:
                 if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
                 and node.func.attr == "add_parser" and node.args
                 and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str)}
+    for node in ast.walk(tree):
+        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "add_parser"):
+            continue
+        for kw in node.keywords:
+            if kw.arg == "aliases" and isinstance(kw.value, (ast.Tuple, ast.List)):
+                commands.update(v.value for v in kw.value.elts if isinstance(v, ast.Constant) and isinstance(v.value, str))
     for command in ("capture", "recover-segment-gate", "resolve-source", "query-learning-context",
                     "validate-package", "validate-formal-receipt", "complete-article", "apply-nightly",
-                    "export-publication-sources"):
+                    "plan-local-intake", "author-local-day", "bind-local-actions", "export-publication-sources"):
         if command not in commands:
             failures.append(f"required actual command missing: {command}")
     for required in ("prompts/codex_prompt.md", "schema/schema.md", "schema/protected_exam_analysis.md",

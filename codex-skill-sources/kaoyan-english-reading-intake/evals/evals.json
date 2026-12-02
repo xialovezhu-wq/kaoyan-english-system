@@ -1,0 +1,62 @@
+{
+  "skill_name": "kaoyan-english-reading-intake",
+  "evals": [
+    {
+      "id": 1,
+      "prompt": "把这篇文章、题目选项、原文图和解析图保存下来，后面再逐句问。",
+      "expected_output": "Creates stable source and unit identities, protects answer-bearing material, and seals the complete ordered conversation plus supplied images into an immutable package with hashes and zero formal/background work.",
+      "files": [],
+      "expectations": [
+        "Preserves every supplied user and assistant message in order.",
+        "Binds question/source image attachments by role, bytes and SHA-256.",
+        "Records missing metadata in missing_fields instead of dropping the package.",
+        "Creates only raw package evidence and starts no external or background work."
+      ]
+    },
+    {
+      "id": 2,
+      "prompt": "这段还没弄懂，先把目前的对话和题图保存。",
+      "expected_output": "Seals the supplied evidence for this unit and returns the verified independent-unit receipt, including any actual gaps.",
+      "files": [],
+      "expectations": [
+        "An unfinished learning outcome can be preserved as observed.",
+        "Reports english_package_receipt_v3, segment_gate_status=ready and the package location after a successful save.",
+        "This unit can be saved independently of preceding capture tokens.",
+        "Keeps formal_write_count at zero."
+      ]
+    },
+    {
+      "id": 3,
+      "prompt": "文章页和正式库都找不到这段旧对话，但 Obsidian 有一个 raw_archive_locator；只重开第 2 条消息，不要扫盘。",
+      "expected_output": "Uses the exact package locator fallback, verifies T9 identity and all archive hashes, and returns only message sequence 2.",
+      "files": [],
+      "expectations": [
+        "Does not scan or enumerate the archive volume.",
+        "Fails closed on an unsafe relative path or hash drift.",
+        "Keeps explanation attachments protected."
+      ]
+    },
+    {
+      "id": 4,
+      "prompt": "按原 thread_ref 和 continuation token 恢复那份旧版 v2 包。如果那条旧链没有核实，先停在原链的恢复状态。",
+      "expected_output": "Uses the legacy recovery entry only for the named v2 chain and reports its verified or pending status.",
+      "files": [],
+      "expectations": [
+        "Uses the original thread and immutable package identity.",
+        "Retains the original package on a failed check.",
+        "Recovery of this old chain is separate from independent v3 saves."
+      ]
+    },
+    {
+      "id": 5,
+      "prompt": "保存这张原文图和解析图；以后正式入库可以清理快速包，但 Obsidian 不能引用快速包路径。",
+      "expected_output": "Seals both attachments in the immutable package and explicitly leaves display promotion to a package-external formal sidecar.",
+      "files": [],
+      "expectations": [
+        "Does not write package, attachment, local absolute or T9 absolute paths into the article.",
+        "Keeps explanation material protected.",
+        "Does not mutate the immutable package for future display promotion."
+      ]
+    }
+  ]
+}

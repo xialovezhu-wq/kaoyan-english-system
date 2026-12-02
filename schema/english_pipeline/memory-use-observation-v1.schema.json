@@ -1,0 +1,98 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://local.kaoyan-english/schema/english_pipeline/memory-use-observation-v1.schema.json",
+  "title": "Private English capture tool observation",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "unit_binding", "queries", "visual_assets", "public_explanations", "status", "omissions", "learning_gain", "formal_write_count", "learning_event_write_count", "observation_sha256"],
+  "properties": {
+    "schema_version": {"const": "english_memory_use_observation_v1"},
+    "unit_binding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["session_id", "package_id", "package_canonical_sha256", "source_id", "source_hash", "unit_id", "sentence_sha256", "question_id", "answer_exposure", "start_line", "end_line", "turn_ids"],
+      "properties": {
+        "session_id": {"type": "string", "minLength": 1},
+        "package_id": {"type": "string", "pattern": "^EN-PKG-[0-9]{8}-[A-F0-9]{16}$"},
+        "package_canonical_sha256": {"$ref": "#/$defs/digest"},
+        "source_id": {"type": ["string", "null"]},
+        "source_hash": {"type": ["string", "null"]},
+        "unit_id": {"type": ["string", "null"]},
+        "sentence_sha256": {"anyOf": [{"$ref": "#/$defs/digest"}, {"type": "null"}]},
+        "question_id": {"type": ["string", "null"]},
+        "answer_exposure": {"enum": ["answer_free", "protected"]},
+        "start_line": {"type": "integer", "minimum": 1},
+        "end_line": {"type": "integer", "minimum": 1},
+        "turn_ids": {"type": "array", "items": {"type": "string"}, "uniqueItems": true}
+      }
+    },
+    "queries": {
+      "type": "array",
+      "maxItems": 12,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["call_id", "call_line", "result_line", "result_sha256", "generation", "evidence"],
+        "properties": {
+          "call_id": {"$ref": "#/$defs/call"},
+          "call_line": {"type": "integer", "minimum": 1},
+          "result_line": {"type": "integer", "minimum": 1},
+          "result_sha256": {"$ref": "#/$defs/digest"},
+          "generation": {"$ref": "#/$defs/digest"},
+          "evidence": {
+            "type": "array", "minItems": 1, "maxItems": 8,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["episode_id", "point_key", "summary_sha256", "scope_match", "visibility", "status"],
+              "properties": {
+                "episode_id": {"type": "string", "minLength": 1, "maxLength": 512},
+                "point_key": {"type": "string", "minLength": 1, "maxLength": 256},
+                "summary_sha256": {"$ref": "#/$defs/digest"},
+                "scope_match": {"enum": ["exact_unit", "same_article", "other_article"]},
+                "visibility": {"enum": ["answer_free", "protected"]},
+                "status": {"const": "supplied"}
+              }
+            }
+          }
+        }
+      }
+    },
+    "visual_assets": {
+      "type": "array",
+      "maxItems": 12,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["call_id", "asset_sha256", "template_version", "template_sha256", "config_sha256"],
+        "properties": {
+          "call_id": {"$ref": "#/$defs/call"},
+          "asset_sha256": {"$ref": "#/$defs/digest"},
+          "template_version": {"const": "english-tense-timeline-v1"},
+          "template_sha256": {"$ref": "#/$defs/digest"},
+          "config_sha256": {"$ref": "#/$defs/digest"}
+        }
+      }
+    },
+    "public_explanations": {
+      "type": "array",
+      "maxItems": 32,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["message_id", "line"],
+        "properties": {"message_id": {"type": "string"}, "line": {"type": "integer", "minimum": 1}}
+      }
+    },
+    "status": {"enum": ["supplied", "unknown"]},
+    "omissions": {"type": "array", "items": {"type": "string"}, "uniqueItems": true},
+    "learning_gain": {"const": "not_assessed"},
+    "formal_write_count": {"const": 0},
+    "learning_event_write_count": {"const": 0},
+    "observation_sha256": {"$ref": "#/$defs/digest"}
+  },
+  "$defs": {
+    "digest": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+    "call": {"type": "string", "pattern": "^[A-Za-z0-9_.:-]{1,160}$"}
+  }
+}

@@ -20,6 +20,172 @@
     "history_coverage_status": {"enum": ["complete_local_date", "package_subset", "needs_user_excluded"]},
     "history_excluded_package_ids": {"type": "array", "items": {"type": "string"}},
     "teaching_cues": {"type": "object"},
+    "display_review": {
+      "type": "object",
+      "required": [],
+      "properties": {
+        "spans": {
+          "type": "array",
+          "maxItems": 8,
+          "items": {
+            "type": "object",
+            "required": [
+              "id",
+              "start",
+              "end",
+              "text",
+              "role"
+            ],
+            "properties": {
+              "start": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "end": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "text": {
+                "type": "string",
+                "minLength": 1
+              },
+              "id": {
+                "type": "string"
+              },
+              "role": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "arcs": {
+          "type": "array",
+          "maxItems": 2,
+          "items": {
+            "type": "object",
+            "required": [
+              "head",
+              "dependent",
+              "relation"
+            ],
+            "properties": {
+              "head": {
+                "type": "string"
+              },
+              "dependent": {
+                "type": "string"
+              },
+              "relation": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "focus_span_ids": {
+          "type": "array",
+          "maxItems": 2,
+          "items": {
+            "type": "string"
+          }
+        },
+        "translation": {
+          "type": "string",
+          "maxLength": 400
+        },
+        "translation_focus": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "reading_cue": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "first_break": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "occurrences": {
+          "type": "array",
+          "maxItems": 12,
+          "items": {
+            "type": "object",
+            "required": [
+              "start",
+              "end",
+              "text"
+            ],
+            "properties": {
+              "start": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "end": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "text": {
+                "type": "string",
+                "minLength": 1
+              },
+              "reviewed_sense_id": {
+                "type": "string",
+                "maxLength": 96
+              },
+              "sense_label": {
+                "type": "string",
+                "maxLength": 24
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "evidence_refs": {
+          "type": "array",
+          "maxItems": 8,
+          "items": {
+            "type": "object"
+          }
+        },
+        "evidence_roles": {
+          "type": "object",
+          "required": [],
+          "properties": {
+            "first_attempt": {
+              "type": "array",
+              "maxItems": 1,
+              "items": {
+                "type": "object"
+              }
+            },
+            "hints": {
+              "type": "array",
+              "maxItems": 8,
+              "items": {
+                "type": "object"
+              }
+            },
+            "correction": {
+              "type": "array",
+              "maxItems": 1,
+              "items": {
+                "type": "object"
+              }
+            },
+            "later_independent_attempt": {
+              "type": "array",
+              "maxItems": 1,
+              "items": {
+                "type": "object"
+              }
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
     "vocabulary_candidates": {"type": "array", "maxItems": 16},
     "package_bindings": {"type": "array", "maxItems": 32, "items": {"type": "object"}},
     "formal_refs": {"type": "object"},

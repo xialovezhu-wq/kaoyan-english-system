@@ -1,9 +1,10 @@
-"""Formal-closure gate for a new DeepSeek article vocabulary export task."""
+"""Bind a local article vocabulary export to its complete evidence and trusted formal closures."""
 from __future__ import annotations
 
 from pathlib import Path
 from typing import Any
 
+from .cold_storage import cold_artifacts, cold_directory, guard_write
 from .archive import VolumeContract, _parse_locator, resolve_archived_package_from_pointer
 from .backlog import (_local_package_record, _open_transactions_by_package,
                       _trusted_consumed_pointer)
@@ -14,22 +15,17 @@ from .learning_state import formal_versions
 from .packages import complete_article_packages, validate_conversation_package
 from .review_status import (effective_mastered_ids, effective_mastered_norms,
                             effective_review_status, load_review_status_ledger)
-from .sources import build_source_catalog
-from .util import atomic_write_json, load_json, object_sha256
+from .sources import package_article_binding as _source_binding, package_article_ids, package_belongs_to_article
+from .util import canonical_bytes, atomic_write_json, load_json, object_sha256
 
 
 SCHEMA = "english_vocab_formal_handoff_v1"
 
 
-def _source_binding(repo: Path, source_id: str) -> dict[str, Any]:
-    matches = [row for row in build_source_catalog(repo)["entries"] if row["source_id"] == source_id]
-    if len(matches) != 1:
-        raise ValidationError("vocab handoff source_id is missing or ambiguous")
-    return matches[0]
-
-
 def _package_rows(repo: Path, state: Path, source_id: str,
-                  archive_contract: VolumeContract | None) -> list[dict[str, Any]]:
+                  archive_contract: VolumeContract | None, *, binding: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+    binding = binding or _source_binding(repo, source_id)
+    names = package_article_ids(binding)
     rows: list[dict[str, Any]] = []
     seen: set[str] = set()
     open_transactions = _open_transactions_by_package(state)
@@ -37,7 +33,7 @@ def _package_rows(repo: Path, state: Path, source_id: str,
         if not root.is_dir():
             continue
         manifest = validate_conversation_package(root)
-        if manifest.get("source_identity", {}).get("source_id") != source_id:
+        if not package_belongs_to_article(manifest["source_identity"], binding):
             continue
         record = _local_package_record(state, root, open_transactions)
         rows.append({"package_id": manifest["package_id"],
@@ -59,7 +55,7 @@ def _package_rows(repo: Path, state: Path, source_id: str,
             locator_data = _parse_locator(locator.read_text(encoding="utf-8"))
         except (OSError, ValueError, ValidationError):
             continue
-        if source_id not in locator_data.get("retrieval_keys", []):
+        if names.isdisjoint(locator_data.get("retrieval_keys", [])):
             continue
         pointer = load_json(pointer_path)
         digest = str(pointer.get("package_sha256", ""))
@@ -80,7 +76,7 @@ def _package_rows(repo: Path, state: Path, source_id: str,
         )
         root.relative_to(volume["subject_root"])
         manifest = validate_conversation_package(root)
-        if (manifest.get("source_identity", {}).get("source_id") != source_id
+        if (not package_belongs_to_article(manifest["source_identity"], binding)
                 or manifest["package_canonical_sha256"] != digest):
             raise ValidationError("archived vocab handoff package differs from its source binding")
         rows.append({"package_id": package_id, "package_sha256": digest,
@@ -124,19 +120,19 @@ def _formal_context(repo: Path) -> dict[str, Any]:
     }
 
 
+@cold_artifacts("vocab-handoff")
 def create_vocab_handoff(repo_root: Path, state_dir: Path, *, source_id: str,
                          output_dir: Path | None = None,
                          archive_contract: VolumeContract | None = None) -> dict[str, Any]:
     repo = repo_root.resolve(strict=True)
     state = state_dir.resolve()
     binding = _source_binding(repo, source_id)
-    rows = _package_rows(repo, state, source_id, archive_contract)
+    source_id = binding["source_id"]
+    rows = _package_rows(repo, state, source_id, archive_contract, binding=binding)
     if not rows:
         raise ValidationError("VOCAB_HANDOFF_PENDING: no exact conversation packages for this source")
     web_rows = [row for row in rows if row["review_route"] == "web"]
-    if not web_rows:
-        raise ValidationError("VOCAB_HANDOFF_PENDING: no new web-review packages for this source")
-    incomplete = [row for row in web_rows if row["closure_status"] != "already_consumed"]
+    incomplete = [row for row in rows if row["closure_status"] != "already_consumed"]
     if incomplete:
         detail = ", ".join(
             f"{row['package_id']}:{row['closure_status']}"
@@ -166,11 +162,12 @@ def create_vocab_handoff(repo_root: Path, state_dir: Path, *, source_id: str,
         "source_hash": binding["source_hash"], "source_article": binding["source_article"],
         "article_completion_receipt": completion_binding,
         "packages": rows, "required_web_package_count": len(web_rows),
-        "legacy_evidence": [row for row in rows if row["review_route"] != "web"],
+        "required_package_count": len(rows),
+        "legacy_evidence": [row for row in rows if row["review_route"] == "legacy_unspecified"],
         "formal_context": formal,
         "task_entry": {
-            "task_kind": "new_deepseek_vocab_export",
-            "model": "DeepSeek V4.1 Flash",
+            "task_kind": "current_session_vocab_export",
+            "model": "current_session_model",
             "provider_policy": "preserve the user's selected official or OpenCode provider identity; no override or fallback",
             "skill": "$kaoyan-english-vocab-export",
             "instruction": "Read this exact handoff and its completion snapshot, then produce the current full BBDC A/B/C output. Do not write formal data.",
@@ -179,13 +176,19 @@ def create_vocab_handoff(repo_root: Path, state_dir: Path, *, source_id: str,
     }
     handoff_id = "EN-VOCAB-HANDOFF-" + object_sha256(core)[:24].upper()
     receipt = {**core, "handoff_id": handoff_id}
-    destination = output_dir or state / "vocab-handoffs" / source_id
-    target = destination / f"{handoff_id}.json"
+    legacy_target = state / "vocab-handoffs" / source_id / f"{handoff_id}.json"
+    if output_dir is None and legacy_target.is_file():
+        target = legacy_target
+    else:
+        destination = cold_directory(output_dir or state / "vocab-handoffs" / source_id / handoff_id,
+                                     "vocab-handoffs", handoff_id, explicit=output_dir is not None)
+        target = destination / f"{handoff_id}.json"
     if target.exists():
         if load_json(target) != receipt:
             raise IdempotencyConflict("vocab handoff receipt differs at its deterministic identity")
         status = "idempotent_noop"
     else:
+        guard_write(target, canonical_bytes(receipt))
         atomic_write_json(target, receipt)
         status = "created"
     return {"status": status, "handoff_id": handoff_id, "handoff_path": str(target),
@@ -194,7 +197,7 @@ def create_vocab_handoff(repo_root: Path, state_dir: Path, *, source_id: str,
                 state / "receipts" / "completion" / completion["study_date"]
                 / f"{completion['receipt_id']}.json"
             ),
-            "new_task_model": "DeepSeek V4.1 Flash",
-            "new_task_prompt": f"Use $kaoyan-english-vocab-export and read {target} to produce the full BBDC output.",
+            "next_action": "continue_vocab_export_in_current_session",
+            "required_package_count": len(rows),
             "package_count": len(rows), "required_web_package_count": len(web_rows),
             "formal_version": formal["formal_version"], "formal_write_count": 0}

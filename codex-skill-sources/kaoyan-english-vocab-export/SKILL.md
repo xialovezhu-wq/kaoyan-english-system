@@ -1,13 +1,19 @@
 ---
 name: kaoyan-english-vocab-export
-description: "Produce a source-backed A/B/C or full BBDC vocabulary export. For the new web workflow, start only from a formal-ready handoff after local GPT-6 has applied reviewed advice; preserve the user's selected DeepSeek V4.1 Flash provider and current mastery state."
+description: 用户要求导出不背单词 A/B/C 或完整英语词表时，按正式回执、当前复习状态和来源生成词表。
 ---
+
+<!-- codex-local-html:begin -->
+本机 Codex 展示本科 HTML 时，沿原生入口提交本轮获准内容。新建、切换和同页讲解更新都用 `present`，选中目标标签并核对本轮修订及指定区块。单独展示已登记实体用 `codex_browser.present_html(subject="english", entity_key=原生标识)`。普通 HTML 成品传 `source`。省略 `mode` 时沿用本聊天对该页的显示选择。明确选择侧栏时用 `mode="sidebar"` 在当前聊天窗口打开或切回目标页，指定更新文字可传 `expected_text`。尚待宿主呈现时按 `panel_url` 补投，验回屏幕上的本轮内容。本人明确只要链接时才用 `mode="link"`，聊天使用 `chat_url`。 本轮指定的原生交付格式、应用或显示位置优先。
+<!-- codex-local-html:end -->
 
 # Kaoyan English Vocab Export
 
+路径按[当前机器路径](../kaoyan-english-intensive-reading/references/local-paths.md)定位；下列仓库相对命令在已核验的英语根目录运行，复用当前 Python。已知本轮路径时直接继续，不在普通学习回合增加环境审计。
+
 ## Role
 
-Produce a source-backed output-only A/B/C or full BBDC list from the verified article and exact packages. In the new web workflow, local GPT-6 owns review and formal application; a new user-selected DeepSeek V4.1 Flash task owns the BBDC output only after the formal-ready handoff passes.
+Produce a source-backed output-only A/B/C or full BBDC list from the verified article and exact packages. The current session owns the requested output after verifying formal closure, the raw article, exact evidence and effective exclusions.
 
 ## Required reading
 
@@ -21,8 +27,8 @@ Read these output contracts on first use; reuse unchanged references. The curren
 
 ## Workflow
 
-1. Resolve the canonical source_id.
-2. For a new web-review article, run `/usr/local/bin/python3 /Users/your-user/Documents/kaoyan-english/scripts/english_vocab_handoff.py --source-id ID` only after local GPT-6 has formally applied the reviewed advice. Require its formal-ready handoff and open a new task with the user's selected `DeepSeek V4.1 Flash` provider identity. Do not override, merge or fall back between the official and OpenCode providers.
+1. Resolve the requested article in the native catalog. Its canonical source_id and verified reference_id select the same version and package set. Use the canonical ID for a new handoff.
+2. For a formal-ready article, run `python3 scripts/english_vocab_handoff.py --source-id ID` after formal closure. Continue from the returned local snapshot in this same session. Do not override, merge or fall back between the official and OpenCode providers.
 3. Read the handoff's verified english_article_completion_receipt_v2 with exact package_ids/package_sha256s and its freshly read formal_version. An older explicit output-only export may still be produced through references/article-completion-contract.md, but it must not be called formal-ready.
 4. Reopen the article and the exact package snapshot, including packages reached by
    existing exact local archive pointers. Preserve their complete conversations and
@@ -31,7 +37,8 @@ Read these output contracts on first use; reuse unchanged references. The curren
 5. If relevant, use `query-learning-context` for exact bank/SP IDs or an unambiguous
    English alias. It rereads current formal values and corrections, including a later
    reactivation that supersedes older mastery. Support is a bounded locator/context
-   aid, not an article-completeness authority.
+   aid, not an article-completeness authority. Personal teaching hints, guided
+   revisions and words present in an earlier export do not set mastery or exclusion.
 6. Exclude currently mastered and review-excluded items using the effective ledger,
    then compare master_bank and deduplicate. Keep historical mastery proof when a
    later real failure reactivates an item. A same-sense bank match remains in this
@@ -57,9 +64,17 @@ Use references/output-template.md. Preserve source sentence, package evidence, m
 ## Stop rules
 
 - Active source_id missing: ask only for the smallest identifier.
-- New web packages lack trusted formal, support, display or archive closure: stop at `VOCAB_HANDOFF_PENDING`; do not create or claim a formal-ready handoff.
+- Article packages lack trusted formal, support, display or archive closure: stop at `VOCAB_HANDOFF_PENDING`; do not create or claim a formal-ready handoff.
 - No verified conversation packages: report completion unsaved.
 - Source sentence missing: mark needs_context.
 - Validation fails: do not fabricate a list or receipt.
 
-教学摘要、提示后复述和旧词表只可帮助核对来源或理解断点。是否已掌握及是否排除某词，由正式有效状态和独立证据决定。
+## 冷产物与本地热资料（2026-10-11）
+
+新交接 ZIP、网页返回原件、审阅过程、文章完成快照和词表交接默认写入 `/Volumes/T9-Data/02_英语/网页交接与过程资料/` 下各自的产物 ID 目录。原生入口会校验 T9 挂载与 UUID、建立必要的本地目录定位链接，并在完成或保全部分结果后调用 `storage_map_root/cold_storage.py` 登记文件路径与 SHA-256；登记失败保留已经生成的原件并明确报告，不能当作学习完成。自定义 `output_dir` 同样必须通过 T9 校验，外盘不可用时不得回落本地或建立假的挂载目录。
+
+手工产生的交接/词表/过程成品也按独立 ID 目录保存到上述英语 T9 根路径；写入前调用中央 `ensure_output_path(path, 'english')`，关闭文件后调用 `register_tree(path, subject='english', purpose='实际用途', aliases=())` 并读回登记结果。已有 `exports` 兼容链接可继续定位，但新产物仍须校验与登记；不要把大型中间文件改写到本地临时目录。
+
+个人摘要、题卡/题图、当前学习上下文、原生查询缓存、运行依赖，以及 `web-review/holds`、locks、archive-pointers、completion 小回执与其余热 views 继续留本地。不得迁移整个 `intake`、`web-review` 或 `views`。旧完整产物保持原地址可读和幂等；确需继续写旧冷 ID 时，仅在精确目录完成复制、逐文件校验、T9 登记回执读回后改建兼容链接，保留原身份和全部内容。中断按同 ID 恢复，不新建学习身份、不重复正式 apply。
+
+选中词义或复制模型建议只影响精读展示。词表仍依据正式回执、当前复习状态和原始依据生成。

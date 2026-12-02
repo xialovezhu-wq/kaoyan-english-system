@@ -4,7 +4,7 @@ This branch applies to an explicitly authorized daily correction/answer/review o
 downloaded A/B/C/D result that the local subject reviewer is processing. A generated
 plan or explanation is not evidence that the learner attempted or mastered an item.
 
-Preserve the complete original package, user response and external result first.
+For a local daily answer, correction or evening review, preserve the actual user response and the complete local package. Use daily origin with null task_id and source_commit, then route the authorized formal change through plan-local-intake. The following external-result provenance applies only when an actual historical return is supplied. Preserve its original bytes.
 `capture --input-json` uses the existing segment/token contract. For a web result,
 `source.web_result` binds exactly `origin` (`project-A` through `project-D`), `task_id`
 and the actually read Git `source_commit`. The external response and supplied files
@@ -86,16 +86,20 @@ do not directly edit CSV to bypass the writer.
 
 Freeze and apply through the normal v3 actions/support preflight contract. Formal
 events are atomically committed to `bank/learning_events.jsonl` in the same writer
-transaction. Current formal values are reread by `query-learning-context` every turn;
-the formal closeout invalidates related derived state immediately. It then requests
-one deterministic asynchronous publication after the formal lock is released.
+transaction. The formal closeout invalidates affected derived state and tracks
+personal-summary/memory-index completion. Teaching reads `query-memory-context`
+only for new points, known updates or explicit refreshes; it can reuse applicable
+same-unit records. Exact formal maintenance still uses `query-learning-context`
+when current formal values are required. Publication runs after the formal lock is released.
 After support, display, archive and requested cleanup finish, the archive closeout
 requests a separate stable publication version from the same writer event and the
 existing content/dependency hashes. The version identity contains no new learning
 event, timestamp or PID; an already-published early snapshot cannot swallow the
 final archive snapshot, and an unchanged closeout retry is idempotent.
 Cloud failure cannot roll back local facts or authorize another apply. Resume only
-the named support/display/archive/publication component using the original closeout.
+the named support/personal_summary/memory_index/display/archive/publication component
+using the original closeout. Pedagogical correction and retraction of a prior claim
+are distinct: a retraction must name its old target and exact correction evidence.
 
 For a failed final publication, explicitly use `archive-nightly --manifest PATH
 --writer-receipt PATH --retry-publication` or `recover-nightly --transaction PATH
@@ -108,5 +112,3 @@ Publication still runs after releasing the formal lock.
 ## English project E
 
 The English-only `project-E` route is owned by kaoyan-english-web-return. It preserves exact downloaded advice and local decisions as explicitly labelled model artifacts, not fabricated learner messages. Original study_date stays with the original package; the generated E adjudication observed_at must equal the exact supplementary package actual capture timestamp. No mastery or review eligibility is inferred from accepted/modified/rejected. Only this route seals web_review_id and reviewed action hashes for native writer admission.
-
-Verify the bound personal summary and memory index as separate post-commit steps when enabled. Teaching reads the bounded memory context. Formal maintenance continues to use the exact formal event entrypoint.

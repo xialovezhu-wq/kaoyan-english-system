@@ -13,6 +13,9 @@
 !/schema/
 !/scripts/
 !/tests/
+!/prompts/
+/prompts/*
+!/prompts/codex_prompt.md
 
 # Machine state and credentials
 .DS_Store

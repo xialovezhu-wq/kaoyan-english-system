@@ -31,7 +31,7 @@
           "package_id": {"type": "string"},
           "study_date": {"type": "string", "format": "date"},
           "reason": {"type": ["string", "null"]},
-          "pending_component": {"enum": ["support_refresh", "display_assets", "locator", "archive", "cleanup", null]}
+          "pending_component": {"enum": ["formal_transaction", "personal_summary", "memory_index", "support_refresh", "display_assets", "locator", "archive", "cleanup", null]}
         }
       }
     }

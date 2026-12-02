@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import tempfile
 import unicodedata
 import fcntl
@@ -69,6 +70,47 @@ def text_sha256(value: str) -> str:
 
 def normalize_sentence(value: str) -> str:
     return " ".join(unicodedata.normalize("NFC", value).split())
+
+
+def _learner_ranges(message: Any, source_text: str):
+    if not isinstance(message, dict) or message.get("role") != "user" or not isinstance(message.get("content"), str):
+        return
+    text = message["content"]
+    start = 0
+    for span in (text.split(source_text) if source_text else [text]):
+        if re.search(r"(?m)^[ \t]{0,3}>", span):
+            offset = 0
+            for part in re.split(r"(\r?\n[ \t]*\r?\n)", span):
+                prefix = re.split(r"(?m)^[ \t]{0,3}>", part, maxsplit=1)[0]
+                if prefix.strip():
+                    yield start + offset, start + offset + len(prefix)
+                offset += len(part)
+        elif span.strip():
+            yield start, start + len(span)
+        start += len(span) + len(source_text)
+
+
+def learner_message_spans(message: Any, source_text: str = "") -> tuple[str, ...]:
+    """Read learner-authored spans without treating a quoted source as their words."""
+    return tuple(message["content"][a:b] for a, b in _learner_ranges(message, source_text))
+
+
+def learner_quote_at(message: dict, source_text: str, quote: str, offset: int) -> bool:
+    end = offset + len(quote)
+    return (message["content"][offset:end] == quote
+            and any(a <= offset and end <= b for a, b in _learner_ranges(message, source_text)))
+
+
+def captured_reference_text(conversation: Path) -> str:
+    path = conversation.with_name("source.json")
+    if conversation.name != "conversation.json" or not path.is_file():
+        return ""
+    source = load_json(path)
+    if source.get("schema_version") != "english_conversation_source_v1":
+        return ""
+    identity = source.get("identity")
+    text = identity.get("source_sentence") if isinstance(identity, dict) else None
+    return text if isinstance(text, str) and text.strip() else ""
 
 
 def sentence_sha256(value: str) -> str:

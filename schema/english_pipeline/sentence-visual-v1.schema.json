@@ -1,0 +1,185 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://local.kaoyan-english/schema/english_pipeline/sentence-visual-v1.schema.json",
+  "title": "Verified answer-free English sentence visual",
+  "type": "object",
+  "required": [
+    "source_hash",
+    "sentence_sha256",
+    "support_record_sha256",
+    "source_id",
+    "sentence_id",
+    "visibility",
+    "scope_bindings",
+    "offset_unit",
+    "original_sentence",
+    "source_locator",
+    "evidence_refs",
+    "schema_version",
+    "renderer_version",
+    "tokens",
+    "spans",
+    "arcs",
+    "focus_span_ids"
+  ],
+  "properties": {
+    "source_hash": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "sentence_sha256": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "support_record_sha256": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "source_id": {
+      "type": "string"
+    },
+    "sentence_id": {
+      "type": "string"
+    },
+    "visibility": {
+      "const": "answer_free"
+    },
+    "scope_bindings": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 1
+    },
+    "offset_unit": {
+      "const": "unicode_codepoint"
+    },
+    "original_sentence": {
+      "type": "string",
+      "minLength": 1
+    },
+    "source_locator": {
+      "type": "object"
+    },
+    "evidence_refs": {
+      "type": "array",
+      "minItems": 1
+    },
+    "spans": {
+      "type": "array",
+      "maxItems": 8,
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "start",
+          "end",
+          "text",
+          "role"
+        ],
+        "properties": {
+          "start": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "end": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "text": {
+            "type": "string",
+            "minLength": 1
+          },
+          "id": {
+            "type": "string"
+          },
+          "role": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "arcs": {
+      "type": "array",
+      "maxItems": 2,
+      "items": {
+        "type": "object",
+        "required": [
+          "head",
+          "dependent",
+          "relation"
+        ],
+        "properties": {
+          "head": {
+            "type": "string"
+          },
+          "dependent": {
+            "type": "string"
+          },
+          "relation": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "focus_span_ids": {
+      "type": "array",
+      "maxItems": 2,
+      "items": {
+        "type": "string"
+      }
+    },
+    "translation": {
+      "type": "string",
+      "maxLength": 400
+    },
+    "translation_focus": {
+      "type": "string",
+      "maxLength": 40
+    },
+    "reading_cue": {
+      "type": "string",
+      "maxLength": 80
+    },
+    "first_break": {
+      "type": "string",
+      "maxLength": 100
+    },
+    "schema_version": {
+      "const": "english_sentence_visual_v1"
+    },
+    "renderer_version": {
+      "type": "string"
+    },
+    "tokens": {
+      "type": "array",
+      "maxItems": 8192,
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "start",
+          "end",
+          "text"
+        ],
+        "properties": {
+          "start": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "end": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "text": {
+            "type": "string",
+            "minLength": 1
+          },
+          "id": {
+            "type": "integer"
+          }
+        }
+      }
+    }
+  }
+}

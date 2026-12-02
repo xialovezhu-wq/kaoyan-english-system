@@ -3,9 +3,9 @@
 Build the canonical plan:
 
 ```text
-python3 /Users/your-user/Documents/kaoyan-english/scripts/english_learning_pipeline.py plan-backlog \
-  --repo-root /Users/your-user/Documents/kaoyan-english \
-  --state-dir /Users/your-user/Documents/kaoyan-english/intake \
+python3 scripts/english_learning_pipeline.py plan-local-intake \
+  --repo-root . \
+  --state-dir intake \
   [--cutoff-date YYYY-MM-DD] \
   [--only-today] \
   [--package-id EN-PKG-...]
@@ -23,9 +23,9 @@ run-backlog without --apply is also completely read-only. It does not freeze, re
 --apply --authorization <exact-plan_id>
 ```
 
-An authorized run processes original study_date values in ascending order. It never crosses dates in one freeze. needs_user and damaged packages remain residual and do not enter freeze/apply; later independent dates continue. recovery_required resumes only its exact transaction. PARTIAL and committed closeouts are reused; apply is never repeated. archive_pending first resumes support_refresh when that is the named pending component, otherwise it resumes only the named display/archive/locator/cleanup component.
+An authorized run processes original study_date values in ascending order. It never crosses dates in one freeze. needs_user and damaged packages remain residual and do not enter freeze/apply; later independent dates continue. recovery_required resumes only its exact transaction. PARTIAL and committed closeouts are reused; apply is never repeated. Resume only the named support_refresh, personal_summary, memory_index, display/archive/locator/cleanup component; completed stages remain completed.
 
-The final english_package_backlog_global_gate_v1 lists every selected package exactly once under completed, already_consumed, needs_user, failed or archive_pending. --no-archive cannot produce completed; a formally committed package remains archive_pending until sentence-support, archive receipt, exact locator reread, cleanup intent, pointer and cleanup receipt all verify. Support or archive failure resumes from the same closeout and never repeats apply.
+The final english_package_backlog_global_gate_v1 lists every selected package exactly once under completed, already_consumed, needs_user, failed or archive_pending. --no-archive cannot produce completed; a formally committed package remains pending until sentence-support, required personal-summary/memory-index closure, native teaching readback, archive receipt, exact locator reread, cleanup intent, pointer and cleanup receipt all verify. Memory debt reports FORMAL_COMMITTED_MEMORY_PENDING with its exact component; support, memory or archive failure resumes from the same closeout and never repeats apply. Do not retroactively fabricate memory receipts for legacy contracts.
 
 Legacy events are separate. audit-legacy-events is read-only and returns eligible-for-explicit-migration only when canonical capture receipt plus a hash-bound authoritative complete-conversation sidecar can form a verifiable package. Otherwise it returns needs_user. This workflow always reports migration_performed=false and never migrates a legacy event.
 
@@ -33,8 +33,8 @@ An explicit request to delete exact legacy `needs_user` events uses a two-stage
 administrative retirement, not migration or physical deletion:
 
 ```text
-python3 /Users/your-user/Documents/kaoyan-english/scripts/english_learning_pipeline.py retire-legacy-events \
-  --state-dir /Users/your-user/Documents/kaoyan-english/intake \
+python3 scripts/english_learning_pipeline.py retire-legacy-events \
+  --state-dir intake \
   --event-id EVT-... [--event-id EVT-...]
 ```
 
@@ -45,3 +45,5 @@ Legacy audit v2 retains those rows with `actionable=false` and excludes them fro
 `needs_user`; it never labels them completed, consumed, migrated, mastered or formal.
 
 An event without authoritative hash-bound complete-conversation evidence cannot be synthesized, frozen or archived as a package. The nine events in the 2026-08-27 user_removed retirement receipt remain administrative evidence only.
+
+仅查看旧网页保留状态时运行 `plan-backlog --legacy-web-holds --no-persist`。明确指定的旧事件退役用 `english_legacy_event_retirement_v1` 绑定原事件及 Capture 回执，该凭据只记录管理操作。

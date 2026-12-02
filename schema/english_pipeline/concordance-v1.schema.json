@@ -1,0 +1,120 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://local.kaoyan-english/schema/english_pipeline/concordance-v1.schema.json",
+  "title": "Verified English source occurrence",
+  "type": "object",
+  "required": [
+    "source_hash",
+    "sentence_sha256",
+    "support_record_sha256",
+    "source_id",
+    "sentence_id",
+    "visibility",
+    "scope_bindings",
+    "offset_unit",
+    "original_sentence",
+    "source_locator",
+    "evidence_refs",
+    "schema_version",
+    "occurrence_id",
+    "normalized_query",
+    "match_start",
+    "match_end",
+    "surface",
+    "left",
+    "right",
+    "context_clipped"
+  ],
+  "properties": {
+    "source_hash": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "sentence_sha256": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "support_record_sha256": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "source_id": {
+      "type": "string"
+    },
+    "sentence_id": {
+      "type": "string"
+    },
+    "visibility": {
+      "const": "answer_free"
+    },
+    "scope_bindings": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 1
+    },
+    "offset_unit": {
+      "const": "unicode_codepoint"
+    },
+    "original_sentence": {
+      "type": "string",
+      "minLength": 1
+    },
+    "source_locator": {
+      "type": "object"
+    },
+    "evidence_refs": {
+      "type": "array",
+      "minItems": 1
+    },
+    "schema_version": {
+      "const": "english_concordance_v1"
+    },
+    "occurrence_id": {
+      "type": "string",
+      "pattern": "^EN-OCC-[0-9A-F]{24}$"
+    },
+    "normalized_query": {
+      "type": "string",
+      "minLength": 1
+    },
+    "match_start": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "match_end": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "surface": {
+      "type": "string",
+      "minLength": 1
+    },
+    "left": {
+      "type": "string"
+    },
+    "right": {
+      "type": "string"
+    },
+    "context_clipped": {
+      "type": "boolean"
+    },
+    "reviewed_sense_id": {
+      "type": "string",
+      "maxLength": 96
+    },
+    "sense_label": {
+      "type": "string",
+      "maxLength": 24
+    },
+    "sense_evidence_refs": {
+      "type": "array",
+      "minItems": 1
+    }
+  },
+  "dependentRequired": {
+    "reviewed_sense_id": [
+      "sense_label",
+      "sense_evidence_refs"
+    ]
+  }
+}

@@ -1,0 +1,33 @@
+{
+  "synthetic": true,
+  "learning_evidence": false,
+  "source_id": "SYN-OUTDOOR-NOTES",
+  "sentences": [
+    "Mira placed a small notebook beside the window so that she could record the birds she noticed.",
+    "Although the garden looked quiet, several birds were moving behind the leaves.",
+    "By the time her tea had cooled, she had filled two pages without leaving her chair."
+  ],
+  "rounds": [
+    {
+      "user": "第一句我的首译：米拉把一本小笔记本放在窗边，所以她已经记录下了看到的鸟。",
+      "unit": "S01",
+      "first": "米拉把一本小笔记本放在窗边，所以她已经记录下了看到的鸟。",
+      "explanation": "so that she could record 说明放笔记本的目的。could 表示这样就能记录，句子没有说她当时已经记录下来。",
+      "translation": "米拉把一本小笔记本放在窗边，以便记下她看到的鸟。"
+    },
+    {
+      "user": "刚才是语音转录，‘所以她已经记录下了’这一段不一定是我原话，先标记未核。第二句我译：虽然花园看起来很安静，但有几只鸟正在树叶后面活动。",
+      "unit": "S02",
+      "first": "虽然花园看起来很安静，但有几只鸟正在树叶后面活动。",
+      "explanation": "Although 引出表面印象；were moving 写当时正在发生的动作。",
+      "translation": "虽然花园看起来很安静，但有几只鸟正在树叶后面活动。"
+    },
+    {
+      "user": "第二句懂了。第三句我译：等她的茶凉下来时，她已经没有离开椅子就写满了两页。",
+      "unit": "S03",
+      "first": "等她的茶凉下来时，她已经没有离开椅子就写满了两页。",
+      "explanation": "By the time 给出参照时刻。had filled 表示那时已经写满，without leaving her chair 说明期间一直坐着。",
+      "translation": "等茶凉下来时，她一直坐在椅子上，已经写满了两页。"
+    }
+  ]
+}

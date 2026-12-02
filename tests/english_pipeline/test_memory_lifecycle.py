@@ -179,6 +179,20 @@ class MemoryLifecycleTests(unittest.TestCase):
         self.assertEqual(result["status"], "FORMAL_COMMITTED_MEMORY_PENDING")
         self.assertEqual(result["pending_component"], "personal_summary")
 
+    def test_local_closeout_seals_without_a_publication_and_only_after_memory(self):
+        from english_pipeline.publication import complete_formal_closeout, local_quality_pending
+        raw, verified = self.writer()
+        path = Path(verified["writer_receipt_path"])
+        with patch("english_pipeline.publication._complete_snapshot_closeout", side_effect=AssertionError("implicit publication")):
+            pending = complete_formal_closeout(self.repo, self.state, raw)
+            self.assertEqual("NOT_REQUESTED", pending["status"])
+            self.assertEqual("personal_summary", local_quality_pending(self.state, path))
+            publish_personal_summaries(self.repo, self.state, self.noop(verified), formal_receipt=verified)
+            closed = complete_formal_closeout(self.repo, self.state, raw)
+        self.assertEqual("VERIFIED_CURRENT", closed["local_quality"]["status"])
+        self.assertIsNone(local_quality_pending(self.state, path))
+        self.assertFalse((self.state / "publication").exists())
+
     def test_pending_read_does_not_modify_lifecycle(self):
         raw, _ = self.writer()
         mark_formal_memory_pending(self.repo, self.state, raw)
@@ -219,6 +233,52 @@ class MemoryLifecycleTests(unittest.TestCase):
         with self.assertRaisesRegex(ValidationError, "cyclic"):
             self.publish_review({"schema_version": SCHEMA, "records": [self.record], "memory_corrections": corrections})
         self.assertEqual(before, (self.state / "personal-summary/current.json").read_bytes())
+
+
+    def test_candidate_cannot_supersede_confirmed_claim_or_its_source_episode(self):
+        from english_pipeline.memory_query import _claims
+
+        first = copy.deepcopy(self.record)
+        first["episodes"].append({**self.episode("child", 0), "source_episode_id": "e1"})
+        old = {"claim_id": "claim:old", "point_key": first["key"], "content": "Confirmed observation",
+               "basis": "observed", "status": "confirmed", "evidence_episode_ids": ["child"]}
+        self.publish_review({"schema_version": SCHEMA, "records": [first], "memory_claims": [old]})
+        revised = copy.deepcopy(first)
+        revised["episodes"].append(self.episode("e2", 1, "2026-11-02"))
+        candidate = {**old, "claim_id": "claim:pending", "content": "Candidate interpretation",
+                     "basis": "inference", "status": "candidate", "evidence_episode_ids": ["e2"]}
+        candidate_doc = {"schema_version": SCHEMA, "records": [revised], "memory_claims": [candidate]}
+        claims_path = self.state / "memory/claims.json"
+        watched = [claims_path, self.state / "memory/lifecycle.json", self.state / "personal-summary/current.json"]
+        before = [p.read_bytes() for p in watched]
+        withdrawal = {"correction_id": "fix:withdraw", "action": "retract", "target_episode_ids": ["e1"],
+                      "reason": "Verified independent grounds for withdrawal", "evidence_episode_ids": ["e2"]}
+
+        for target in ({"target_claim_ids": ["claim:old"]}, {"target_episode_ids": ["e1"]}):
+            correction = {"correction_id": "fix:replace", "action": "supersede", **target,
+                          "replacement_claim_id": "claim:pending", "reason": "Synthetic boundary",
+                          "evidence_episode_ids": ["e2"]}
+            with self.subTest(target=target):
+                with self.assertRaisesRegex(ValidationError, "confirmed non-inference replacement"):
+                    self.publish_review({**candidate_doc, "memory_corrections": [correction]})
+                self.assertEqual([p.read_bytes() for p in watched], before)
+
+        self.publish_review(candidate_doc)
+
+        def visible():
+            rows = json.loads(claims_path.read_bytes())["claims"]
+            life = read_lifecycle(self.state)
+            return {r["claim_id"]: r["status"] for r in _claims(
+                rows, first["key"], {"e1", "child", "e2"}, life, None, True)}
+
+        self.assertEqual(visible(), {"claim:old": "confirmed", "claim:pending": "candidate"})
+        retract_doc = {"schema_version": SCHEMA, "records": [revised], "memory_corrections": [withdrawal]}
+        self.publish_review(retract_doc)
+        self.assertEqual(read_lifecycle(self.state)["invalidated_episode_ids"], ["child", "e1"])
+        self.assertEqual(visible(), {"claim:pending": "candidate"})
+        self.publish_review(retract_doc)
+        self.publish_review(candidate_doc)
+        self.assertEqual(visible(), {"claim:pending": "candidate"})
 
     def test_claim_retraction_also_blocks_the_old_unstructured_hint(self):
         claim = {"claim_id": "claim:old-attribution", "point_key": "word:advertise", "content": "旧词形归因",
@@ -292,3 +352,144 @@ class MemoryLifecycleTests(unittest.TestCase):
         self.assertEqual(recovered["status"], "pending")
         self.assertEqual(recovered["pending_component"], "personal_summary")
         self.assertEqual(query_personal_summary(self.state, keys=["word:advertise"])["matched"], [])
+
+    def writer_fixture(self, *, with_pattern=False):
+        from tests.english_pipeline.test_direct_packages import DirectConversationPackageTests
+        from english_pipeline.packages import create_conversation_package
+        from english_pipeline.nightly import freeze_nightly
+        from english_pipeline.writer import apply_nightly
+        from english_pipeline.sentence_support import preflight_sentence_support
+        from english_pipeline.util import utc_now
+        fixture = DirectConversationPackageTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        self.addCleanup(fixture.tearDown)
+        source = fixture.repo / "articles/learner.json"
+        atomic_write_json(source, {"messages": [{"role": "user", "content": "open to dispute 的意思还不确定。"}]})
+        record = {"key": "phrase:open to dispute", "aliases": [], "visibility": "answer_free", "teaching_hint": "原先的教学摘要。",
+            "episodes": [{"episode_id": "old-dispute", "study_date": "2026-08-26", "first_attempt": "不确定",
+                "correction": "先按语境检查", "later_observation": "未观察",
+                "evidence": [{"path": "articles/learner.json", "sha256": file_sha256(source), "locator": "/messages/0"}]}]}
+        publish_personal_summaries(fixture.repo, fixture.state, {"schema_version": SCHEMA, "records": [record]}, bootstrap_existing_formal=True)
+        atomic_write_json(fixture.state / "memory/enabled.json", {"enabled": True})
+        _, package = create_conversation_package(fixture.state, fixture._request("memory-writer-crash", resolved=True))
+        manifest_path, manifest = freeze_nightly(fixture.state, fixture.repo, study_date="2026-08-27")
+        action = {"action_id": "INSERT-001", "action_type": "master_bank_insert", "reason": "isolated memory crash fixture",
+            "evidence_refs": [{"package_id": package["package_id"], "package_sha256": package["package_sha256"],
+                "pointer": "source.json#/identity/source_sentence", "kind": "source_text"}],
+            "row": {"id": "", "date": "2026-08-27", "type": "词组", "item": "open to dispute",
+                "source_article": "RAW-ARTICLE-20260827-001", "source_sentence": "The finding remains open to dispute.",
+                "meaning": "仍有争议", "usage": "be open to dispute", "writing_value": "一般", "tags": "reading",
+                "review_note": "isolated fixture", "appear_count": 1, "last_seen": "2026-08-27"}}
+        actions = {"schema_version": "english_sol_actions_v2", "action_set_id": "EN-ACTIONS-MEMORY-CRASH",
+            "batch_id": manifest["batch_id"], "batch_manifest_sha256": file_sha256(manifest_path), "created_at": utc_now(),
+            "producer": {"role": "sol_nightly_reviewer", "model": "fixture", "prompt_version": "memory-crash-test"},
+            "formal_write_count": 0, "formal_writeback": "none", "actions": [action], "unresolved": []}
+        action_path = fixture.root / "actions.json"
+        atomic_write_json(action_path, actions)
+        dry_path, _ = apply_nightly(fixture.state, fixture.repo, manifest_path=manifest_path, actions_path=action_path)
+        proposal = fixture._write_support_proposal_fixture(fixture.state, fixture.repo, manifest_path, dry_path)
+        preflight_sentence_support(fixture.state, manifest_path=manifest_path, proposal_path=proposal,
+            dry_run_receipt_path=dry_path, expected_completed_ids=set(manifest["package_ids"]))
+        return fixture, manifest_path, action_path, manifest["batch_id"]
+
+    def test_writer_commit_crash_keeps_memory_pending_until_verified_rollback(self):
+        from english_pipeline.formal import formal_hashes
+        from english_pipeline.writer import apply_nightly, recover_nightly, SimulatedWriterCrash
+        fixture, manifest, actions, batch = self.writer_fixture()
+        before = formal_hashes(fixture.repo)
+        with self.assertRaises(SimulatedWriterCrash):
+            apply_nightly(fixture.state, fixture.repo, manifest_path=manifest, actions_path=actions,
+                          apply=True, authorization=batch, fault_after_commit=True)
+        self.assertNotEqual(before, formal_hashes(fixture.repo))
+        self.assertEqual(query_personal_summary(fixture.state, keys=["phrase:open to dispute"])["matched"], [])
+        lifecycle = read_lifecycle(fixture.state)
+        self.assertEqual(len(lifecycle["pending_transactions"]), 1)
+        self.assertFalse(next(iter(lifecycle["pending_transactions"].values()))["formal_evidence"])
+        self.assertEqual(memory_closeout_status(fixture.state)["pending_component"], "formal_transaction")
+        with patch("english_pipeline.writer.apply_nightly", side_effect=AssertionError("must not replay formal apply")):
+            recovered = recover_nightly(fixture.state, fixture.repo)
+        self.assertEqual(recovered["status"], "PASS")
+        self.assertEqual(before, formal_hashes(fixture.repo))
+        self.assertEqual(read_lifecycle(fixture.state)["pending_transactions"], {})
+        self.assertEqual(len(query_personal_summary(fixture.state, keys=["phrase:open to dispute"])["matched"]), 1)
+
+    def test_dry_run_does_not_create_formal_invalidation_intent(self):
+        from english_pipeline.writer import apply_nightly
+        fixture, manifest, actions, _ = self.writer_fixture()
+        apply_nightly(fixture.state, fixture.repo, manifest_path=manifest, actions_path=actions)
+        self.assertFalse((fixture.state / "memory/lifecycle.json").exists())
+        self.assertEqual(len(query_personal_summary(fixture.state, keys=["phrase:open to dispute"])["matched"]), 1)
+
+    def test_in_process_rollback_releases_only_its_own_intent(self):
+        from english_pipeline import writer
+        from english_pipeline.formal import formal_hashes
+        fixture, manifest, actions, batch = self.writer_fixture(with_pattern=True)
+        before = formal_hashes(fixture.repo)
+        lifecycle = read_lifecycle(fixture.state)
+        lifecycle["pending_transactions"]["EN-RECEIPT-BBBBBBBBBBBBBBBB"] = {
+            "affected_keys": [], "unmapped_scope": True, "reason": "unresolved_other_transaction"}
+        atomic_write_json(fixture.state / "memory/lifecycle.json", lifecycle)
+        original = writer.atomic_write_json
+        fault = [False]
+        def fail_pattern(path, data):
+            if path.name == "transaction.json" and data.get("status") == "committing" and not fault[0]:
+                fault[0] = True
+                raise OSError("fixture replacement failure")
+            return original(path, data)
+        with patch("english_pipeline.writer.atomic_write_json", side_effect=fail_pattern):
+            with self.assertRaises(OSError):
+                writer.apply_nightly(fixture.state, fixture.repo, manifest_path=manifest, actions_path=actions,
+                    apply=True, authorization=batch)
+        self.assertEqual(before, formal_hashes(fixture.repo))
+        self.assertEqual(set(read_lifecycle(fixture.state)["pending_transactions"]), {"EN-RECEIPT-BBBBBBBBBBBBBBBB"})
+        self.assertEqual(memory_closeout_status(fixture.state)["status"], "pending")
+
+    def test_recovered_commit_hands_intent_to_formal_summary_debt_without_gap(self):
+        from english_pipeline.writer import apply_nightly, recover_nightly, SimulatedWriterCrash
+        from english_pipeline.formal import formal_hashes
+        fixture, manifest, actions, batch = self.writer_fixture()
+        with self.assertRaises(SimulatedWriterCrash):
+            apply_nightly(fixture.state, fixture.repo, manifest_path=manifest, actions_path=actions,
+                          apply=True, authorization=batch, fault_after_receipt=True)
+        committed = formal_hashes(fixture.repo)
+        self.assertEqual(query_personal_summary(fixture.state, keys=["phrase:open to dispute"])["matched"], [])
+        with patch("english_pipeline.writer.apply_nightly", side_effect=AssertionError("must not replay apply")):
+            result = recover_nightly(fixture.state, fixture.repo,
+                publication_runner=lambda **kwargs: {"status": "PUBLISHED", "publication_target": "local"})
+        self.assertEqual(committed, formal_hashes(fixture.repo))
+        lifecycle = read_lifecycle(fixture.state)
+        self.assertEqual(lifecycle["pending_transactions"], {})
+        self.assertEqual(len(lifecycle["pending_receipts"]), 1)
+        self.assertEqual(memory_closeout_status(fixture.state)["pending_component"], "personal_summary")
+        self.assertEqual(result["status"], "PARTIAL")
+        self.assertEqual(query_personal_summary(fixture.state, keys=["phrase:open to dispute"])["matched"], [])
+
+    def test_unknown_external_drift_keeps_transaction_intent_pending(self):
+        from english_pipeline.writer import apply_nightly, recover_nightly, SimulatedWriterCrash
+        fixture, manifest, actions, batch = self.writer_fixture()
+        with self.assertRaises(SimulatedWriterCrash):
+            apply_nightly(fixture.state, fixture.repo, manifest_path=manifest, actions_path=actions,
+                          apply=True, authorization=batch, fault_after_commit=True)
+        bank = fixture.repo / "bank/master_bank.csv"
+        bank.write_bytes(bank.read_bytes() + b"unknown drift\n")
+        result = recover_nightly(fixture.state, fixture.repo)
+        self.assertEqual(result["status"], "PARTIAL")
+        self.assertTrue(read_lifecycle(fixture.state)["pending_transactions"])
+        self.assertEqual(query_personal_summary(fixture.state, keys=["phrase:open to dispute"])["matched"], [])
+
+    def test_unavailable_derived_scope_still_gates_before_formal_commit(self):
+        from english_pipeline.writer import apply_nightly, recover_nightly, SimulatedWriterCrash
+        fixture, manifest, actions, batch = self.writer_fixture()
+        with patch("english_pipeline.memory_lifecycle._affected_keys", side_effect=ValidationError("derived metadata unavailable")):
+            with self.assertRaises(SimulatedWriterCrash):
+                apply_nightly(fixture.state, fixture.repo, manifest_path=manifest, actions_path=actions,
+                              apply=True, authorization=batch, fault_after_commit=True)
+        lifecycle = read_lifecycle(fixture.state)
+        self.assertTrue(lifecycle["global_pending"])
+        self.assertTrue(lifecycle["pending_transactions"])
+        self.assertEqual(recover_nightly(fixture.state, fixture.repo)["status"], "PASS")
+
+
+if __name__ == "__main__":
+    unittest.main()

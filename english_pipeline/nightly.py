@@ -47,7 +47,7 @@ def freeze_nightly(
         else:
             eligible.append(row)
     if waiting and requested_package_ids is not None:
-        raise ValidationError("WAITING_WEB_REVIEW: " + ", ".join(waiting))
+        raise ValidationError("WAITING_WEB_REVIEW (legacy hold): use plan-local-intake and its exact local_review_id for " + ", ".join(waiting))
     documents = eligible
     package_ids = [row["package_id"] for row in documents]
     package_sha256s = [row["package_sha256"] for row in documents]
@@ -161,9 +161,14 @@ def freeze_nightly(
         existing = load_json(target)
         comparable_existing = {key: value for key, value in existing.items() if key != "frozen_at"}
         comparable_new = {key: value for key, value in manifest.items() if key != "frozen_at"}
+        if existing.get("reading_followup_contract") == "english-reading-original-turns/1":
+            comparable_new["reading_followup_contract"] = existing["reading_followup_contract"]
         if comparable_existing != comparable_new:
             raise IdempotencyConflict(f"immutable nightly manifest already exists with different content: {target}")
         return target, existing
+    from .reading_followups import CONTRACT, reading_source
+    if any(reading_source(identity) and (local_review_id or identity.get("reference_id")) for identity in source_snapshot.values()):
+        manifest["reading_followup_contract"] = CONTRACT
     atomic_write_json(target, manifest)
     return target, manifest
 

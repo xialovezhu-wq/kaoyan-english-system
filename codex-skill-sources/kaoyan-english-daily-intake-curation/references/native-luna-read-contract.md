@@ -8,4 +8,4 @@ Each leaf receives only the frozen package hashes, allowed package and processin
 
 Use leaves only for useful independent reads. Consolidate every started leaf, reject scope drift, mutation, missing hashes or incomplete returns, and keep the decision with the parent after a leaf failure. Do not activate another processing pipeline.
 
-Ultra uses native proactive orchestration without the orchestrate Skill. Non-Ultra must read and use the existing orchestrate Skill before deciding whether the independent read split is worthwhile.
+Use native delegation only within the current mode and the user’s authorized scope. In ordinary mode a read leaf requires an explicit current-task request.

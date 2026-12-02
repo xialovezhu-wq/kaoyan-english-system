@@ -5,21 +5,23 @@ import json
 import re
 import sqlite3
 import unicodedata
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
 from .answer_safety import point_answer_risk
 from .errors import IdempotencyConflict, ValidationError
-from .util import (LOCAL_ZONE, atomic_write_bytes, atomic_write_json, canonical_bytes,
-                   exclusive_lock, file_sha256, load_json, object_sha256, parse_iso_date)
+from .util import (LOCAL_ZONE, atomic_write_bytes, atomic_write_json, canonical_bytes, captured_reference_text,
+                   exclusive_lock, file_sha256, learner_message_spans, learner_quote_at, load_json, object_sha256, parse_iso_date)
 
 SCHEMA = "english_point_personal_summary_v1"
 INDEX = "english_point_personal_summary_index_v1"
-PREFIXES = {"word", "phrase", "syntax", "option_type", "error_type"}
+PREFIXES = {"word", "phrase", "syntax", "option_type", "error_type", "writing_skill"}
 CONTRAST_STATUSES = {"confirmed", "candidate", "recorded_form_uncertain", "sense"}
 TEACHING_OBJECT_BYTES = 12 * 1024
 EPISODE_BYTES = 12 * 1024
+OBSERVATION_ORDER_AMBIGUOUS = "observation_order_ambiguous"
+_MESSAGE_LOCATOR = re.compile(r"#?/?messages/(\d+)(?:/content)?")
 _FOLLOWUP_HINTS = {"not_observed": {"not_observed"}, "acknowledgment_only": {"not_observed"},
                    "prompted": {"hint", "explanation"}, "self_corrected": {"none"}, "independent": {"none"}}
 _ACK = re.compile(r"(?:懂了|我懂了|明白了|理解了|知道了|了解了|看懂了|学会了|好|好的|对|嗯+|收到|谢谢|原来如此|"
@@ -27,16 +29,15 @@ _ACK = re.compile(r"(?:懂了|我懂了|明白了|理解了|知道了|了解了|
 
 
 def _user_message_text(path: Path, locator: Any) -> str | None:
-    match = re.fullmatch(r"#?/?messages/(\d+)(?:/content)?", locator or "") if isinstance(locator, str) else None
+    match = _MESSAGE_LOCATOR.fullmatch(locator) if isinstance(locator, str) else None
     if not match:
         return None
     messages = load_json(path).get("messages", [])
     index = int(match[1])
     if not isinstance(messages, list) or index >= len(messages) or not isinstance(messages[index], dict):
         return None
-    row = messages[index]
-    content = row.get("content")
-    return content.strip() if row.get("role") == "user" and isinstance(content, str) and content.strip() else None
+    spans = learner_message_spans(messages[index], captured_reference_text(path))
+    return "\n\n".join(spans).strip() or None
 
 
 def _followup_index(episode: dict[str, Any]) -> int | None:
@@ -69,7 +70,8 @@ def _validate_followup_text(episode: dict[str, Any], text: str | None) -> None:
 
 
 def teaching_header(record: dict[str, Any]) -> dict[str, Any]:
-    return {k: record[k] for k in ("key", "visibility", "teaching_hint", "latest_episode_id", "contrasts") if k in record}
+    return {k: record[k] for k in ("key", "visibility", "teaching_hint", "latest_episode_id",
+                                   "latest_episode_order", "contrasts") if k in record}
 
 
 def observation_time(value: Any) -> datetime:
@@ -80,11 +82,108 @@ def observation_time(value: Any) -> datetime:
         return datetime.min.replace(tzinfo=timezone.utc)
 
 
+def _observation_bounds(row: dict[str, Any]) -> tuple[datetime, datetime] | None:
+    as_recorded = row.get("occurred_at", row.get("observed_at") or row.get("study_date"))
+    if not isinstance(as_recorded, str):
+        return None
+    precision = re.match(r"^\d{4}-\d{2}-\d{2}(?:[T ](\d{2})(?::?(\d{2})(?::?(\d{2})(?:[.,](\d+))?)?)?)?", as_recorded)
+    if precision is None:
+        return None
+    try:
+        raw_time = datetime.fromisoformat(as_recorded.replace("Z", "+00:00"))
+        start = raw_time if raw_time.tzinfo is not None else raw_time.replace(tzinfo=LOCAL_ZONE)
+        hour, minute, second, fraction = precision.groups()
+        if hour is None:
+            step = timedelta(days=1)
+        elif minute is None:
+            step = timedelta(hours=1)
+        elif second is None:
+            step = timedelta(minutes=1)
+        elif fraction is None:
+            step = timedelta(seconds=1)
+        else:
+            step = timedelta(microseconds=10 ** max(0, 6 - len(fraction)))
+        return (start.astimezone(timezone.utc), (start + step).astimezone(timezone.utc))
+    except (OverflowError, ValueError):
+        return None
+
+
+def select_observations(episodes: list[dict[str, Any]], record: dict[str, Any] | None = None
+                        ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Return the possible latest group and a deterministic display order."""
+    timed = [(ep, _observation_bounds(ep)) for ep in episodes]
+    latest_start = max((bounds[0] for _, bounds in timed if bounds), default=None)
+    group = sorted((ep for ep, bounds in timed if bounds is None or bounds[1] > latest_start),
+                   key=lambda ep: ep["episode_id"])
+    ids = {ep["episode_id"] for ep in group}
+    proof = (record or {}).get("latest_episode_order")
+    if isinstance(proof, dict) and len(group) > 1:
+        preferred = record.get("latest_episode_id")
+        # A new or differently scoped observation can make a previously proven
+        # choice inapplicable. A stored preference alone is never chronology.
+        if (proof.get("episode_id") == preferred and preferred in ids
+                and proof.get("episode_ids") == sorted(ids)):
+            group = [ep for ep in group if ep["episode_id"] == preferred]
+    current = {ep["episode_id"] for ep in group}
+    past = sorted((ep for ep, _ in timed if ep["episode_id"] not in current), key=lambda ep: ep["episode_id"])
+    starts = {ep["episode_id"]: bounds[0] if bounds else datetime.min.replace(tzinfo=timezone.utc)
+              for ep, bounds in timed}
+    past.sort(key=lambda ep: starts[ep["episode_id"]], reverse=True)
+    return group, group + past
+
+
+def ambiguous_observation_order(group: list[dict[str, Any]]) -> dict[str, Any]:
+    return {"reason": OBSERVATION_ORDER_AMBIGUOUS, "episode_ids": sorted(ep["episode_id"] for ep in group)[:8],
+            "episode_ids_omitted": max(0, len(group) - 8)}
+
+
+def _verified_latest_order(repo: Path, episode_id: str, candidates: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Prove a tied explicit selection by distinct original user turns in one file."""
+    if len(candidates) < 2 or episode_id not in {ep["episode_id"] for ep in candidates}:
+        return None
+    anchors = {}
+    documents = {}
+    for ep in candidates:
+        possible = set()
+        for ref in ep.get("evidence", ()):
+            path = ref.get("path")
+            locator = ref.get("locator")
+            match = _MESSAGE_LOCATOR.fullmatch(locator) if isinstance(locator, str) else None
+            if not isinstance(path, str) or not match:
+                continue
+            original = (repo / path).resolve()
+            if not original.is_relative_to(repo.resolve()) or original.suffix != ".json":
+                continue
+            if original not in documents:
+                try:
+                    documents[original] = (file_sha256(original), load_json(original).get("messages", []),
+                                           captured_reference_text(original))
+                except (OSError, ValueError):
+                    documents[original] = ("", [], "")
+            digest, messages, source_text = documents[original]
+            turn = int(match[1])
+            if digest != ref["sha256"] or not isinstance(messages, list) or turn >= len(messages):
+                continue
+            spans = learner_message_spans(messages[turn], source_text)
+            if any(ep["first_attempt"].strip() == span.strip() for span in spans):
+                possible.add((original, digest, turn))
+        if len(possible) != 1:
+            return None
+        anchors[ep["episode_id"]], = possible
+    origin, digest, turn = anchors[episode_id]
+    if any(other[:2] != (origin, digest) or other[2] >= turn
+           for other_id, other in anchors.items() if other_id != episode_id):
+        return None
+    if len({anchor[2] for anchor in anchors.values()}) != len(anchors):
+        return None
+    return {"episode_id": episode_id, "episode_ids": sorted(anchors), "source_sha256": digest}
+
+
 def _is_archive_evidence(ref: Any) -> bool:
     return isinstance(ref, dict) and bool({"package_id", "package_sha256", "member"} & set(ref))
 
 
-def _validate_archive_locator(target: Path, locator: Any) -> bool:
+def _validate_archive_locator(target: Path, locator: Any, *, attempt: str | None = None) -> bool:
     """Resolve an exact node while retaining the original whole-member hash."""
     if not isinstance(locator, str) or not locator:
         raise ValidationError("archive summary evidence requires an exact locator")
@@ -117,19 +216,25 @@ def _validate_archive_locator(target: Path, locator: Any) -> bool:
                 or (len(tokens) == 3 and tokens[2] != "content") or not isinstance(document, dict)):
             return False
         messages = document.get("messages")
-        return (isinstance(messages, list) and int(tokens[1]) < len(messages)
-                and isinstance(messages[int(tokens[1])], dict)
-                and messages[int(tokens[1])].get("role") == "user")
+        if not isinstance(messages, list) or int(tokens[1]) >= len(messages):
+            return False
+        message = messages[int(tokens[1])]
+        spans = learner_message_spans(message, captured_reference_text(target))
+        return bool(spans) and (attempt is None or spans == (message["content"],)
+                                or any(attempt in span for span in spans))
     except (OSError, ValueError, TypeError, KeyError, IndexError) as exc:
         raise ValidationError("archive summary locator does not resolve") from exc
 
 
 def _validate_archive_evidence(repo: Path, state: Path, ref: dict[str, Any],
                                formal_receipt: dict[str, Any] | None, *,
+                               attempt: str | None = None,
+                               first_quote: tuple[dict, dict] | None = None,
                                followup_text: list[str | None] | None = None) -> bool:
     """Use only the native receipt -> pointer -> original package authority."""
     required = {"package_id", "package_sha256", "member", "sha256", "locator"}
-    if not required <= set(ref) or set(ref) - required - {"path"}:
+    writing_original = ref.get("kind") == "writing_original_v2"
+    if not required <= set(ref) or set(ref) - required - ({"path","kind"} if writing_original else {"path"}):
         raise ValidationError("archive summary evidence fields are invalid")
     if (not formal_receipt or formal_receipt.get("schema_version") != "english_formal_receipt_validation_v1"
             or formal_receipt.get("status") != "PASS" or formal_receipt.get("subject") != "english"
@@ -159,10 +264,27 @@ def _validate_archive_evidence(repo: Path, state: Path, ref: dict[str, Any],
     from .archive import resolve_archived_package_from_pointer
     try:
         study_date = parse_iso_date(f"{date[:4]}-{date[4:6]}-{date[6:]}")
-        root = resolve_archived_package_from_pointer(
-            state, repo, study_date=study_date, package_id=package_id,
-            expected_package_sha256=ref["package_sha256"],
-        ).resolve(strict=True)
+        hot = state / "packages" / study_date / package_id
+        logical = (hot / member).relative_to(repo).as_posix()
+        if writing_original:
+            # The same logical locator survives the verified native move to T9.
+            if ref.get("path") != logical or member!="conversation.json":
+                raise ValidationError("invalid logical writing source")
+        if first_quote and ref.get("path") is not None and ref["path"] != logical:
+            raise ValidationError("逐字首答所指原件与本包的逻辑路径不符")
+        hot_quote = bool(first_quote and member=="conversation.json" and ref.get("path")==logical)
+        if (writing_original or hot_quote) and hot.exists():
+            from .packages import validate_conversation_package
+            root=hot.resolve(strict=True)
+            seal=validate_conversation_package(root)
+            if (seal["package_canonical_sha256"]!=ref["package_sha256"] or
+                    (writing_original and seal["source_identity"].get("writing_session",{}).get("schema")!="english-writing-session/2")):
+                raise ValidationError("original differs from its verified capture")
+        else:
+            root = resolve_archived_package_from_pointer(
+                state, repo, study_date=study_date, package_id=package_id,
+                expected_package_sha256=ref["package_sha256"],
+            ).resolve(strict=True)
         manifest = load_json(root / "manifest.json")
         if (manifest.get("package_id") != package_id
                 or manifest.get("package_canonical_sha256") != ref["package_sha256"]
@@ -172,9 +294,24 @@ def _validate_archive_evidence(repo: Path, state: Path, ref: dict[str, Any],
         target.relative_to(root)
         if not target.is_file() or file_sha256(target) != ref["sha256"]:
             raise ValidationError("archive summary evidence changed")
-        user_node = _validate_archive_locator(target, ref["locator"])
-        if followup_text is not None and member == "conversation.json" and user_node:
+        if first_quote:
+            ep, anchor = first_quote
+            source = load_json(root / "source.json")["identity"]
+            unit = source.get("unit_id") or source.get("sentence_id") or source.get("question_id")
+            loc = _MESSAGE_LOCATOR.fullmatch(ref["locator"])
+            if (member != "conversation.json" or not loc or not ep.get("source_id")
+                    or ep["source_id"] != source.get("source_id")
+                    or not ep.get("unit_id") or (ep["unit_id"] != unit
+                    and not (unit == source.get("reference_id")
+                             and ep.get("reading_unit_binding", {}).get("unit_id") == ep["unit_id"]))):
+                raise ValidationError("逐字首答须来自同一篇、同一学习单元的本人原件")
+            msg = load_json(target)["messages"][int(loc[1])]
+            if not learner_quote_at(msg, source.get("source_sentence") or "", anchor["quote"], anchor["offset"]):
+                raise ValidationError("逐字首答与本人原消息的位置或作者不符")
+            attempt = anchor["quote"]
+        if followup_text is not None and member == "conversation.json":
             followup_text.append(_user_message_text(target, ref["locator"]))
+        user_node = _validate_archive_locator(target, ref["locator"], attempt=attempt)
         return member == "conversation.json" and user_node
     except (OSError, ValueError, TypeError) as exc:
         raise ValidationError("archive summary evidence is unavailable or escapes its package") from exc
@@ -209,7 +346,7 @@ def _validate_contrasts(record: dict[str, Any]) -> None:
 def normalize_key(value: str) -> str:
     value = " ".join(unicodedata.normalize("NFKC", value).strip().casefold().split())
     if ":" not in value or value.split(":", 1)[0] not in PREFIXES or not value.split(":", 1)[1]:
-        raise ValidationError("point key must be word:, phrase:, syntax:, option_type: or error_type:")
+        raise ValidationError("unknown or empty canonical English point key")
     return value
 
 
@@ -241,6 +378,8 @@ def publish_personal_summaries(repo: Path, state: Path, document: dict[str, Any]
             raise ValidationError("raw source review must not masquerade as formal intake or bootstrap")
         from .summary_source_review import SummarySourceReview
         review = SummarySourceReview(repo, source_review, document)
+    from .reading_followups import review_for_publication, store_proof
+    reading_check = review_for_publication(repo, state, formal_receipt, document)
     root = state / "personal-summary"
     root.mkdir(parents=True, exist_ok=True)
     with exclusive_lock(root / ".publish.lock"):
@@ -257,10 +396,14 @@ def publish_personal_summaries(repo: Path, state: Path, document: dict[str, Any]
         # their own authority merely by being present in the object directory.
         published = {p["sha256"]: p for p in routes.values()}
         verified_parents = {}
+        reading_originals = {}
         updated = []
         prepared_records = {}
         for supplied in document["records"]:
             canonical = normalize_key(supplied["key"])
+            if canonical.startswith("writing_skill:"):
+                from .writing_personal import validate_point_publication
+                validate_point_publication(repo,supplied,formal_receipt)
             pointer = routes.get(key_hash(canonical))
             old = _read_record(root, pointer) if pointer else None
             if old and old["key"] != canonical:
@@ -300,12 +443,25 @@ def publish_personal_summaries(repo: Path, state: Path, document: dict[str, Any]
                 eid = episode["episode_id"]
                 if not isinstance(eid, str) or not eid.strip() or not isinstance(episode["evidence"], list):
                     raise ValidationError("summary episode requires a stable ID and evidence array")
+                unit_witness = (reading_check or {}).get("bindings", {}).get((canonical, eid))
+                if unit_witness:
+                    episode = {**episode, "reading_unit_binding": unit_witness}
+                elif "reading_unit_binding" in episode and episode != episodes.get(eid):
+                    raise ValidationError("a reading unit witness requires a verified original-turn review")
+                if (canonical.startswith("writing_skill:") and eid in episodes
+                        and episode.get("writing_stage") == "preference"
+                        and {**episode, "first_attempt": episodes[eid]["first_attempt"]} == episodes[eid]):
+                    # The writer validated the observation. Preserve its immutable earlier rendering on replay.
+                    episode = episodes[eid]
                 if eid in episodes and episodes[eid] != episode:
                     raise IdempotencyConflict("existing observation cannot be silently rewritten")
                 if eid not in episodes:
                     if len(canonical_bytes(episode)) > EPISODE_BYTES:
                         raise ValidationError("one summary observation exceeds 12 KiB; retain the full source and cite it")
                     new_ids.add(eid)
+                    if "writing_reuse" in episode:
+                        from .reading_to_writing import validate_target
+                        validate_target(repo, state, canonical, episode, formal_receipt, reading_originals)
                 follow_index = _followup_index(episode)
                 archive_refs = any(_is_archive_evidence(ref) for ref in episode["evidence"])
                 if (review is not None or bootstrap_existing_formal) and archive_refs:
@@ -314,10 +470,22 @@ def publish_personal_summaries(repo: Path, state: Path, document: dict[str, Any]
                     review.validate_episode(episode)
                 archive_user_evidence = False
                 followup_text = []
+                first_quote = episode.get("first_attempt_quote")
+                if first_quote is not None:
+                    valid_index = first_quote.get("evidence_index") if isinstance(first_quote, dict) else None
+                    if (type(valid_index) is not int or not 0 <= valid_index < len(episode["evidence"])
+                            or set(first_quote) != {"quote","offset","evidence_index"}
+                            or not isinstance(first_quote["quote"], str) or not first_quote["quote"].strip()
+                            or first_quote["quote"] not in episode["first_attempt"]
+                            or type(first_quote["offset"]) is not int or first_quote["offset"] < 0
+                            or not _is_archive_evidence(episode["evidence"][valid_index]) or not formal_receipt):
+                        raise ValidationError("逐字首答需要可核的封存消息、原文和字符位置")
                 for i, ref in enumerate([] if review is not None else episode["evidence"]):
                     if _is_archive_evidence(ref):
                         archive_user_evidence |= _validate_archive_evidence(
-                            repo, state, ref, formal_receipt, followup_text=followup_text if i == follow_index else None)
+                            repo, state, ref, formal_receipt, attempt=episode["first_attempt"],
+                            first_quote=(episode, first_quote) if first_quote and i == first_quote["evidence_index"] else None,
+                            followup_text=followup_text if i == follow_index else None)
                         continue
                     target = (repo / ref["path"]).resolve(strict=True)
                     relative = target.relative_to(repo.resolve())
@@ -360,18 +528,32 @@ def publish_personal_summaries(repo: Path, state: Path, document: dict[str, Any]
             record["aliases"] = sorted({normalize_key(a) for a in aliases} - {canonical})
             if old and old.get("visibility") == "protected":
                 record["visibility"] = "protected"
-            if old and new_ids and "latest_episode_id" not in supplied:
-                # Older supplements cannot overwrite the current teaching hint.
-                # An author intentionally revising it supplies the actual latest ID.
-                previous = _latest_episode(old)
-                new = [episodes[eid] for eid in new_ids]
-                if all(observation_time(ep.get("observed_at") or ep.get("study_date"))
-                       < observation_time(previous.get("observed_at") or previous.get("study_date"))
-                       or (ep.get("study_date") == previous.get("study_date")
-                           and ep.get("observation_status") == "historical_evidence_backfill_not_new_learning")
-                       for ep in new):
-                    record["latest_episode_id"] = previous["episode_id"]
+            group, _ = select_observations(record["episodes"])
+            group_ids = {ep["episode_id"] for ep in group}
+            historical_head = (record.get("latest_episode_id") is not None
+                               and record["latest_episode_id"] not in group_ids)
+            if historical_head and (not old or new_ids & group_ids):
+                raise ValidationError("the proposed current hint cites an older observation than the newly supplied evidence")
+            if old and ("latest_episode_id" not in supplied or historical_head):
+                if historical_head:
+                    record.pop("latest_episode_id")
+                if old.get("latest_episode_id") in group_ids:
+                    record["latest_episode_id"] = old["latest_episode_id"]
+                if historical_head or (new_ids and not new_ids & group_ids):
                     record["teaching_hint"] = old["teaching_hint"]
+            # This proof is derived from original turns, never accepted from
+            # the authored summary. Preserve a still applicable prior proof.
+            record.pop("latest_episode_order", None)
+            preferred = record.get("latest_episode_id")
+            if preferred in group_ids and len(group) > 1:
+                previous_proof = (old or {}).get("latest_episode_order")
+                if (isinstance(previous_proof, dict) and previous_proof.get("episode_id") == preferred
+                        and previous_proof.get("episode_ids") == sorted(group_ids)):
+                    record["latest_episode_order"] = previous_proof
+                elif "latest_episode_id" in supplied:
+                    proof = _verified_latest_order(repo, preferred, group)
+                    if proof:
+                        record["latest_episode_order"] = proof
             if record["visibility"] == "answer_free" and point_answer_risk(record):
                 raise ValidationError("answer-free summary contains a concrete answer or answer-analysis reference; review and use protected")
             record["schema_version"] = SCHEMA
@@ -405,6 +587,8 @@ def publish_personal_summaries(repo: Path, state: Path, document: dict[str, Any]
         from .memory_lifecycle import preflight_summary_memory, stage_summary_memory
         memory_plan = preflight_summary_memory(repo, state, document, prepared_records,
             formal_receipt=formal_receipt, review=review, bootstrap=bootstrap_existing_formal)
+        if reading_check:
+            store_proof(state, reading_check)
         stage_summary_memory(state, memory_plan)
         atomic_write_json(index_path, {"schema_version": INDEX, "routes": routes})
     from .memory_lifecycle import finish_summary_memory
@@ -431,7 +615,7 @@ def _read_record(root: Path, pointer: dict[str, Any], *, bounded: bool = False) 
 
 
 def _fit_query_budget(result: dict[str, Any], max_bytes: int) -> dict[str, Any]:
-    """Keep complete teaching hints, then the newest whole observations that fit.
+    """Fit the current group together, then whole historical observations.
 
     This changes the response only; immutable published records retain every
     observation. A large point must not hide other independently useful hits.
@@ -451,13 +635,11 @@ def _fit_query_budget(result: dict[str, Any], max_bytes: int) -> dict[str, Any]:
         compact["matched"].append(point)
         compact["diagnostics_omitted"] -= 1
         if len(canonical_bytes(compact)) <= max_bytes:
-            # Dates order observations across independently published parts;
-            # insertion order breaks same-date ties and handles legacy dates.
-            episodes = sorted(enumerate(matched["episodes"]),
-                              key=lambda item: (item[1]["episode_id"] == matched.get("latest_episode_id"),
-                                                str(item[1].get("study_date", "")), item[0]),
-                              reverse=True)
-            pending.append((point, [episode for _, episode in episodes]))
+            group, ordered = select_observations(matched["episodes"])
+            if preferred := matched.get("latest_episode_id"):
+                group = [ep for ep in ordered if ep["episode_id"] == preferred]
+            ids = {ep["episode_id"] for ep in group}
+            pending.append((point, [group] + [[ep] for ep in ordered if ep["episode_id"] not in ids]))
         else:
             compact["matched"].pop()
             compact["diagnostics_omitted"] += 1
@@ -479,31 +661,26 @@ def _fit_query_budget(result: dict[str, Any], max_bytes: int) -> dict[str, Any]:
     # to fit: that could hide a later correction or an unresolved recurrence.
     while pending:
         next_pending = []
-        for point, episodes in pending:
-            if not episodes:
+        for point, groups in pending:
+            if not groups:
                 continue
-            point["episodes"].append(episodes[0])
-            point["episodes_returned"] += 1
-            point["episodes_omitted"] -= 1
+            batch = groups[0]
+            point["episodes"].extend(batch)
+            point["episodes_returned"] += len(batch)
+            point["episodes_omitted"] -= len(batch)
             if len(canonical_bytes(compact)) <= max_bytes:
-                next_pending.append((point, episodes[1:]))
+                next_pending.append((point, groups[1:]))
             else:
-                point["episodes"].pop()
-                point["episodes_returned"] -= 1
-                point["episodes_omitted"] += 1
+                del point["episodes"][-len(batch):]
+                point["episodes_returned"] -= len(batch)
+                point["episodes_omitted"] += len(batch)
         pending = next_pending
     return compact
 
 
 def _latest_episode(record: dict[str, Any]) -> dict[str, Any]:
-    selected = record.get("latest_episode_id")
-    if selected is not None:
-        match = next((e for e in record["episodes"] if e["episode_id"] == selected), None)
-        if match is None:
-            raise ValidationError("latest observation binding changed")
-        return match
-    return max(enumerate(record["episodes"]), key=lambda item: (
-        observation_time(item[1].get("observed_at") or item[1].get("study_date")), item[0]))[1]
+    group, _ = select_observations(record["episodes"], record)
+    return group[0] if len(group) == 1 else {}
 
 
 def _fit_teaching_budget(result: dict[str, Any], max_bytes: int) -> dict[str, Any]:
@@ -587,7 +764,7 @@ def query_personal_summary(state: Path, *, keys: list[str], question_review: boo
             if record["visibility"] == "answer_free" and point_answer_risk(record):
                 result["unavailable"].append({"key": key, "reason": "protected_use_scoped_memory_query"})
                 continue
-            if enabled and (state / "memory/current.json").is_file():
+            if enabled and ((state / "memory/current.json").exists() or (state / "memory/generations").is_dir()):
                 # The legacy response still has its old shape, but cannot
                 # bypass scoped/inherited protection or a source conflict.
                 from .memory_store import open_memory_projection
@@ -609,8 +786,12 @@ def query_personal_summary(state: Path, *, keys: list[str], question_review: boo
                            if isinstance(ref.get("path"), str))):
                 result["unavailable"].append({"key": key, "reason": "scope_index_unavailable"})
                 continue
+            group, _ = select_observations(record["episodes"], record)
+            latest = group[0] if len(group) == 1 else {}
             if view == "teaching":
-                latest = _latest_episode(record)
+                if not latest:
+                    result["unavailable"].append({"key": record["key"], **ambiguous_observation_order(group)})
+                    continue
                 point = {"key": record["key"], "summary_sha256": pointer["sha256"],
                          "teaching_hint": record["teaching_hint"],
                          "latest_observation": {k: latest[k] for k in
@@ -624,12 +805,18 @@ def query_personal_summary(state: Path, *, keys: list[str], question_review: boo
                 continue
             # Evidence is verified at formal publication, never reread in tutoring.
             result["matched"].append({"key": record["key"], "summary_sha256": pointer["sha256"],
-                                      "teaching_hint": record["teaching_hint"],
+                                      **({"teaching_hint": record["teaching_hint"]} if latest else
+                                         {"observation_order": ambiguous_observation_order(group)}),
                                       **({"latest_episode_id": record["latest_episode_id"]}
-                                         if record.get("latest_episode_id") else {}),
+                                         if record.get("latest_episode_id") == latest.get("episode_id") and latest else {}),
                                       **({"contrasts": record["contrasts"]} if record.get("contrasts") else {}),
                                       "episodes": [{k: v for k, v in e.items() if k != "evidence"}
                                                    for e in record["episodes"]]})
         except (OSError, ValueError, KeyError, TypeError, sqlite3.Error, ValidationError):
             result["unavailable"].append({"key": key, "reason": "invalid_or_missing_summary"})
+    ambiguous_count = (sum(item["reason"] == OBSERVATION_ORDER_AMBIGUOUS for item in result["unavailable"])
+                       + sum("observation_order" in point for point in result["matched"]))
+    if ambiguous_count:
+        result["observation_order_ambiguous_count"] = ambiguous_count
+        result["status"] = "partial" if result["matched"] else "unavailable"
     return fit_budget(result, max_bytes)

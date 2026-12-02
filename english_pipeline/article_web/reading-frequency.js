@@ -1,0 +1,152 @@
+(() => {
+  "use strict";
+  const requestType = "english-reading-frequency";
+  const answerType = "english-reading-frequency-result";
+  const nativePage = location.pathname.startsWith("/english/");
+  const inFigure = nativePage && window.parent !== window;
+  const endpoint = nativePage ? "/english/reading-frequency" : "/reading-frequency";
+  const letter = "\\p{Script=Latin}";
+  const wordPattern = "(?:[A-Z][a-z]?\\.)+[A-Z][a-z]?\\.?|" + letter + "+(?:['’\\-]" + letter + "+)*";
+  const words = text => [...text.matchAll(new RegExp(wordPattern, "gu"))];
+  let current = null;
+  let sequence = 0;
+
+  function form(text) {
+    const value = text.trim().replace(/^[("'“‘]+/u, "");
+    const tokens = words(value);
+    if (!tokens.length || tokens[0].index !== 0 || tokens.length > 16) return null;
+    let end = 0;
+    for (const token of tokens) {
+      if (value.slice(end, token.index).trim()) return null;
+      end = token.index + token[0].length;
+    }
+    if (!/^[.,:;!?，。；！？、)"'”’]*$/u.test(value.slice(end))) return null;
+    const result = tokens.map(token => token[0].replaceAll("’", "'")).join(" ");
+    return result.length <= 200 ? result : null;
+  }
+
+  function pointWord(control, event) {
+    if (!event.detail) return null;
+    const range = document.createRange();
+    const text = document.createTreeWalker(control, NodeFilter.SHOW_TEXT);
+    for (let node = text.nextNode(); node; node = text.nextNode()) {
+      for (const word of words(node.textContent)) {
+        range.setStart(node, word.index);
+        range.setEnd(node, word.index + word[0].length);
+        if ([...range.getClientRects()].some(rect =>
+          rect.left <= event.clientX && event.clientX < rect.right &&
+          rect.top <= event.clientY && event.clientY < rect.bottom)) return word[0];
+      }
+    }
+    return null;
+  }
+
+  function anchorFor(control) {
+    const column = control.closest(".lesson-columns");
+    if (column) {
+      const active = control.closest(".sentence-detail:not([hidden])") ||
+        [...column.querySelectorAll(".sentence-detail:not([hidden])")]
+          .find(section => section.closest(".lesson-columns") === column);
+      return active?.querySelector(":scope > .sentence-detail-header") ||
+        column.querySelector("[data-structure]");
+    }
+    return control.closest("p,li,.word-entry,.review-chip") || control.parentElement;
+  }
+
+  function node(tag, text, cls) {
+    const element = document.createElement(tag);
+    if (text) element.textContent = text;
+    if (cls) element.className = cls;
+    return element;
+  }
+
+  function paint(job, entries) {
+    if (job !== current || !job.panel.isConnected) return;
+    job.panel.replaceChildren(node("div", "英一阅读 A 正文 · 2010–2026", "exam-frequency-scope"));
+    entries.forEach((row, i) => {
+      const item = node("div", "", "exam-frequency-entry");
+      const label = job.forms.length > 1 ? (i === 0 ? "单词 " : "整组 ") : "";
+      item.append(node("strong", label + job.forms[i] + " · " + (row ? "原样 " + row.hits + " 次" : "词频暂不可用")));
+      if (row) {
+        const years = Object.entries(row.years).map(([year, hits]) => year + " 年 " + hits + " 次");
+        item.append(node("div", years.join("、") || "暂无命中年份"));
+      }
+      job.panel.append(item);
+    });
+  }
+
+  async function counts(forms) {
+    return Promise.all(forms.map(async value => {
+      try {
+        const params = new URLSearchParams({form: value});
+        const response = await fetch(endpoint + "?" + params, {cache: "no-store"});
+        return response.ok ? await response.json() : null;
+      } catch (_) {
+        return null;
+      }
+    }));
+  }
+
+  function clear() {
+    if (!current) return;
+    current.panel.remove();
+    clearTimeout(current.timeout);
+    current = null;
+  }
+
+  function show(control, values) {
+    const forms = [...new Set(values.map(v => typeof v === "string" && form(v)).filter(Boolean))];
+    const anchor = anchorFor(control);
+    if (!forms.length || !anchor?.getClientRects().length) return;
+    clear();
+    const panel = node("div", "正在查真题词频", "exam-reading-frequency");
+    panel.setAttribute("role", "status");
+    anchor.after(panel);
+    const job = current = {id: ++sequence, panel, forms};
+    if (inFigure) {
+      job.timeout = setTimeout(() => paint(job, forms.map(() => null)), 2500);
+      window.parent.postMessage({type: requestType, id: job.id, forms}, "*");
+    } else {
+      counts(forms).then(entries => paint(job, entries));
+    }
+  }
+
+  document.addEventListener("click", event => {
+    if (!(event.target instanceof Element) || event.target.closest(".exam-reading-frequency")) return;
+    const word = event.target.closest(".lookup-word,.word-lookup,.word-form");
+    const chunk = event.target.closest('[data-node-id][lang="en"],.sentence-detail-title [lang="en"],.sentence-part [lang="en"]');
+    if (!word && !chunk) {
+      clear();
+      return;
+    }
+    const control = word || chunk;
+    const picked = word ? word.dataset.word || word.textContent : pointWord(control, event);
+    show(control, [picked, chunk?.textContent]);
+  });
+  document.addEventListener("keydown", event => {
+    if (event.key === "Escape") clear();
+  });
+
+  if (inFigure) {
+    addEventListener("message", event => {
+      if (event.source !== window.parent) return;
+      if (event.data?.type === answerType && current?.id === event.data.id) {
+        clearTimeout(current.timeout);
+        paint(current, event.data.entries);
+      } else if (event.data?.type === "english-focus-word") {
+        const title = document.querySelector('.sentence-detail:not([hidden]) .sentence-detail-title [lang="en"]');
+        if (title) show(title, [event.data.form]);
+      }
+    });
+  } else {
+    window.EnglishReadingFrequency = {
+      isRequest: data => data?.type === requestType,
+      reply(event) {
+        const {id, forms} = event.data;
+        if (!Number.isSafeInteger(id) || !Array.isArray(forms) || forms.length < 1 || forms.length > 2 ||
+            !forms.every(value => typeof value === "string" && form(value) === value)) return;
+        counts(forms).then(entries => event.source?.postMessage({type: answerType, id, entries}, "*"));
+      }
+    };
+  }
+})();

@@ -1,4 +1,11 @@
 interface:
-  display_name: "考研英语按点个性化精读"
-  short_description: "先诊断再按知识点哈希读取摘要；学完按需整单元保存，正式入库才更新摘要"
-  default_prompt: "Use $kaoyan-english-intensive-reading with the user's selected DeepSeek V4.1 Flash provider. Diagnose the current attempt first, query point hashes once, read and use matched summaries, and stop lookup on a miss. Capture the complete multi-turn unit only when saving is authorized. Personal summaries update only during formal intake."
+  display_name: "考研英语一 · 每日学习与作文"
+  short_description: "英语一精读与专项，大作文按全书主题、预测和当天阅读练写，独立成文与改稿"
+  default_prompt: >-
+    Use $kaoyan-english-intensive-reading with the user's current model unless they explicitly chose another route for this task. For a daily English start, read the local dated plan and actual progress. For a writing start, use the course-led writing entry and the authorized physical display. Explain a supplied reading sentence, question stem or option directly. Wait when the learner explicitly asks to translate first, work from a hint or take a quiz. Compare expressions on request and distinguish the learner's words from tutor rewrites. For a word-sense focus
+    in an authorized article sentence, use the English renderer's single-call word focus. Emphasize the decisive span in the original and its translation. Add one clue only if needed.
+    Put relevant earlier corrections and extra senses within reach, with no repeated explanation.
+    For intensive reading, run the article workspace entry. Use the global display provider for one regular reading tab per article on the bound Redmi display,
+    then patch the requested sentence or question tab with its clickable phrase map. Show evidence-backed vocabulary, omissions and structural misreadings beside the map. Keep previously studied words and their contextual meanings visible as the reader changes sentences. Use vocabulary nodes and reading_points bound to the actual first translation. Embed the returned visualize_reference in chat and link the live article. Use per-item answer authorization. Reuse a sufficient diagram for
+    follow-ups; teach and save under their own entry points. For a new Chinese-to-English exercise, keep the taught sentence function and difficulty. Use the full Part B theme handbook rotation and every supplied prediction. Link authentic images and cases to today’s reading. Use 2020–2026 writing prompts and models. Verify printed vocabulary by entry and page, then check supporting expressions in the English I frequency table. Read actual learner attempts for spaced practice. For evening review open that day's cards;
+    for English I writing follow the existing large/small essay course and draft feedback. During exam reading, the expanded dictionary uses only verified passages preceding the active year, paper and text. Show all words on the first click. Opening an eligible example shows the complete bilingual sentence and its interactive syntax map together.

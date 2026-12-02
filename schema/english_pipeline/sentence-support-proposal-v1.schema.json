@@ -47,7 +47,7 @@
       "properties": {
         "source_id": {"type": "string"},
         "source_hash": {"$ref": "#/$defs/sha256"},
-        "segment_type": {"enum": ["sentence", "paragraph", "question", "knowledge_point"]},
+        "segment_type": {"enum": ["sentence", "paragraph", "question", "knowledge_point", "article"]},
         "segment_id": {"type": "string"},
         "sentence_id": {"type": ["string", "null"]},
         "paragraph_id": {"type": ["string", "null"]},
@@ -103,6 +103,177 @@
             "effective_explanations": {"$ref": "#/$defs/cueList"},
             "next_read_actions": {"$ref": "#/$defs/cueList"}
           }
+        },
+        "display_review": {
+          "type": "object",
+          "required": [],
+          "properties": {
+            "spans": {
+              "type": "array",
+              "maxItems": 8,
+              "items": {
+                "type": "object",
+                "required": [
+                  "id",
+                  "start",
+                  "end",
+                  "text",
+                  "role"
+                ],
+                "properties": {
+                  "start": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "end": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "text": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "id": {
+                    "type": "string"
+                  },
+                  "role": {
+                    "type": "string"
+                  }
+                },
+                "additionalProperties": false
+              }
+            },
+            "arcs": {
+              "type": "array",
+              "maxItems": 2,
+              "items": {
+                "type": "object",
+                "required": [
+                  "head",
+                  "dependent",
+                  "relation"
+                ],
+                "properties": {
+                  "head": {
+                    "type": "string"
+                  },
+                  "dependent": {
+                    "type": "string"
+                  },
+                  "relation": {
+                    "type": "string"
+                  }
+                },
+                "additionalProperties": false
+              }
+            },
+            "focus_span_ids": {
+              "type": "array",
+              "maxItems": 2,
+              "items": {
+                "type": "string"
+              }
+            },
+            "translation": {
+              "type": "string",
+              "maxLength": 400
+            },
+            "translation_focus": {
+              "type": "string",
+              "maxLength": 40
+            },
+            "reading_cue": {
+              "type": "string",
+              "maxLength": 80
+            },
+            "first_break": {
+              "type": "string",
+              "maxLength": 100
+            },
+            "occurrences": {
+              "type": "array",
+              "maxItems": 12,
+              "items": {
+                "type": "object",
+                "required": [
+                  "start",
+                  "end",
+                  "text"
+                ],
+                "properties": {
+                  "start": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "end": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "text": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "reviewed_sense_id": {
+                    "type": "string",
+                    "maxLength": 96
+                  },
+                  "sense_label": {
+                    "type": "string",
+                    "maxLength": 24
+                  }
+                },
+                "additionalProperties": false
+              }
+            },
+            "evidence_ref_indexes": {
+              "type": "array",
+              "maxItems": 8,
+              "items": {
+                "type": "integer",
+                "minimum": 0
+              }
+            },
+            "evidence_roles": {
+              "type": "object",
+              "required": [],
+              "properties": {
+                "first_attempt": {
+                  "type": "array",
+                  "maxItems": 1,
+                  "items": {
+                    "type": "integer",
+                    "minimum": 0
+                  }
+                },
+                "hints": {
+                  "type": "array",
+                  "maxItems": 8,
+                  "items": {
+                    "type": "integer",
+                    "minimum": 0
+                  }
+                },
+                "correction": {
+                  "type": "array",
+                  "maxItems": 1,
+                  "items": {
+                    "type": "integer",
+                    "minimum": 0
+                  }
+                },
+                "later_independent_attempt": {
+                  "type": "array",
+                  "maxItems": 1,
+                  "items": {
+                    "type": "integer",
+                    "minimum": 0
+                  }
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          "additionalProperties": false
         },
         "vocabulary_candidates": {
           "type": "array",

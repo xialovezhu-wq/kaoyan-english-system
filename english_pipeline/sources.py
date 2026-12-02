@@ -17,6 +17,10 @@ CATALOG_SCHEMA = "english_source_catalog_v1"
 _REFERENCE_RE = re.compile(r"EXAM-READING-(20\d{2})-T([1-4])")
 
 
+class UnregisteredArticle(ValidationError):
+    """An ordinary note has no declared corpus or pipeline source."""
+
+
 def _inside(repo: Path, locator: str) -> Path:
     candidate = Path(locator)
     path = (candidate if candidate.is_absolute() else repo / candidate).resolve(strict=True)
@@ -40,9 +44,44 @@ def _metadata(text: str, name: str) -> str | None:
     return values[0] if values else None
 
 
+_DISPLAY_BLOCK = re.compile(
+    r"<!-- english-display-assets:begin (EN-PKG-\d{8}-[A-F0-9]{16}) -->\r?\n### 原始资料与归档\r?\n"
+    r"(?:(?!<!-- english-display-assets:)[\s\S])*?<!-- english-display-assets:end \1 -->"
+)
+
+
+def plain_practice_text(text: str) -> str:
+    start = text.find("<!-- english-display-assets:")
+    if start < 0:
+        return text
+    suffix = text[start:].strip()
+    while suffix:
+        block = _DISPLAY_BLOCK.match(suffix)
+        if not block:
+            raise ValidationError("plain article has an incomplete or unclassified archive block")
+        suffix = suffix[block.end():].strip()
+    return text[:start].rstrip("\r\n")+"\n"
+
+
+def display_append_prefixes(text: str):
+    """Exact candidate file prefixes followed solely by complete native archive blocks."""
+    from .util import text_sha256
+    matches=list(_DISPLAY_BLOCK.finditer(text))
+    hashes={}
+    end=len(text)
+    for block in reversed(matches):
+        if text[block.end():end].strip():
+            break
+        prefix=text[:block.start()].rstrip("\r\n")
+        for ending in ("","\n","\r\n","\n\n"):
+            hashes[text_sha256(prefix+ending)] = (len(prefix),ending)
+        end=block.start()
+    return hashes
+
+
 def _plain_source(text: str) -> dict[str, Any]:
     """The existing source-only article has no study or answer sections."""
-    lines = text.splitlines()
+    lines = plain_practice_text(text).splitlines()
     body = []
     started = False
     for line in lines:
@@ -58,12 +97,14 @@ def _plain_source(text: str) -> dict[str, Any]:
     return {"schema_version": "english_plain_practice_source_v1", "text": payload}
 
 
-def resolve_article_source(repo_root: Path, source_article: str) -> dict[str, Any]:
+def resolve_article_source(repo_root: Path, source_article: str, *, corpus_loader=None, watch_source=None) -> dict[str, Any]:
     repo = repo_root.resolve(strict=True)
     article = _inside(repo, source_article)
     relative = article.relative_to(repo).as_posix()
     if not relative.startswith("articles/") or article.suffix != ".md":
         raise ValidationError("source_article must name an English article Markdown file")
+    if watch_source is not None:
+        watch_source(article)
     text = article.read_text(encoding="utf-8")
     handoff = _metadata(text, "pipeline_handoff")
     if handoff:
@@ -73,6 +114,14 @@ def resolve_article_source(repo_root: Path, source_article: str) -> dict[str, An
         source_hash = str(_metadata(text, "source_hash") or "").removeprefix("sha256:")
         wrapper = {"article": {"source_id": source_id, "source_hash": source_hash,
                                "source_article": relative}}
+        if watch_source is not None:
+            # Acquire raw commitments without replacing the original validator.
+            # Let that validator report its own errors for invalid locators.
+            declared = Path(handoff)
+            if not declared.is_absolute() and ".." not in declared.parts:
+                handoff_file = repo / declared
+                if handoff_file.is_file() and handoff_file.resolve().is_relative_to(repo):
+                    watch_source(handoff_file)
         _validate_capture_source_object(repo, wrapper, allow_library_fallback=False)
         handoff_path = _inside(repo, handoff)
         from .cli import _resolve_canonical_payload
@@ -92,7 +141,7 @@ def resolve_article_source(repo_root: Path, source_article: str) -> dict[str, An
     if reference:
         year, text_no = reference.group(1), reference.group(2)
         canonical = repo / "raw/articles/exam-reading-corpus" / year / f"text-{text_no}.json"
-        record = load_json(canonical)
+        record = (corpus_loader or load_json)(canonical)
         if record.get("schema") != "exam_reading_practice_safe_v1" or record.get("visibility") != "practice_safe":
             raise ValidationError("corpus source is not practice-safe")
         if record.get("article_path") != relative:
@@ -112,7 +161,7 @@ def resolve_article_source(repo_root: Path, source_article: str) -> dict[str, An
                 "canonical_path": canonical.relative_to(repo).as_posix(), "binding_kind": "corpus",
                 "reference_id": record["reference_id"], "subject": "english"}
     if relative != "articles/2026-04-24-article.md":
-        raise ValidationError("article has no verified corpus or handoff source")
+        raise UnregisteredArticle("article has no verified corpus or handoff source")
     payload = _plain_source(text)
     return {"schema_version": "english_source_binding_v1", "source_id": "RAW-ARTICLE-20260424-001",
             "source_hash": object_sha256(payload), "source_article": relative,
@@ -120,10 +169,17 @@ def resolve_article_source(repo_root: Path, source_article: str) -> dict[str, An
             "reference_id": None, "subject": "english"}
 
 
-def build_source_catalog(repo_root: Path) -> dict[str, Any]:
+def build_source_catalog(repo_root: Path, *, corpus_loader=None, watch_source=None,
+                         skip_unregistered: bool = False) -> dict[str, Any]:
     repo = repo_root.resolve(strict=True)
-    entries = [resolve_article_source(repo, path.relative_to(repo).as_posix())
-               for path in sorted((repo / "articles").glob("*.md"))]
+    entries = []
+    for path in sorted((repo / "articles").glob("*.md")):
+        try:
+            entries.append(resolve_article_source(repo, path.relative_to(repo).as_posix(),
+                                                  corpus_loader=corpus_loader, watch_source=watch_source))
+        except UnregisteredArticle:
+            if not skip_unregistered:
+                raise
     by_id: dict[str, list[str]] = {}
     for entry in entries:
         by_id.setdefault(entry["source_id"], []).append(entry["source_article"])
@@ -139,3 +195,33 @@ def validate_binding(repo_root: Path, binding: dict[str, Any]) -> dict[str, Any]
     if current["source_id"] != binding.get("source_id") or current["source_hash"] != binding.get("source_hash"):
         raise SourceHashMismatch("English source changed after the recorded learning episode")
     return current
+
+
+def package_article_binding(repo: Path, source_id: str, *, required: bool = True) -> dict[str, Any]:
+    """Resolve an article and its verified corpus ID for package collection."""
+    entries = build_source_catalog(repo, skip_unregistered=not required)["entries"]
+    matches = [entry for entry in entries if source_id in package_article_ids(entry)]
+    if not matches and not required:
+        # Standalone captures can have a source ID without an article in the catalog.
+        return {"source_id": source_id, "reference_id": None, "source_hash": None}
+    if len(matches) != 1:
+        raise ValidationError("article source_id is missing or ambiguous")
+    binding = matches[0]
+    names = package_article_ids(binding)
+    if any(entry is not binding and not names.isdisjoint(package_article_ids(entry)) for entry in entries):
+        raise ValidationError("article source identifiers overlap another catalog entry")
+    return binding
+
+
+def package_article_ids(binding: dict[str, Any]) -> set[str]:
+    return {name for name in (binding["source_id"], binding.get("reference_id")) if name}
+
+
+def package_belongs_to_article(identity: dict[str, Any], binding: dict[str, Any]) -> bool:
+    if identity.get("source_id") not in package_article_ids(binding):
+        return False
+    if binding.get("source_hash"):
+        actual = str(identity.get("source_hash") or "").removeprefix("sha256:")
+        if actual != binding["source_hash"]:
+            raise SourceHashMismatch("article package source hash differs from the registered article version")
+    return True

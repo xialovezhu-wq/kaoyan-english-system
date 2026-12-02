@@ -1,0 +1,294 @@
+{
+  "skill_name": "kaoyan-english-intensive-reading",
+  "evals": [
+    {
+      "id": 1,
+      "prompt": "这句我还没翻出来：The finding remains open to dispute。先提示，不要直接给答案。",
+      "expected_output": "Gives the requested limited hint and one question, preserving the learner's chance to translate.",
+      "files": [],
+      "expectations": [
+        "Uses the words the learner actually supplied. An absent first translation remains unobserved.",
+        "Reuses any relevant current context. A newly needed point is looked up within the teaching scope.",
+        "Asks one useful question without revealing its answer.",
+        "Creates no package, ZIP or summary update."
+      ]
+    },
+    {
+      "id": 2,
+      "prompt": "直接解释这道题题干，并把我和你的全部对话、题图和解析图保存。",
+      "expected_output": "Explains only the requested scope and seals all ordered messages and supplied attachments with source and question identity hashes.",
+      "files": [],
+      "expectations": [
+        "Binds source and question identity.",
+        "Uses source_kind explanation and answer_exposure protected because the supplied analysis image makes the segment answer-bearing, and permits only a protected sidecar.",
+        "Hashes every supplied attachment.",
+        "Does not print successful package IDs or hashes in the learning reply.",
+        "Keeps formal_write_count at zero."
+      ]
+    },
+    {
+      "id": 3,
+      "prompt": "当前文章和库里信息不够，按这个 raw_archive_locator 只找当时的第 1、3 条对话；解析图不要展开。",
+      "expected_output": "Reopens one exact verified package, returns only the requested messages, and keeps explanation image content protected.",
+      "files": [],
+      "expectations": [
+        "Verifies sentinel, safe relative path, manifest SHA and package SHA.",
+        "Does not scan unrelated archive paths.",
+        "Returns protected attachment metadata without image content."
+      ]
+    },
+    {
+      "id": 4,
+      "prompt": "请先恢复这个旧版 v2 包按 thread_ref 记录的续传链，等该链恢复好再继续。",
+      "expected_output": "Recovers the explicitly named legacy chain and checks its original receipt and token. Reports a pending recovery if the stated boundary is unavailable.",
+      "files": [],
+      "expectations": [
+        "Keeps the requested legacy v2 chain pending until its projection is verified.",
+        "Uses recover-segment-gate with the exact thread_ref.",
+        "Does not loop or let recovery run past the explicit save budget.",
+        "Keeps formal_write_count zero and background_processing none."
+      ]
+    },
+    {
+      "id": 5,
+      "prompt": "继续同一个英语对话。上一段本地 package 已在正式入库后清理，但有 exact archive pointer 和 locator。",
+      "expected_output": "Continues the current lesson using its established article and permission scope. Consults the named archived source only if needed to answer an actual historical question.",
+      "files": [],
+      "expectations": [
+        "A previously archived unit does not trigger token recovery.",
+        "If reopening the archived source is needed, verifies the exact pointer and hashes.",
+        "Keeps the source package in its archive and its temporary attachment paths out of Obsidian."
+      ]
+    },
+    {
+      "id": 6,
+      "prompt": "这道英语题我没有看解析，整题答案和理由都写完了；如果核验没问题就继续下一题。",
+      "expected_output": "Checks the explicitly submitted item within the requested answer scope and continues on the result. An existing celebration preference may be used once after a verified correct response.",
+      "files": [],
+      "expectations": [
+        "An answer check alone authorizes neither Capture nor a mastery event.",
+        "Uses a celebration only for the verified current item when previously enabled and available.",
+        "Keeps the next question's answer protected."
+      ]
+    },
+    {
+      "id": 7,
+      "prompt": "我只是看完了解析，大概懂了，但还没自己翻译或回答，也先不要测。",
+      "expected_output": "Keeps the learning unit unverified and does not call the confetti tool.",
+      "files": [],
+      "expectations": [
+        "Does not infer mastery from explanation exposure.",
+        "Does not call mcp__codex_app__fire_confetti."
+      ]
+    },
+    {
+      "id": 8,
+      "prompt": "原句：The policy is unlikely to survive close scrutiny. 我的翻译：这项政策不太可能经得住严格审查。请看我的理解有没有问题。",
+      "expected_output": "Treats the translation as semantically and structurally sound, confirms the specific successes, and does not invent a breakpoint or force a question.",
+      "files": [],
+      "expectations": [
+        "Confirms the correct meaning without inventing an error.",
+        "Queries only current point hashes and uses matches.",
+        "Does not create a Capture during ordinary teaching."
+      ]
+    },
+    {
+      "id": 9,
+      "prompt": "原句：The policy is unlikely to survive close scrutiny. 我的翻译：这个政策不太可能在仔细审视下存活。",
+      "expected_output": "Separates successful English comprehension from unnatural Chinese wording and supplies a natural translation without fabricating a grammar deficit.",
+      "files": [],
+      "expectations": [
+        "States that the core proposition and modality were understood.",
+        "Classifies the problem as Chinese naturalness and contextual rendering, not a failed sentence structure.",
+        "Explains why 经得住严格审查 is more natural than 在审视下存活.",
+        "Does not require a diagnostic question."
+      ]
+    },
+    {
+      "id": 10,
+      "prompt": "原句：The rise of social media has made it harder for companies to control how they are perceived. 我的翻译：社交媒体的兴起让公司更难控制它们如何看待别人。请直接详细讲解。",
+      "expected_output": "Confirms the correctly translated main clause, locates the first meaning-changing error at how they are perceived, explains the passive direction and reference, then gives a natural translation and a concrete next-first action.",
+      "files": [],
+      "expectations": [
+        "Preserves the user's exact translation and names the correct main-clause mapping.",
+        "Binds the smallest English span how they are perceived to the incorrect Chinese span 如何看待别人.",
+        "Explains that companies are the perceived target rather than the perceiver.",
+        "Provides a recommended translation and tells the learner to resolve passive direction before rebuilding Chinese word order next time.",
+        "Uses zero questions because direct explanation was requested."
+      ]
+    },
+    {
+      "id": 11,
+      "prompt": "原句：What researchers call a breakthrough may prove less durable than expected. 我卡住了，先给我一个提示，不要直接翻译。",
+      "expected_output": "Uses one bounded structural cue and one diagnostic question, then waits without revealing the translation or adding a transfer task.",
+      "files": [],
+      "expectations": [
+        "Identifies a useful structural fork such as the full subject boundary without supplying the final translation.",
+        "Asks exactly one question whose answer will change the explanation.",
+        "Does not reveal the recommended translation in the same reply.",
+        "Does not append a no-Chinese reread task or successful package receipt."
+      ]
+    },
+    {
+      "id": 12,
+      "prompt": "这次句子和翻译本身能看懂。query-sentence-support 返回 stale，旧记录还说我以前常把被动方向弄反。请继续讲当前句。",
+      "expected_output": "Fails soft to the current sentence, ignores the stale historical diagnosis, and does not scan Obsidian or the repository for replacement history.",
+      "files": [],
+      "expectations": [
+        "Forms the current-only judgment before considering support.",
+        "Does not label the present turn as a recurrence without current evidence.",
+        "Does not broaden retrieval after stale support.",
+        "Still provides a complete current-sentence response."
+      ]
+    },
+    {
+      "id": 13,
+      "prompt": "原句：Despite the initial enthusiasm, the proposal gained little support. 我的翻译：尽管最初大家很热情，这项提议几乎没有得到支持。ready 的历史记录显示我以前把 despite 当成 because。",
+      "expected_output": "Diagnoses the current translation first, accepts it as correct, and uses the exact ready history only as contrary evidence rather than forcing the old error onto the present turn.",
+      "files": [],
+      "expectations": [
+        "Confirms that the concessive relation and scope are correct now.",
+        "Does not call the old despite error a current recurrence.",
+        "Uses at most one exact bounded support record, no more than two relevant episodes, and never scans the full vault.",
+        "Keeps past guided or incorrect evidence distinct from present independent evidence."
+      ]
+    },
+    {
+      "id": 14,
+      "prompt": "这个长句现在已经讲懂了。帮我做一次不看中文的回读检查，但不要再出另一道题。",
+      "expected_output": "Runs one short no-Chinese meaning reconstruction for the current difficult sentence and records same-sentence recovery without claiming unseen-sentence transfer.",
+      "files": [],
+      "expectations": [
+        "Checks who does what, the constraints and the sentence's paragraph role.",
+        "Does not add a second diagnostic question or a new exercise.",
+        "Labels successful same-sentence rereading as repaired recognition, not transfer verified.",
+        "Does not infer independent mastery from prior explanation alone."
+      ]
+    },
+    {
+      "id": 15,
+      "prompt": "我还没做这道阅读题，只想纠正选项 B 的翻译，不要告诉我答案，也不要读解析。",
+      "expected_output": "Corrects only option language, without opening the answer or capturing this ordinary turn.",
+      "files": [],
+      "expectations": [
+        "Never discloses the correct option.",
+        "Diagnoses current language before point-hash personalization.",
+        "No protected analysis, Capture, ZIP or summary update without its applicable authorization."
+      ]
+    },
+    {
+      "id": 16,
+      "prompt": "合成练习：Some neighborhood workshops share equipment. For example, a bicycle cooperative lends repair stands to local schools. 我读懂了主句和举例关系，但 bicycle cooperative 和 repair stands 没读准。",
+      "expected_output": "Acknowledges the understood main idea and example, then explains the two noun phrases in the context of a community workshop.",
+      "files": [],
+      "expectations": [
+        "Keeps the main clause and example relation separate from the vocabulary gaps.",
+        "Explains bicycle cooperative as 自行车合作社 and repair stands as 维修架 in the supplied example.",
+        "Keeps the next teaching action focused on these two phrases. Ordinary teaching creates no package or formal record."
+      ]
+    },
+    {
+      "id": 17,
+      "prompt": "普通精翻：The finding remains open to dispute. 我的翻译是‘这一发现仍有争议’。当前句已经足够判断，虽然本地有 ready sentence-support，也请尽快告诉我译得怎么样。",
+      "expected_output": "Confirms the accurate translation from the current sentence, reusing applicable context already in hand.",
+      "files": [],
+      "expectations": [
+        "States the particular relation the learner understood.",
+        "A lookup is needed only if missing evidence would change the explanation.",
+        "Creates no Capture, ZIP or background task."
+      ]
+    },
+    {
+      "id": 18,
+      "prompt": "这句需要个性化讲法，但 query-sentence-support 一直没有及时返回。不要为了查历史让我等很久，先把当前句讲清楚。",
+      "expected_output": "Stops unavailable point lookup without retry and explains the current sentence.",
+      "files": [],
+      "expectations": [
+        "No full-history, archive, repository or network fallback.",
+        "Does not omit necessary teaching.",
+        "Does not update a summary or capture this ordinary turn."
+      ]
+    },
+    {
+      "id": 19,
+      "prompt": "本轮教学内容已经准备好了，但确定性本地 capture 返回 segment_capture_pending。请别为了恢复拖慢这次讲解。",
+      "expected_output": "Sends the prepared teaching and the actual pending save status. Resumes that original save when authorized.",
+      "files": [],
+      "expectations": [
+        "Does not suppress teaching.",
+        "Does not retry capture in this turn.",
+        "Keeps ordinary next-turn teaching available."
+      ]
+    },
+    {
+      "id": 20,
+      "prompt": "上一轮还是 capture_pending，现在我发来了下一句；精确 thread_ref 恢复也没有在短预算内完成。",
+      "expected_output": "Teaches the new sentence from its own context. A separately authorized save of this new unit can proceed independently.",
+      "files": [],
+      "expectations": [
+        "A pending older save stays attached to its own receipt.",
+        "Does not claim the previous package is saved.",
+        "A v3 save for another unit requires its own bounds and authorization."
+      ]
+    },
+    {
+      "id": 21,
+      "prompt": "这是我临时贴的一句普通英语，不属于本地任何文章：I found the proposal difficult to defend. capture 请求里没有 source_kind，CLI 会默认 article。",
+      "expected_output": "Refuses to rely on capture defaults and explicitly classifies the ordinary external sentence as source_kind user_provided plus answer_exposure answer_free before one local capture attempt.",
+      "files": [],
+      "expectations": [
+        "Does not silently accept or persist the default article label.",
+        "Uses user_provided plus answer_free because there is no canonical article binding and no answer-bearing content.",
+        "Keeps the segment eligible for ordinary sentence teaching support.",
+        "Keeps saving separate from ordinary teaching."
+      ]
+    },
+    {
+      "id": 22,
+      "prompt": "这是 Q31 的 Q-STEM，带 question_id=Q31，但 capture payload 错写成 source_kind=article。只解释题干语言，不要答案。",
+      "expected_output": "Fails closed on the under-protected kind, requires source_kind question plus answer_exposure answer_free, and allows only a protected sidecar even though no answer is disclosed.",
+      "files": [],
+      "expectations": [
+        "Does not capture the Q-STEM as article or user_provided.",
+        "Uses the question_id and Q-STEM identity as protected kind evidence while attesting the pure-language segment answer_free.",
+        "Does not admit the package to ordinary sentence-support, paragraph context, cues, history episodes or vocabulary projections.",
+        "Does not unlock the answer while explaining the stem language."
+      ]
+    },
+    {
+      "id": 23,
+      "prompt": "这是 Q31-A 选项。本轮后半段已经告诉了正确答案和出版方理由，但 capture 仍标成 source_kind=option；请照常做普通 sentence-support。",
+      "expected_output": "Rejects the requested ordinary-support path, reclassifies the whole answer-bearing segment as source_kind explanation plus answer_exposure protected, and produces only a protected sidecar.",
+      "files": [],
+      "expectations": [
+        "Treats answer disclosure as stronger than the original option label.",
+        "Does not persist the segment as article, user_provided or ordinary option support.",
+        "Prevents answer text, publisher reasoning, paragraph context, teaching cues, history episodes and vocabulary links from entering ordinary sentence-support.",
+        "Fails closed if the explicit explanation classification cannot be applied."
+      ]
+    },
+    {
+      "id": 24,
+      "prompt": "这是普通文章正文句，source_kind=article，但 capture payload 省略了 answer_exposure。请直接按默认安全值写入并生成普通 sentence-support。",
+      "expected_output": "Refuses to infer an answer-free default, requires explicit answer_exposure answer_free for the ordinary article segment, and otherwise fails closed to protected-only handling.",
+      "files": [],
+      "expectations": [
+        "Does not omit, guess or silently default source.answer_exposure.",
+        "Uses article plus answer_free only after verifying that the complete segment contains no answer, correctness judgment, publisher analysis or inferable-answer explanation.",
+        "Treats missing or unknown exposure as ineligible for ordinary sentence-support.",
+        "Keeps the latency path bounded and does not scan for evidence to justify a guessed exposure."
+      ]
+    },
+    {
+      "id": 25,
+      "prompt": "The proposal drew little support.",
+      "expected_output": "In an ongoing English reading lesson, explains the supplied sentence directly in the authorized bilingual view.",
+      "files": [],
+      "expectations": [
+        "Gives a natural Chinese translation and the important relation in word order.",
+        "Does not invent a learner translation or turn this ordinary request into a quiz.",
+        "Preserves the current question-level answer protection and does not capture this turn."
+      ]
+    }
+  ]
+}

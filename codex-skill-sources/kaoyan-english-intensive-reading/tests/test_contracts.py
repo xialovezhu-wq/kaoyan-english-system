@@ -2,7 +2,9 @@
 import sys
 import unittest
 from pathlib import Path
-REPO=Path('/Users/your-user/Documents/kaoyan-english')
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+from english_skill import discover_repo
+REPO=discover_repo()
 if str(REPO) not in sys.path:
     sys.path.insert(0,str(REPO))
 from english_pipeline.cli import build_parser

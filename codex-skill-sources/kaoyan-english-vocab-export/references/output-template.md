@@ -1,12 +1,14 @@
 # Vocab Export Output Contract
 
-Use plain-text labels and give the requested A/B/C list with its source sentences.
+Keep labels in plain text and give the requested A/B/C list with its source
+sentences. When the active chat rules allow emphasis, use it sparingly in the
+surrounding explanation, such as for a meaning the user needs to distinguish.
+Preserve exact source sentences and BBDC import fields verbatim.
 Report current mastered/duplicate exclusions and only actionable evidence gaps.
 Keep full package hashes and technical proof in the durable completion receipt;
 link that receipt when useful instead of printing every hash.
 
-For the new web workflow, show the returned formal-ready handoff link and the new
-DeepSeek task entry before the BBDC result. Do not label an older package-only
+Deliver the requested BBDC result directly in the current session and link the verified formal-ready receipt when useful. Do not label an older package-only
 completion receipt as formal-ready.
 
 An export does not record a real review or formal mastery. Formal curation accepts

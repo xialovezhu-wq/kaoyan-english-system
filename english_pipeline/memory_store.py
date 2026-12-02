@@ -21,13 +21,20 @@ from pathlib import Path
 from typing import Any
 
 from .answer_safety import point_answer_risk
-from .errors import ValidationError
-from .personal_summary import INDEX, SCHEMA, _read_record, key_hash, normalize_key, teaching_header
+from .errors import PipelineError, ValidationError
+from .personal_summary import INDEX, SCHEMA, _read_record, key_hash, normalize_key, select_observations, teaching_header
 from .util import (atomic_write_json, atomic_write_text, canonical_bytes,
                    exclusive_lock, file_sha256, load_json, object_sha256, utc_now)
 
 PROJECTION_SCHEMA = "english_memory_projection_v1"
-RECIPE = "english-memory-evidence-v6"
+RECIPE = "english-memory-evidence-v9"
+_BANK_IDS = r"\d{8}-\d{3}(?:,\s*\d{8}-\d{3})*"
+_BANK_LOCATOR = re.compile(
+    rf"(?:csv[: ]\s*)?id=(?P<ids>{_BANK_IDS})"
+    r"(?:;\s*row=(?P<row>\d+))?(?:;\s*item=(?P<item>[^;]+))?"
+    r"(?:;\s*(?:fields=[a-z_,]+|formal lexical support only; user attempt in article reference))?",
+    re.I,
+)
 _STOP_WORDS = {"the", "a", "an", "is", "are", "was", "were", "i", "my", "me", "of", "to", "and", "or",
                "以前", "之前", "这个", "那个", "怎样", "怎么", "哪里", "什么", "有没有", "是否", "我的", "现在"}
 
@@ -167,7 +174,7 @@ def _pointer(value: Any, pointer: str) -> Any:
     return value
 
 
-def _scope_from_document(document: Any) -> dict[str, set[str]]:
+def _scope_from_document(document: Any, article_aliases: dict[tuple[str, str], str] | None = None) -> dict[str, set[str]]:
     result = {"source_ids": set(), "unit_ids": set(), "question_ids": set(), "formal_ids": set(), "bindings": set()}
     if not isinstance(document, dict):
         return result
@@ -185,6 +192,13 @@ def _scope_from_document(document: Any) -> dict[str, set[str]]:
             if isinstance(item.get(field), str) and item[field]:
                 result[target].add(item[field])
                 {"source_ids": bound_sources, "unit_ids": bound_units, "question_ids": bound_questions}[target].add(item[field])
+        version = item.get("source_hash")
+        source_id = item.get("source_id")
+        if article_aliases and isinstance(version, str) and isinstance(source_id, str):
+            equivalent = article_aliases.get((source_id, version.removeprefix("sha256:")))
+            if equivalent:
+                bound_sources.add(equivalent)
+                result["source_ids"].add(equivalent)
         if bound_sources or bound_units or bound_questions:
             result["bindings"].add((tuple(sorted(bound_sources)), tuple(sorted(bound_units)), tuple(sorted(bound_questions))))
         for field in ("bank_ids", "formal_ids", "sentence_pattern_ids"):
@@ -209,7 +223,27 @@ class _SourceAudit:
         self.files: dict[str, dict[str, Any]] = {}
         self.refs: dict[str, tuple[dict[str, Any], dict[str, set[str]]]] = {}
         self.archives: dict[str, Path | None] = {}
+        self.reading_material = {}
         self.parents: dict[str, dict[str, Any] | None] = {}
+        self.bank_snapshots: dict[str, list[Path]] | None = None
+        self.bank_rows: dict[str, dict] = {}
+        self.article_aliases: dict[tuple[str, str], str] = {}
+        self.catalog_sha256: str | None = None
+        if enabled:
+            from .sources import build_source_catalog
+            try:
+                catalog = build_source_catalog(self.repo)
+            except (OSError, ValueError, KeyError, TypeError, PipelineError):
+                catalog = None  # Existing exact source bindings remain usable.
+            if catalog:
+                self.catalog_sha256 = catalog["catalog_sha256"]
+                occurrences = Counter(identity for row in catalog["entries"]
+                                      for identity in (row["source_id"], row.get("reference_id")) if identity)
+                for row in catalog["entries"]:
+                    canonical_id, reference_id = row["source_id"], row.get("reference_id")
+                    if reference_id and occurrences[canonical_id] == occurrences[reference_id] == 1:
+                        self.article_aliases[canonical_id, row["source_hash"]] = reference_id
+                        self.article_aliases[reference_id, row["source_hash"]] = canonical_id
 
     def _file(self, path: Path) -> dict[str, Any]:
         key = str(path.resolve())
@@ -236,6 +270,67 @@ class _SourceAudit:
             item = {"available": False}
         self.files[key] = item
         return item
+
+    def _bank_snapshot(self, expected: str) -> dict:
+        # Look up writer-owned pre/post images only during a source audit. The
+        # receipt locates candidates; the hash of the actual bytes establishes identity.
+        if self.bank_snapshots is None:
+            self.bank_snapshots = {}
+            for path in sorted((self.state / "receipts/nightly").glob("*/*.json")):
+                try:
+                    receipt = load_json(path)
+                except (OSError, ValueError):
+                    continue
+                batch = receipt.get("batch_id", "")
+                if (receipt.get("mode") != "apply" or receipt.get("status") not in {"APPLIED", "PARTIAL"}
+                        or receipt.get("receipt_id") != path.stem or not isinstance(batch, str) or not batch
+                        or Path(batch).name != batch or batch in {".", ".."}):
+                    continue
+                txn = self.state / "nightly" / path.parent.name / batch / "transactions" / path.stem
+                for hashes, folder in (("formal_prehashes", "preimages"), ("formal_posthashes", "staged")):
+                    sha = receipt.get(hashes, {}).get("master_bank")
+                    if sha:
+                        self.bank_snapshots.setdefault(sha, []).append(txn / folder / "master_bank.csv")
+        for path in self.bank_snapshots.get(expected, []):
+            source = self._file(path)
+            if source.get("sha256") == expected:
+                return source
+        return {}
+
+    def _bank_rows(self, source: dict) -> dict:
+        from .constants import MASTER_HEADER
+        sha = source.get("sha256")
+        if not sha:
+            return {}
+        if sha not in self.bank_rows:
+            rows = {}
+            csv_rows = csv.DictReader(io.StringIO(source["text"].lstrip("\ufeff"), newline=""))
+            if csv_rows.fieldnames == list(MASTER_HEADER):
+                for number, row in enumerate(csv_rows, 2):
+                    ident = row["id"]
+                    # A duplicate ID or a malformed row cannot support a precise comparison.
+                    rows[ident] = None if ident in rows or None in row or None in row.values() else (number, row)
+            self.bank_rows[sha] = rows
+        return self.bank_rows[sha]
+
+    def _compare_bank_rows(self, source: dict, ref: dict) -> dict:
+        if set(ref) != {"path", "locator", "sha256"} or not isinstance(ref["locator"], str):
+            return {}
+        match = _BANK_LOCATOR.fullmatch(ref["locator"])
+        if not match:
+            return {}
+        ids = [s.strip() for s in match["ids"].split(",")]
+        old = self._bank_rows(self._bank_snapshot(ref["sha256"]))
+        now = self._bank_rows(source)
+        if not all(old.get(i) and now.get(i) for i in ids):
+            return {}
+        if match["row"] and not all(old[i][0] == now[i][0] == int(match["row"]) for i in ids):
+            return {}
+        if match["item"] and any(old[i][1]["item"] != match["item"].strip() for i in ids):
+            return {}
+        if any(old[i][1] != now[i][1] for i in ids):
+            return {"row_check": "referenced_rows_changed", "row_ids": ids}
+        return {"status": "verified", "row_check": "referenced_rows_unchanged", "row_ids": ids}
 
     def _zip_member(self, source: dict[str, Any], member: str) -> Any:
         if member in source["zip_members"]:
@@ -277,6 +372,44 @@ class _SourceAudit:
             root = self.archives[package_id]
             if root is not None:
                 return root / member
+        return None
+
+    def original_reading_binding(self, episode):
+        """Use a verified original exchange to refine an article-level archive locator."""
+        if not self.enabled or not episode.get("source_hash"):
+            return None
+        refs = episode.get("evidence") or []
+        if not refs or not all(isinstance(r, dict) and r.get("member") == "conversation.json"
+                               and r.get("package_id") and r.get("package_sha256") and r.get("sha256") for r in refs):
+            return None
+        first = refs[0]
+        pid, digest = first["package_id"], first["package_sha256"]
+        if any((r["package_id"], r["package_sha256"], r["sha256"]) != (pid, digest, first["sha256"]) for r in refs):
+            return None
+        from .reading_followups import original_exchange_binding
+        from .reading_review_evidence import ReadingEvidence
+        from .packages import validate_conversation_package
+        token = (pid, digest)
+        if token not in self.reading_material:
+            self.reading_material[token] = None
+            try:
+                target = self._path(first)
+                if not target or target.name != "conversation.json":
+                    return None
+                cap = validate_conversation_package(target.parent)
+                if (cap["package_id"] != pid or cap["package_canonical_sha256"] != digest
+                        or cap["files"]["conversation.json"]["sha256"] != first["sha256"]):
+                    return None
+                doc = {"package_id": pid, "path": str(target.parent),
+                       "manifest_sha256": load_json(target.parent / "receipt.json")["manifest_sha256"],
+                       "conversation_sha256": first["sha256"], "package_sha256": digest}
+                self.reading_material[token] = ReadingEvidence(self.repo, self.state, {
+                    "package_documents": [doc], "source_snapshot": {pid: cap["source_identity"]}})
+            except (OSError, ValueError, KeyError, TypeError, PipelineError):
+                return None
+        material = self.reading_material[token]
+        if material and pid in material.conversations:
+            return original_exchange_binding(material, pid, episode)
         return None
 
     def parent_record(self, ref: dict[str, Any]) -> dict[str, Any] | None:
@@ -336,6 +469,19 @@ class _SourceAudit:
             audit["status"] = "verified"
         else:
             audit["status"] = "mutable_revision_drift" if mutable else "source_hash_conflict"
+            if target == self.repo / "bank/master_bank.csv":
+                audit.update(self._compare_bank_rows(source, ref))
+            elif (target and target.parent.resolve()==(self.repo/"articles").resolve()
+                    and target.suffix==".md" and source.get("text")):
+                from .sources import display_append_prefixes
+                if "archive_append_prefixes" not in source:
+                    source["archive_append_prefixes"]=display_append_prefixes(source["text"])
+                if expected in source["archive_append_prefixes"]:
+                    audit.update(status="verified",article_check="original_bytes_before_archive_append")
+        source_text = source.get("text","")
+        if audit.get("article_check"):
+            length,ending=source["archive_append_prefixes"][expected]
+            source_text=source_text[:length]+ending
         document = source.get("document")
         snapshot = document
         zip_prefix = ""
@@ -359,7 +505,8 @@ class _SourceAudit:
                     self.refs[identity] = (audit, scope)
                     return audit, scope
             try:
-                _merge_scope(scope, _scope_from_document(self._zip_member(source, zip_prefix + "source.json")))
+                _merge_scope(scope, _scope_from_document(self._zip_member(source, zip_prefix + "source.json"),
+                                                        self.article_aliases if audit["status"] == "verified" else None))
             except (OSError, ValueError, KeyError, zipfile.BadZipFile):
                 pass
         if ref.get("snapshot_pointer"):
@@ -368,12 +515,16 @@ class _SourceAudit:
             except (KeyError, IndexError, TypeError):
                 audit["locator_status"] = "invalid"
                 snapshot = None
-        _merge_scope(scope, _scope_from_document(snapshot))
+        aliases = self.article_aliases if audit["status"] == "verified" else None
+        _merge_scope(scope, _scope_from_document(snapshot, aliases))
         # An exact package member may carry source metadata in its sibling.
         if target and target.name in {"conversation.json", "manifest.json", "source.json"}:
-            src = self._file(target.parent / "source.json")
+            identity_path = target.parent / "source.json"
+            src = self._file(identity_path)
             if src["available"]:
-                _merge_scope(scope, _scope_from_document(src.get("document")))
+                audit["source_identity_path"] = str(identity_path.resolve())
+                audit["source_identity_sha256"] = src["sha256"]
+                _merge_scope(scope, _scope_from_document(src.get("document"), aliases))
         locators = []
         for field in ("locator", "pointer"):
             if isinstance(ref.get(field), str):
@@ -421,7 +572,7 @@ class _SourceAudit:
                 # page/purpose notes. Verify one exact, unambiguous heading;
                 # neither body mentions nor duplicate/multi-question headings qualify.
                 qid = question.group(1)
-                headings = [line for line in source["text"].splitlines()
+                headings = [line for line in source_text.splitlines()
                             if re.match(r"^#{1,6}\s+", line)
                             and set(re.findall(r"\bQ\d+\b", line)) == {qid}]
                 statuses.append("verified" if len(headings) == 1 else "unresolved")
@@ -430,7 +581,7 @@ class _SourceAudit:
                 if not ranges:
                     ranges = re.findall(r"^S\d+:(\d+)-(\d+)$", locator)
                 if ranges:
-                    count = len(source["text"].splitlines())
+                    count = len(source_text.splitlines())
                     statuses.append("verified" if all(1 <= int(a) <= int(b) <= count for a, b in ranges) else "invalid")
                 elif "id=" in locator and target and target.suffix == ".csv":
                     ids = re.findall(r"\b\d{8}-\d{3}\b", locator)
@@ -462,8 +613,20 @@ def _current_manifest(state: Path) -> dict[str, Any] | None:
     return value
 
 
-def open_memory_projection(state: Path) -> tuple[sqlite3.Connection, dict[str, Any]]:
-    manifest = _current_manifest(state)
+def open_memory_projection(state: Path, *, known_generation: str | None = None) -> tuple[sqlite3.Connection, dict[str, Any]]:
+    if known_generation is None:
+        manifest = _current_manifest(state)
+    else:
+        if not re.fullmatch(r"[a-f0-9]{64}", known_generation):
+            raise ValidationError("invalid memory generation")
+        generation_path = state / "memory/generations" / known_generation
+        manifest_path = generation_path / "manifest.json"
+        if (manifest_path.resolve() != manifest_path
+                or generation_path.resolve() != generation_path):
+            raise ValidationError("historical memory manifest must be generation-bound")
+        manifest = load_json(manifest_path)
+        if manifest.get("schema_version") != PROJECTION_SCHEMA or manifest.get("generation") != known_generation:
+            raise ValidationError("historical memory manifest does not match its generation")
     if manifest is None:
         raise FileNotFoundError("memory projection is not built")
     generation = manifest.get("generation")
@@ -475,6 +638,8 @@ def open_memory_projection(state: Path) -> tuple[sqlite3.Connection, dict[str, A
     path = state / "memory" / expected
     if not path.is_file() or path.resolve().parent != (state / "memory/generations" / generation).resolve():
         raise ValidationError("memory database is unavailable or outside generation")
+    if known_generation is not None and (path.resolve() != path or file_sha256(path) != manifest.get("database_sha256")):
+        raise ValidationError("historical memory database digest does not match its manifest")
     db = sqlite3.connect(path.resolve().as_uri() + "?mode=ro&immutable=1", uri=True)
     db.row_factory = sqlite3.Row
     try:
@@ -504,7 +669,8 @@ def source_dependents(repo: Path, state: Path, paths: list[Path]) -> list[str]:
             placeholders = ",".join("?" for _ in bind)
             rows = db.execute("SELECT DISTINCT d.point_key FROM dependencies d JOIN sources s USING(source_key) "
                               f"WHERE json_extract(s.audit_json,'$.reference.path') IN ({placeholders}) "
-                              f"OR json_extract(s.audit_json,'$.resolved_path') IN ({placeholders})", (*bind, *bind))
+                              f"OR json_extract(s.audit_json,'$.resolved_path') IN ({placeholders}) "
+                              f"OR json_extract(s.audit_json,'$.source_identity_path') IN ({placeholders})", bind * 3)
             found = {row[0] for row in rows}
             if not found:
                 raise ValidationError("no indexed English memory dependency for the supplied source path")
@@ -533,7 +699,7 @@ def _insert_point(db: sqlite3.Connection, key: str, pointer: dict[str, Any], aud
                    "protected", 0, None, _json({"status": "invalid_summary", "issues": ["invalid_or_missing_summary"]}), "[]", "[]", "[]"))
         return
     scope = {"source_ids": set(), "unit_ids": set(), "question_ids": set(), "formal_ids": set(), "bindings": set()}
-    _merge_scope(scope, _scope_from_document(record))
+    _merge_scope(scope, _scope_from_document(record, audit.article_aliases))
     issues, inherited_protected, identities = [], False, []
     episode_ids = set()
     for ordinal, episode in enumerate(record["episodes"]):
@@ -542,7 +708,7 @@ def _insert_point(db: sqlite3.Connection, key: str, pointer: dict[str, Any], aud
             issues.append("duplicate_or_missing_episode_id")
             continue
         episode_ids.add(eid)
-        escope = _scope_from_document(episode)
+        escope = _scope_from_document(episode, audit.article_aliases)
         if isinstance(episode.get("resolved_sentence_id"), str):
             escope["unit_ids"].add(episode["resolved_sentence_id"])
         for value in episode.get("formal_ids", []):
@@ -578,12 +744,18 @@ def _insert_point(db: sqlite3.Connection, key: str, pointer: dict[str, Any], aud
                 source_eid = episode.get("source_episode_id")
                 parent_episodes = [e for e in parent.get("episodes", []) if e.get("episode_id") == source_eid] if source_eid else parent.get("episodes", [])
                 for pe in parent_episodes:
-                    _merge_scope(escope, _scope_from_document(pe))
+                    _merge_scope(escope, _scope_from_document(pe, audit.article_aliases))
                     for pref in pe.get("evidence", []):
                         if isinstance(pref, dict):
                             pending_refs.append((pref, depth + 1, ancestry | {digest}))
                 if source_eid and not parent_episodes:
                     issues.append("missing_parent_episode")
+        witness = episode.get("reading_unit_binding")
+        if not witness and len(escope["bindings"]) > 1:
+            witness = audit.original_reading_binding(episode)
+        if witness:
+            from .reading_followups import narrow_bindings
+            narrow_bindings(escope, episode, witness)
         _merge_scope(scope, escope)
         occurred = episode.get("observed_at") or episode.get("study_date")
         if occurred is not None:
@@ -673,12 +845,15 @@ def build_memory_projection(repo: Path, state: Path, *, keys: list[str] | None =
         db = sqlite3.connect(":memory:")
         previous = None
         try:
+            audit = _SourceAudit(repo, state, audit_sources)
             if keys is not None:
                 try:
                     old, previous = open_memory_projection(state)
                     try:
                         old.backup(db)
-                        if dict(old.execute("SELECT name,value FROM metadata")).get("recipe") != RECIPE:
+                        metadata = dict(old.execute("SELECT name,value FROM metadata"))
+                        if (metadata.get("recipe") != RECIPE
+                                or metadata.get("source_catalog_sha256", "") != (audit.catalog_sha256 or "")):
                             previous = None
                     finally:
                         old.close()
@@ -693,13 +868,13 @@ def build_memory_projection(repo: Path, state: Path, *, keys: list[str] | None =
                 touched.update(k for k, v in pointers.items() if old_hashes.get(k) != v["sha256"])
             for key in set(old_hashes) - set(pointers):
                 _remove_point(db, key)
-            audit = _SourceAudit(repo, state, audit_sources)
             for key in sorted(touched):
                 if key in pointers:
                     _insert_point(db, key, pointers[key], audit)
             db.execute("DELETE FROM sources WHERE source_key NOT IN (SELECT source_key FROM dependencies)")
             counts = _counts(db)
             fingerprint = {"recipe": RECIPE, "summary_index_sha256": index_sha,
+                           "source_catalog_sha256": audit.catalog_sha256,
                            "points": list(db.execute("SELECT point_key,summary_sha256,answer_safe,audit_json,source_ids_json,unit_ids_json,question_ids_json FROM points ORDER BY point_key")),
                            "sources": list(db.execute("SELECT source_key,audit_json FROM sources ORDER BY source_key"))}
             generation = object_sha256(fingerprint)
@@ -707,11 +882,13 @@ def build_memory_projection(repo: Path, state: Path, *, keys: list[str] | None =
             db.execute("INSERT OR REPLACE INTO metadata VALUES('summary_index_sha256',?)", (index_sha,))
             db.execute("INSERT OR REPLACE INTO metadata VALUES('schema_version',?)", (PROJECTION_SCHEMA,))
             db.execute("INSERT OR REPLACE INTO metadata VALUES('recipe',?)", (RECIPE,))
+            db.execute("INSERT OR REPLACE INTO metadata VALUES('source_catalog_sha256',?)", (audit.catalog_sha256 or "",))
             db.commit()
             receipt = {"schema_version": PROJECTION_SCHEMA, "status": "preview", "generation": generation,
                        "summary_index_sha256": index_sha, "counts": counts,
                        "keys": sorted(pointers), "updated_keys": sorted(touched & set(pointers)),
                        "formal_write_count": 0, "learning_event_write_count": 0,
+                       "source_catalog_sha256": audit.catalog_sha256,
                        "source_audit_performed": audit_sources, "previous_generation": (previous or {}).get("generation")}
             if not publish:
                 return receipt
@@ -740,6 +917,7 @@ def build_memory_projection(repo: Path, state: Path, *, keys: list[str] | None =
                         "summary_index_sha256": index_sha, "database": f"generations/{generation}/memory.sqlite3",
                         "database_sha256": file_sha256(generation_dir / "memory.sqlite3"),
                         "mirror": f"generations/{generation}/safe-mirror", "counts": counts,
+                        "source_catalog_sha256": audit.catalog_sha256,
                         "source_audit_performed": audit_sources,
                         "created_at": utc_now(), "previous_generation": (previous or {}).get("generation")}
             if (generation_dir / "manifest.json").exists():
@@ -758,15 +936,18 @@ def build_memory_projection(repo: Path, state: Path, *, keys: list[str] | None =
 
 def _mirror_markdown(record: dict[str, Any], generation: str, scopes: dict[str, Any], summary_sha256: str | None = None) -> str:
     key = record["key"]
+    group, ordered = select_observations(record["episodes"], record)
+    hint = (record["teaching_hint"] if len(group) == 1
+            else "当前观察的先后未确定，待核对原有观察及提示依赖。")
     header = ["---", f"title: {_json(key)}", f"canonical_key: {_json(key)}", "type: english-memory-projection",
               "visibility: answer_free", f"summary_sha256: {_json(summary_sha256 or object_sha256(record))}",
               "locked: true",
               f"source_ids: {_json(scopes['source_ids'])}", f"unit_ids: {_json(scopes['unit_ids'])}",
               "qmd:", "  metadata:", f"    canonical_key: {_json(key)}", "    visibility: answer_free", "---", "",
               f"# {key}", "", "本页是已发布摘要的可重建投影；检索命中不证明本次错误或掌握。", "",
-              "## 当前教学提示", "", record["teaching_hint"], "", "判断类型：legacy_unclassified（保留既有教学文本，未升级为逐结论事实）。", "",
+              "## 当前教学提示", "", hint, "", "判断类型：legacy_unclassified（既有教学文本须回到原证据核对）。", "",
               "## Observations", ""]
-    for episode in record.get("episodes", []):
+    for episode in ordered:
         for category, label, field, observed in (
                 ("learner_first_attempt", "首答", "first_attempt", episode.get("observed_at") or episode.get("study_date")),
                 ("teaching_correction", "纠正", "correction", episode.get("correction_observed_at") or episode.get("corrected_at")),
@@ -783,6 +964,9 @@ def _mirror_markdown(record: dict[str, Any], generation: str, scopes: dict[str, 
                     except ValueError:
                         pass
                 text = str(episode[field]).replace("\n", "\n  ")
+                if field=="first_attempt" and key.startswith("writing_skill:") and episode.get("writing_stage")=="preference":
+                    from .writing_personal import preference_observation
+                    text = preference_observation(key)
                 header.extend([f"- [{category}] {qualifier}{label}：{text}（观察ID：{episode['episode_id']}）", ""])
     header.extend(["## Relations", ""])
     for related in record.get("related_points", []):
@@ -793,7 +977,8 @@ def _mirror_markdown(record: dict[str, Any], generation: str, scopes: dict[str, 
     header.append("")
     header.extend(["## 来源定位", ""])
     for path in scopes["source_ids"]:
-        header.append(f"- {path}")
+        pkg=re.search(r"(?:^|/)intake/packages/\d{4}-\d{2}-\d{2}/(EN-PKG-\d{8}-[A-F0-9]{16})(?:/|$)",path)
+        header.append(f"- {pkg[1]}" if pkg else f"- {path}")
     return "\n".join(header) + "\n"
 
 
@@ -807,10 +992,10 @@ def _write_mirror(db: sqlite3.Connection, directory: Path, generation: str, life
     invalid = set(lifecycle.get("invalidated_episode_ids", []))
     accepted = lifecycle.get("accepted_summary_hashes", {})
     written, excluded = [], []
-    for key, digest, body, source_ids, unit_ids in db.execute(
-            "SELECT point_key,summary_sha256,record_json,source_ids_json,unit_ids_json FROM points WHERE answer_safe=1 ORDER BY point_key"):
+    for key, digest, body, source_ids, unit_ids, info in db.execute(
+            "SELECT point_key,summary_sha256,record_json,source_ids_json,unit_ids_json,audit_json FROM points WHERE answer_safe=1 ORDER BY point_key"):
         record = json.loads(body)
-        if lifecycle.get("global_pending") or key in pending:
+        if lifecycle.get("global_pending") or key in pending or "mutable_revision_drift" in json.loads(info)["issues"]:
             excluded.append(key)
             continue
         if key in lifecycle.get("invalidated_summary_keys", []) and accepted.get(key) != digest:
@@ -841,12 +1026,12 @@ def export_safe_mirror(repo: Path, state: Path, destination: Path | None = None,
                        lifecycle_override: dict[str, Any] | None = None) -> dict[str, Any]:
     """Export a lifecycle-filtered mirror for an explicitly initiated index job."""
     db, manifest = open_memory_projection(state)
+    snapshot = _projection_snapshot(state, manifest)
+    lifecycle = lifecycle_override if lifecycle_override is not None else read_lifecycle(state)
+    if destination is None:
+        version = object_sha256({"generation": manifest["generation"], "lifecycle": lifecycle_fingerprint(lifecycle)})
+        destination = state / "memory/exports" / version / "safe-mirror"
     try:
-        snapshot = _projection_snapshot(state, manifest)
-        lifecycle = lifecycle_override if lifecycle_override is not None else read_lifecycle(state)
-        if destination is None:
-            version = object_sha256({"generation": manifest["generation"], "lifecycle": lifecycle_fingerprint(lifecycle)})
-            destination = state / "memory/exports" / version / "safe-mirror"
         _assert_snapshot(state, manifest, snapshot)
         result = _write_mirror(db, destination, manifest["generation"], lifecycle)
         _assert_snapshot(state, manifest, snapshot)
@@ -866,19 +1051,22 @@ def export_safe_mirror(repo: Path, state: Path, destination: Path | None = None,
 def publish_managed_pages(repo: Path, state: Path, *, lifecycle_override: dict[str, Any] | None = None) -> dict[str, Any]:
     """Write only dedicated managed blocks; all user-authored surrounding text stays."""
     db, manifest = open_memory_projection(state)
+    snapshot = _projection_snapshot(state, manifest)
+    directory = repo / "wiki/memory"
+    _assert_snapshot(state, manifest, snapshot)
+    directory.mkdir(parents=True, exist_ok=True)
+    lifecycle = lifecycle_override if lifecycle_override is not None else read_lifecycle(state)
+    begin, end = "<!-- english-memory:begin -->", "<!-- english-memory:end -->"
+    updated, conflicts = [], []
+    links = []
+    current_names = set()
     try:
-        snapshot = _projection_snapshot(state, manifest)
-        directory = repo / "wiki/memory"
-        _assert_snapshot(state, manifest, snapshot)
-        directory.mkdir(parents=True, exist_ok=True)
-        lifecycle = lifecycle_override if lifecycle_override is not None else read_lifecycle(state)
-        begin, end = "<!-- english-memory:begin -->", "<!-- english-memory:end -->"
-        updated, conflicts = [], []
-        links = []
-        current_names = set()
         safe_pages = {key: re.sub(r"[^\w.-]+", "-", key)[:70] + "-" + key_hash(key)[:8]
                       for (key,) in db.execute("SELECT point_key FROM points WHERE answer_safe=1")}
         def visible_link(label: str) -> str:
+            pkg=re.search(r"(?:^|/)intake/packages/\d{4}-\d{2}-\d{2}/(EN-PKG-\d{8}-[A-F0-9]{16})(?:/|$)",label)
+            if pkg:
+                return f"[[wiki/raw_archives/{pkg[1]}|封存原件 {pkg[1]}]]"
             if label in safe_pages:
                 return f"[[{safe_pages[label]}|{label}]]"
             target = Path(label) if Path(label).is_absolute() else repo / label
@@ -892,8 +1080,8 @@ def publish_managed_pages(repo: Path, state: Path, *, lifecycle_override: dict[s
                 return f"[{target.name}]({target.resolve().as_uri()})"
             # A stable source ID is a relation label, not a nonexistent note.
             return "`" + label.replace("`", "") + "`"
-        for key, digest, body, sources, units in db.execute(
-                "SELECT point_key,summary_sha256,record_json,source_ids_json,unit_ids_json FROM points WHERE answer_safe=1 ORDER BY point_key"):
+        for key, digest, body, sources, units, info in db.execute(
+                "SELECT point_key,summary_sha256,record_json,source_ids_json,unit_ids_json,audit_json FROM points WHERE answer_safe=1 ORDER BY point_key"):
             name = re.sub(r"[^\w.-]+", "-", key)[:70] + "-" + key_hash(key)[:8] + ".md"
             current_names.add(name)
             path = directory / name
@@ -906,7 +1094,9 @@ def publish_managed_pages(repo: Path, state: Path, *, lifecycle_override: dict[s
             pending = lifecycle.get("global_pending") or key in lifecycle.get("pending_keys", {})
             accepted = lifecycle.get("accepted_summary_hashes", {}).get(key) == digest
             invalid_hint = key in lifecycle.get("invalidated_summary_keys", []) and not accepted
-            if pending or invalid_hint or (invalid and not accepted):
+            if "mutable_revision_drift" in json.loads(info)["issues"]:
+                content = f"# {key}\n\n所引原件有改动，当前教学结论待复核。\n"
+            elif pending or invalid_hint or (invalid and not accepted):
                 content = f"# {key}\n\n当前摘要待更新，旧教学判断暂不作为当前依据。\n"
             else:
                 record["episodes"] = [e for e in record["episodes"] if e["episode_id"] not in invalid]
@@ -964,8 +1154,14 @@ def publish_managed_pages(repo: Path, state: Path, *, lifecycle_override: dict[s
         else:
             conflicts.append("index.md")
         _assert_snapshot(state, manifest, snapshot)
+        writing_home=None
+        if (repo/"wiki/writing/个人作文学习摘要.md").exists() or db.execute(
+                "SELECT 1 FROM points WHERE point_key LIKE 'writing_skill:%' LIMIT 1").fetchone():
+            from .writing_coach import publish_home
+            writing_home=publish_home(repo,state,db,manifest,lifecycle)
+            _assert_snapshot(state,manifest,snapshot)
         return {"status": "partial" if conflicts else "published", "generation": manifest["generation"],
-                "page_count": len(links), "updated_count": len(updated), "conflicts": conflicts,
+                "writing_home":writing_home,"page_count": len(links), "updated_count": len(updated), "conflicts": conflicts,
                 "index_path": str(path), "formal_write_count": 0}
     finally:
         db.close()

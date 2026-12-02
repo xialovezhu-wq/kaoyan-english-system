@@ -1,4 +1,4 @@
 interface:
-  display_name: "考研英语正式入库与真实回流"
-  short_description: "逐日编纂或处理明确授权的真实回流，保留单写者与后置恢复"
-  default_prompt: "Use $kaoyan-english-daily-intake-curation for the explicitly authorized cutoff or exact real-learning/A-decision episode, preserve complete evidence and original dates, and finish the typed-writer, current-context and recoverable publication chain without background models."
+  display_name: "英语科代表 · 考研英语正式入库"
+  short_description: "逐批核对原话并正式入库，验回各项摘要后实际打印黑白主动回忆册"
+  default_prompt: "Use $kaoyan-english-daily-intake-curation to complete the scoped native writer, teaching readback and archive. Trace reading corrections to actual turns and connect them to Part B. Bind handbook and prediction results to the learner’s writing. After daily feedback is ready, make and physically print the source-bound black-and-white active-recall booklet with bilingual sentence diagrams and separate detailed answers. Resume an existing print job when applicable."

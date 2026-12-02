@@ -5,8 +5,8 @@ Never use this in the ordinary first-reply hot path. First give the current-only
 Run the exact package entry:
 
 ```text
-python3 /Users/your-user/Documents/kaoyan-english/scripts/english_learning_pipeline.py reopen-archive \
-  --repo-root /Users/your-user/Documents/kaoyan-english \
+python3 scripts/english_learning_pipeline.py reopen-archive \
+  --repo-root . \
   --package-id EN-PKG-... \
   [--message-sequence N] \
   [--attachment-role question_image]

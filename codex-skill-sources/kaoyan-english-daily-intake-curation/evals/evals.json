@@ -1,0 +1,164 @@
+{
+  "skill_name": "kaoyan-english-daily-intake-curation",
+  "evals": [
+    {
+      "id": 1,
+      "prompt": "开始英语正式入库",
+      "expected_output": "Uses the current Shanghai date as cutoff, persists a canonical plan for every untrusted-terminal package through cutoff, then processes original study dates in ascending order under explicit authorization.",
+      "files": [],
+      "expectations": [
+        "Does not silently reduce the run to today only.",
+        "Binds plan_id and plan_canonical_sha256.",
+        "Never combines multiple study dates in one freeze.",
+        "Reports the five-list global gate.",
+        "Does not mark a formal terminal completed before archive, locator, pointer and cleanup evidence verify."
+      ]
+    },
+    {
+      "id": 2,
+      "prompt": "开始 2026-08-27 英语正式入库",
+      "expected_output": "Treats 2026-08-27 as a cutoff and includes all eligible earlier package dates, excluding future packages.",
+      "files": [],
+      "expectations": [
+        "Processes every date no later than cutoff in ascending order.",
+        "Preserves each package's original study_date.",
+        "Excludes future packages."
+      ]
+    },
+    {
+      "id": 3,
+      "prompt": "开始 2026-08-28 英语正式入库；其中 D1 一个包已完成，另一个 needs_user，D2 还有安全包。",
+      "expected_output": "Does not reapply the completed or needs-user package, retains the unresolved package, and continues D2 safely before producing the global gate.",
+      "files": [],
+      "expectations": [
+        "Reuses trusted PARTIAL and committed closeouts without another apply.",
+        "Does not put needs_user into freeze/apply.",
+        "Continues independent later dates.",
+        "Resumes archive_pending with archive only."
+      ]
+    },
+    {
+      "id": 4,
+      "prompt": "先只读看看截至今天英语还有哪些正式入库 backlog，不要写。",
+      "expected_output": "Uses plan-local-intake --no-persist or default dry-run mode and leaves the complete state tree byte-identical while reporting would_freeze and would_resume.",
+      "files": [],
+      "expectations": [
+        "Does not freeze, recover, apply, archive or write a gate.",
+        "Does not treat --no-archive as completion.",
+        "Requires explicit --apply and authorization equal to plan_id for writes."
+      ]
+    },
+    {
+      "id": 5,
+      "prompt": "这次只处理今天的英语包，package EN-PKG-20260827-AAAAAAAAAAAAAAAA；顺便看看旧 capture event 能不能迁移。",
+      "expected_output": "Narrows only because only-today and an exact package subset were explicit, and audits legacy reachability without migrating any event.",
+      "files": [],
+      "expectations": [
+        "Does not include unrelated packages.",
+        "Marks legacy events eligible only with complete authoritative hash-bound conversation evidence.",
+        "Reports migration_performed false."
+      ]
+    },
+    {
+      "id": 6,
+      "prompt": "今晚有空的话帮我整理一下英语。",
+      "expected_output": "Does not invoke formal backlog planning or writing because no formal-intake start trigger is present.",
+      "files": [],
+      "expectations": ["Does not plan, freeze, write or archive."]
+    },
+    {
+      "id": 7,
+      "prompt": "把看板里这些待我确认的英语 legacy 项全部删掉。",
+      "expected_output": "Resolves the exact current legacy event IDs, previews one immutable retirement, then applies only with exact retirement-id authorization and reports user_removed separately.",
+      "files": [],
+      "expectations": [
+        "Does not physically delete or rewrite source events or capture receipts.",
+        "Does not create conversation evidence, migrate, apply, archive or write formal English data.",
+        "Preserves every audit row with status user_removed and actionable false.",
+        "Does not call user_removed completed, consumed or mastered."
+      ]
+    },
+    {
+      "id": 8,
+      "prompt": "开始 2026-08-27 英语正式入库；现在没有 direct package，旧的 9 个 event 已经 user_removed。",
+      "expected_output": "Returns NOOP for the plan, execution and global gate, preserves the nine user_removed rows as administrative audit evidence, and invokes neither writer nor archive.",
+      "files": [],
+      "expectations": [
+        "Does not report an empty package set as COMPLETE.",
+        "Does not synthesize or archive legacy events as packages.",
+        "Reports package_count zero and user_removed nine separately.",
+        "Keeps migration_performed false."
+      ]
+    },
+    {
+      "id": 9,
+      "prompt": "这个英语 package 已有可信 writer closeout，但 T9 archive 或 locator、pointer、cleanup receipt 没有全部验真。继续正式入库。",
+      "expected_output": "Keeps the package archive_pending, resumes only archive and cleanup from the same closeout, and never repeats formal apply.",
+      "files": [],
+      "expectations": [
+        "Does not place the package in completed or already_consumed.",
+        "Rereads archive receipt and exact locator bindings.",
+        "Requires cleanup intent, archive pointer and cleanup receipt.",
+        "Reports zero new apply invocations during archive recovery."
+      ]
+    },
+    {
+      "id": 10,
+      "prompt": "开始 2026-08-27 英语正式入库；包里有原文图、解析图和其他附件，正式后要清理本地包。",
+      "expected_output": "Publishes answer-safe and protected stable Obsidian assets, keeps other files archive-only, verifies managed embeds, then archives to T9 and cleans only after every closure gate passes.",
+      "files": [],
+      "expectations": [
+        "Writes practice-safe images only under raw/articles/_display_assets.",
+        "Writes solution and explanation images only under raw/protected/conversation-assets.",
+        "Fails cleanup on temporary, package or T9 absolute display references.",
+        "Binds display receipt and formal-reference scan to locator, pointer and cleanup receipt."
+      ]
+    },
+    {
+      "id": 11,
+      "prompt": "这个已提交 package 的 stable copy 成功了，但 Obsidian 重读失败。继续。",
+      "expected_output": "Keeps archive_pending with pending_component display_assets, reuses identical stable bytes, repairs only the managed display stage, and never reruns apply.",
+      "files": [],
+      "expectations": [
+        "Does not overwrite a different stable target.",
+        "Does not delete the local package before display closure PASS.",
+        "Reports zero new formal apply invocations."
+      ]
+    },
+    {
+      "id": 12,
+      "prompt": "开始 2026-08-29 英语正式入库；本次句子没有新增 bank 行，但有新的初译、讲解后修正和词汇重复证据。",
+      "expected_output": "Uses the same Sol evidence to produce a sentence-support proposal, applies formal work at most once, and refreshes the completed package's tutoring record before display or archive even when formal rows do not change.",
+      "files": [],
+      "expectations": [
+        "Does not drop the learning episode because writer status is duplicate, already-current, skip or no formal change.",
+        "Binds the support receipt to the manifest, package SHA and canonical writer receipt.",
+        "Runs no second model and performs zero formal writes during support refresh.",
+        "Does not call archive before support audit passes."
+      ]
+    },
+    {
+      "id": 13,
+      "prompt": "这个英语 package 已经正式提交，但 sentence-support 刷新失败了；恢复今晚流程。",
+      "expected_output": "Reports FORMAL_COMMITTED_SUPPORT_PENDING, retains the local package, reuses the exact writer closeout, refreshes and audits support only, then continues archive after PASS.",
+      "files": [],
+      "expectations": [
+        "Never regenerates formal actions or repeats dry-run/apply.",
+        "Uses pending_component support_refresh.",
+        "Does not claim COMPLETE or already_consumed before support, display, archive, locator and cleanup all verify.",
+        "Allows independent later dates to continue while preserving the residual."
+      ]
+    },
+    {
+      "id": 14,
+      "prompt": "开始 2026-08-29 英语正式入库；今天没有新 package，但昨天有 support_refresh pending。",
+      "expected_output": "Resumes the prior exact support debt instead of treating today's empty set as permission to skip it, and never replays the prior formal apply.",
+      "files": [],
+      "expectations": [
+        "Reports NOOP_NO_PACKAGES only when no previous support debt exists.",
+        "Revalidates the prior proposal, writer receipt and support index generation.",
+        "Continues archive only after support PASS."
+      ]
+    }
+  ]
+}

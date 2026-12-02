@@ -1,0 +1,113 @@
+<section id="__ROOT_ID__" class="reading-evidence" aria-labelledby="__ROOT_ID__-heading">
+  <h3 id="__ROOT_ID__-heading"></h3>
+  <p data-review-summary></p>
+  <div data-evidence-mount></div>
+</section>
+<style>
+  #__ROOT_ID__ { border-block-start: 1px solid var(--border); margin-block-start: 1em; padding-block-start: 1em; }
+  #__ROOT_ID__ :is(a2ui-surface, ve-stack, ve-steps, ve-mechanism, ve-detail) { display: block; }
+  #__ROOT_ID__ [data-evidence-mount]:not(:empty), #__ROOT_ID__ [data-review-summary]:not(:empty) { margin-block-start: 0.65em; }
+  #__ROOT_ID__ .evidence-steps { display: flex; flex-wrap: wrap; gap: 0.4em; margin-block-end: 0.65em; }
+  #__ROOT_ID__ .evidence-steps .btn { min-inline-size: 0; white-space: normal; }
+  #__ROOT_ID__ .evidence-steps [aria-pressed="true"], #__ROOT_ID__ strong { font-weight: 750; }
+  #__ROOT_ID__ summary { cursor: pointer; }
+  #__ROOT_ID__ .evidence-quote { border-inline-start: 2px solid var(--border); padding-inline-start: 0.7em; }
+  #__ROOT_ID__ .evidence-quote, #__ROOT_ID__ [data-visual-detail] { overflow-wrap: anywhere; }
+  #__ROOT_ID__ .evidence-quote p + p { margin-block-start: 0.35em; }
+  #__ROOT_ID__ .evidence-reason:not(:empty) { margin-block-start: 0.5em; }
+  #__ROOT_ID__ article + article { margin-block-start: 0.75em; }
+</style>
+<script type="application/json" id="__ROOT_ID__-data">__REVIEW_DATA__</script>
+__A2UI_SCRIPT__
+<script>
+(() => {
+  const root = document.getElementById('__ROOT_ID__');
+  const data = JSON.parse(document.getElementById('__ROOT_ID__-data').textContent);
+  const mount = root.querySelector('[data-evidence-mount]');
+  root.querySelector('h3').textContent = '答案 ' + data.answer;
+  root.querySelector('[data-review-summary]').textContent = data.summary;
+
+  function element(tag, text, cls) {
+    const el = document.createElement(tag);
+    if (text !== undefined) el.textContent = text;
+    if (cls) el.className = cls;
+    return el;
+  }
+
+  function quote(entry) {
+    const block = element('div', undefined, 'evidence-quote');
+    const source = element('p');
+    if (entry.focus) {
+      const i = entry.sentence.indexOf(entry.focus);
+      source.append(entry.sentence.slice(0, i), element('strong', entry.focus), entry.sentence.slice(i + entry.focus.length));
+    } else source.textContent = entry.sentence;
+    source.lang = 'en';
+    const translation = element('p', entry.translation);
+    translation.lang = 'zh-Hans';
+    block.append(source, translation);
+    return block;
+  }
+
+  function render(entries, controls, passage, detail) {
+    if (!data.progressive) {
+      const additional = element('details');
+      additional.append(element('summary', '其他依据'));
+      for (const entry of entries) {
+        const article = element('article');
+        article.append(quote(entry));
+        if (entry.explanation !== data.summary && entry.explanation !== entry.translation) {
+          article.append(element('p', entry.explanation, 'evidence-reason'));
+        }
+        (data.primary_units && !data.primary_units.includes(entry.unit_id) ? additional : passage).append(article);
+      }
+      if (additional.childElementCount > 1) passage.append(additional);
+      return;
+    }
+    const group = element('div', undefined, 'evidence-steps');
+    group.setAttribute('role', 'group');
+    group.setAttribute('aria-label', '查看原文证据');
+    const current = element('div');
+    current.id = root.id + '-quote';
+    current.setAttribute('aria-live', 'polite');
+    const reason = element('p', undefined, 'evidence-reason');
+    reason.id = root.id + '-reason';
+    passage.append(current);
+    detail.append(reason);
+    const buttons = entries.map((entry, index) => {
+      const button = element('button', entry.title, 'btn');
+      button.type = 'button';
+      button.setAttribute('aria-controls', current.id + ' ' + reason.id);
+      button.addEventListener('click', () => select(index));
+      group.append(button);
+      return button;
+    });
+    function select(index) {
+      const entry = entries[index];
+      buttons.forEach((button, i) => button.setAttribute('aria-pressed', String(i === index)));
+      current.replaceChildren(quote(entry));
+      reason.textContent = entry.explanation === data.summary || entry.explanation === entry.translation ? '' : entry.explanation;
+    }
+    controls.append(group);
+    select(0);
+  }
+
+  function renderNative(entries) {
+    if (!entries.length) return;
+    const controls = element('div');
+    const passage = element('div');
+    const detail = element('div');
+    mount.replaceChildren(controls, passage, detail);
+    render(entries, controls, passage, detail);
+    root.dataset.evidenceRenderer = 'native';
+  }
+
+  if (data.surface && typeof CodexVisualA2ui !== 'undefined') {
+    CodexVisualA2ui.mount(mount, data.surface).then(({ targets, scene }) => {
+      render(scene.evidence, targets.controls, targets.plot, targets.detail);
+      root.dataset.evidenceRenderer = 'a2ui';
+    }).catch(() => renderNative(data.surface.createSurface.dataModel.scene.evidence));
+  } else {
+    renderNative(data.evidence ?? data.surface.createSurface.dataModel.scene.evidence);
+  }
+})();
+</script>

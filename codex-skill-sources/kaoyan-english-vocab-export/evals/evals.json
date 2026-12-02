@@ -1,0 +1,40 @@
+{
+  "skill_name": "kaoyan-english-vocab-export",
+  "evals": [
+    {
+      "id": 1,
+      "prompt": "整篇结束，输出不背单词 A/B/C 清单。",
+      "expected_output": "Checks the formal-ready article handoff for the complete package set and produces the requested source-backed A/B/C list once the closure checks pass.",
+      "files": [],
+      "expectations": [
+        "Checks the formal-ready handoff and its bound english_article_completion_receipt_v2.",
+        "Includes canonical and verified corpus source IDs for the same article version, deduplicated by package ID.",
+        "Uses the current exclusions and keeps same-sense existing bank IDs for this article's occurrences.",
+        "Keeps formal_write_count at zero."
+      ]
+    },
+    {
+      "id": 2,
+      "prompt": "整篇结束：前几句昨晚已正式入库，后几句是今天刚完成的 package。请筛不背单词。",
+      "expected_output": "Returns VOCAB_HANDOFF_PENDING because at least one scoped package is only captured. Identifies the pending member and its closure stage.",
+      "files": [],
+      "expectations": [
+        "No formal-ready handoff or word list is produced from the incomplete set.",
+        "A ready subset or sentence-support projection does not establish whole-article closure.",
+        "A separately requested legacy output-only list is identified as a package snapshot.",
+        "Keeps formal_write_count zero and starts no background work."
+      ]
+    },
+    {
+      "id": 3,
+      "prompt": "这篇文章都正式入库了。旧包用真题编号，新包用正式文章编号。按整篇导出不背单词清单。",
+      "expected_output": "Resolves both names to the verified version, checks every staged or archived member, and uses one canonical handoff.",
+      "files": [],
+      "expectations": [
+        "Both request names select the same verified package set and handoff.",
+        "Any different source hash or ambiguous alias is reported for review.",
+        "Repeated occurrences of an unmastered existing bank item retain the existing ID and the current article evidence."
+      ]
+    }
+  ]
+}

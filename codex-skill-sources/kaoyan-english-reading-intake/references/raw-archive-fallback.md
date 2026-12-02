@@ -5,8 +5,8 @@ Use this only when the current article, formal English library and existing Obsi
 Run the exact package entry:
 
 ```text
-python3 /Users/your-user/Documents/kaoyan-english/scripts/english_learning_pipeline.py reopen-archive \
-  --repo-root /Users/your-user/Documents/kaoyan-english \
+python3 scripts/english_learning_pipeline.py reopen-archive \
+  --repo-root . \
   --package-id EN-PKG-... \
   [--message-sequence N] \
   [--attachment-role question_image]

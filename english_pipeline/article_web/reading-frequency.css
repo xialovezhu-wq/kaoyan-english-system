@@ -1,0 +1,15 @@
+.exam-reading-frequency {
+  box-sizing: border-box;
+  margin: .38rem 0 .55rem;
+  padding: .44rem .65rem;
+  border-inline-start: 2px solid #417769;
+  border-radius: 0 5px 5px 0;
+  background: #ecf5f1;
+  color: #203c36;
+  font: .86rem/1.45 system-ui, sans-serif;
+  overflow-wrap: anywhere;
+  text-align: start;
+}
+.exam-frequency-scope {color: #3e5952}
+.exam-frequency-entry {margin-top: .18rem}
+.sentence-detail-title [lang="en"], .sentence-part [lang="en"] {cursor: pointer}

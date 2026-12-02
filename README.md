@@ -4,9 +4,9 @@
 
 ## 运行逻辑
 
-1. 精读以当前原句和真实翻译为依据，用 `query-memory-context` 一次读取涉及的词、句型或错误点。首答、提示后修正、确认理解和独立表现保留各自的证据。普通查询读取短教学上下文与最新适用观察；完整轨迹留给精确历史核查。
+1. 只贴原句时直接讲解，本人提交首译后按原话纠偏，用 `query-memory-context` 一次读取涉及的词、句型或错误点。首答、提示后修正、确认理解和独立表现保留各自的证据。普通查询读取短教学上下文与最新适用观察；完整轨迹留给精确历史核查。
 2. 用户明确要求保存时，`capture_current_english.py` 按会话与消息边界封存完整原句、段落或题目单元、原始附件及真实对话。独立单元不需要修复旧续传链。
-3. 快速 Capture 不评分、不更新个人摘要或正式库。`english_web_workflow.py` 负责未完成学习包的网页准备与回包流程。
+3. 快速 Capture 返回独立单元 v3 回执。正式入库由本机科代表办理。明确要求网页交接时才分包，已有回包经本地审阅后按授权收口。
 4. 正式处理使用 typed actions 和唯一写者：核对来源、原始日期、哈希、权限与幂等关系后，更新词库、句型库和正式学习状态。
 5. 个人摘要由正式收尾或明确授权的原件复审更新。较长的轨迹继续保留全部观察。正式提交后，摘要、派生索引、归档和发布分别验回。摘要或索引失败时，从原回执恢复缺失步骤。
 
@@ -48,11 +48,22 @@ PYTHONDONTWRITEBYTECODE=1 python3 scripts/english_web_workflow.py --help
 
 公开版未携带个人生产绑定描述符，需要在自己的隔离环境生成对应绑定；历史迁移脚本的个人修复清单已清空，保留通用实现。技能文件是工作流参考，不会自动安装或执行。原系统的旧协议保留用于理解和恢复逻辑，不能替代下文所列当前入口。
 
-## 验证情况
+## 当前英语入口
 
-发布准备进行了全部 Python 文件的 `ast.parse` 语法检查、全部 JSON 文件解析、下列入口的 `--help` 检查及 Gitleaks 源码扫描。没有执行真实学习写入、正式入库、归档或云端发布；没有运行需要完整私有库与外部应用的端到端流程。
+六项 Skill 的源文件放在 `codex-skill-sources/`。阅读教学、完整快存、正式入库、词表导出、显式网页分包和已有回包各沿自己的入口办理。作文稿次用 `python3 scripts/english_writing.py memory versions` 读取。已收口讲评后来找到了同一句首稿，按[稿次核对合同](codex-skill-sources/kaoyan-english-daily-intake-curation/references/nightly-curation-contract.md#作文稿次与个人结论)在原回执下补证。受保护正文观察在本机核验，课堂保持原授权范围。
 
-`tests/` 仅保留已检查为临时目录和合成数据的测试子集；没有宣称完整测试套件通过。
+正式词表导出同时核同一篇、同一来源指纹的规范编号和旧真题编号。任何一个纳入范围的包尚未完成，导出入口会返回缺失环节。导出是派生成品。独立单元快存、词表成品及界面操作各自保留自己的回执。
+
+公开源码沿用工作流与数据格式，机器专用值使用占位或由部署者显式配置。用户自行准备语料、课程和题图。使用归档时配置 `ENGLISH_ARCHIVE_VOLUME_UUID`、`ENGLISH_ARCHIVE_SENTINEL_SHA256` 和自己的存储映射。已核图表的哈希保存在自己的 `learning/writing-course-2027/chart-prototype-hashes.json`，由原型编号映射到验证过的 SHA-256。网页交接的项目地址可用 `ENGLISH_WEB_PROJECT_URL` 提供；通用交接模板在 `schema/web-transport/`。本仓库随附的示例均作为合成测试数据使用。
+
+## 验证
+
+在仓库根运行下列检查。隔离回归使用合成文章、原稿、会话与临时目录。连接外部 Study-Pro-Bridge 的集成用例在安装并配置对应组件后运行。展示、打印及外部存储的实机验收取决于使用者的配置。
+
+~~~sh
+python3 -m unittest discover -s tests/english_pipeline
+python3 scripts/verify_gpt56_prompt_stack.py
+~~~
 
 ## 公开版的发布边界
 

@@ -76,7 +76,7 @@ schema_version 为 `english_personal_summary_draft_v1`，语义数组为 `record
 
 摘要不判断人格，不把单次失误泛化为稳定弱点，不把提示后理解写成独立掌握。
 本地会先审原件，再把接受的增量转换成现有 `english_point_personal_summary_v1`，
-解析真实本地路径/SHA，正式 writer 成功后复用原发布命令合并。
+解析真实本地路径/SHA。正式 writer 成功后由本机合并，并通过 `query-memory-context` 验回摘要、索引代际和答案权限。
 已有相同 episode 的不同说法必须回看证据解决，不悄悄覆盖。
 
 ## vocab-export-draft.json：不背单词导出成稿建议

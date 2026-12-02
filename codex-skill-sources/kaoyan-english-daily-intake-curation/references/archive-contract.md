@@ -8,9 +8,9 @@ After an apply receipt reports APPLIED, PARTIAL or NO_ACTION and binds the same 
 `english_sentence_support_refresh_receipt_v1`. Then run:
 
 ```text
-python3 /Users/your-user/Documents/kaoyan-english/scripts/english_learning_pipeline.py archive-nightly \
-  --repo-root /Users/your-user/Documents/kaoyan-english \
-  --state-dir /Users/your-user/Documents/kaoyan-english/intake \
+python3 scripts/english_learning_pipeline.py archive-nightly \
+  --repo-root . \
+  --state-dir intake \
   --manifest <manifest.json> \
   --writer-receipt <english_apply_receipt_v1.json>
 ```
@@ -24,13 +24,13 @@ same manifest, package SHA and writer receipt.
 Before copying to T9, `archive-nightly` deterministically runs the equivalent of:
 
 ```text
-python3 /Users/your-user/Documents/kaoyan-english/scripts/english_learning_pipeline.py publish-display-assets \
-  --repo-root /Users/your-user/Documents/kaoyan-english \
-  --state-dir /Users/your-user/Documents/kaoyan-english/intake \
+python3 scripts/english_learning_pipeline.py publish-display-assets \
+  --repo-root . \
+  --state-dir intake \
   --package-root <exact-local-package-root>
 ```
 
-The immutable package is unchanged. `english_display_asset_plan_v1` is a sidecar under `intake/display-assets/plans/`. The writer, not Sol, derives every destination:
+The immutable package is unchanged. `english_display_asset_plan_v1` is a sidecar under `intake/display-assets/plans/`. The writer derives each destination:
 
 - only answer-free question, source-article and user-work images from an answer-free package with a verified target article go to `raw/articles/_display_assets/SOURCE_ID/PACKAGE_ID/`;
 - solution/explanation images and all display images in an explanation or protected/unknown-exposure package go to `raw/protected/conversation-assets/SOURCE_ID/PACKAGE_ID/`; a handwritten user answer is not made practice-safe by its attachment role;
@@ -43,9 +43,9 @@ Before archive, require:
 - archive_root is /Volumes/T9-Data
 - /Volumes/T9-Data 1 does not exist
 - sentinel is /Volumes/T9-Data/00_迁移管理/状态/volume-sentinel.json
-- sentinel SHA-256 is f086b32b29b2b38f1a28dffb8fde4fa850078332d8a23ae269cc8e857a6bd2ca
+- sentinel SHA-256 matches the deployment value in ENGLISH_ARCHIVE_SENTINEL_SHA256
 - volume_name is T9-Data
-- volume_uuid is 00000000-0000-0000-0000-000000000000
+- volume_uuid matches the deployment value in ENGLISH_ARCHIVE_VOLUME_UUID
 - English subject-relative root is 02_英语/资料库/原始会话资料
 
 For each package, stage-copy every file, compare the complete tree and package manifest, then atomically finalize to:
@@ -76,10 +76,6 @@ The archive intent, archive receipt, package result, cleanup intent, pointer and
 
 If a failure occurs after the formal closeout, classify the package as archive_pending with pending_component=`display_assets|archive|locator|cleanup`. Resume only the named post-apply stage from the same writer closeout. If the local package was removed before the cleanup receipt became durable, require the exact pointer and cleanup intent before finishing the receipt. Never regenerate actions or invoke apply again.
 
-After all requested archive/cleanup work passes, the lock-free post-closeout hook
-uses the approved shared publisher with `WRITER_EVENT:closeout:HASH_PREFIX`.
-The hash binds existing manifest, package, display and support content/dependency
-hashes plus the completed cleanup set. It excludes timestamps, PIDs and retry copy
-status. This is a publication version only; it never appends a learning event.
-The archive result includes the publication status. Cloud failure preserves every
-local formal/archive receipt and remains publication-pending without another apply.
+After archive and cleanup pass, use the same writer receipt to read back the local teaching view and seal local quality. Resume only the named native readback or receipt step if it fails.
+
+An explicitly requested replica uses the original writer event and its content hash for the archive basis. Use the explicit publication option for that delivery and report its status with the local receipt already sealed.
