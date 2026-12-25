@@ -139,6 +139,8 @@ def present(rec, root, state, *, mode="update_only", operation_id, anchor=None, 
             return fail("integration_pending")
         result = subprocess.run(ready["invocation"]["argv"],input=json.dumps(req),text=True,capture_output=True,timeout=35)
         observed = json.loads(result.stdout)
+        if not isinstance(observed, dict):
+            return fail("invalid_opener_receipt")
         for k in ("protocol","subject","entity_key","operation_id","requested_revision","canonical_url"):
             if observed.get(k) != reply[k]:
                 return fail("invalid_opener_receipt")
