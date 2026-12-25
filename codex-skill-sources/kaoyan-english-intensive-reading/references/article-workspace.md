@@ -4,8 +4,10 @@
 
 原句、主图词块、词块详解标题、词义对照、词典和例句里的单个英文词接原生 `lookup-word`。鼠标移到词上可见可点提示，单击立即显示词卡并朗读实际词形。维护后用同篇 HTML 实测普通原词和图中词块，确认实际调用词卡并取得语音开始或完成回执。聊天词块本身仍用于切换详情。
 
+可视化讲解用同一次 apply 提交语义图并取回聊天图。CHAT_VISUAL_DIR 取本聊天环境给出的可视化目录绝对路径。只展示原文、尚无句图时，省略 `--inline-root "$CHAT_VISUAL_DIR"`。
+
 ```sh
-python3 "${CODEX_HOME:-$HOME/.codex}/skills/kaoyan-english-intensive-reading/scripts/english_skill.py" run english_article.py apply --mode present
+python3 "${CODEX_HOME:-$HOME/.codex}/skills/kaoyan-english-intensive-reading/scripts/english_skill.py" run english_article.py apply --mode present --inline-root "$CHAT_VISUAL_DIR"
 ```
 
 此命令的标准输入是一个 JSON 对象。实时讲解用 `--mode present` 并带本聊天的 `--inline-root`。题项补丁设置 `active_unit_id`、`active_tab`，阅读页自动选中并滚到讲解区。讲多项时一次提交所问项目，每个题签各有一张双语关系图。未指定起始项时开在题干，若本轮只问选项则开在所问项。本轮讲给本人看的更新一律选中同篇标签并定位当前项。明确只需后台备课或保存时用 `update_only`。`display.chat_link` 是同篇的回看入口。
@@ -28,12 +30,6 @@ python3 "${CODEX_HOME:-$HOME/.codex}/skills/kaoyan-english-intensive-reading/scr
 维护词块交互后更新已打开的学习页，在同一 scope 的 patch 中按 unit 和当前完整 block_id 提交 role=refresh_figure。入口仅从现有句图取回已经核过的展示数据，使用新版模板重绘；保留已有读法、词义、授权范围和原版回执。正常讲新句沿下方教学入口。
 
 用户要求更新已讲词的历年义项时，给这一次 refresh_figure 增加 refresh_exam_dictionary=true。可随 change 传经本机原句核过的 exam_usages。新提交的词块直接使用同一真题词典。
-
-可视化讲解用同一次 apply 提交语义图并取回聊天图。CHAT_VISUAL_DIR 取本聊天环境给出的可视化目录绝对路径。
-
-```sh
-python3 "${CODEX_HOME:-$HOME/.codex}/skills/kaoyan-english-intensive-reading/scripts/english_skill.py" run english_article.py apply --mode present --inline-root "$CHAT_VISUAL_DIR"
-```
 
 所有阅读精读讲解的聊天最终回复只放回执中的 visualize_reference。图内依次显示获准的完整原句、整句译文以及关系图，保留双语词块、语法角色和关系箭头。同篇入口也在图内。完整讲解和词块详情留在同篇页。按本轮需要把拆读步骤、判断、依据和辨析一并作为 explanation 或 structure 区块提交；可用空行分段和句内粗体。普通句按 active_unit_id 选图；同句有多张图时用 --block-id 选本轮的双语关系图。题目按 STEM/A/B/C/D 保留已讲标签。只讲一项就提交该项；一次讲多项可用补丁的 active_tab 指定首次选中项，默认选题干或本次第一项。回看时 --tab 可指定聊天图中的标签。外屏题签就在图上方。“本篇词语”可点原词跳回原句或选项，并展开相应词块。
 
