@@ -1026,12 +1026,12 @@ def export_safe_mirror(repo: Path, state: Path, destination: Path | None = None,
                        lifecycle_override: dict[str, Any] | None = None) -> dict[str, Any]:
     """Export a lifecycle-filtered mirror for an explicitly initiated index job."""
     db, manifest = open_memory_projection(state)
-    snapshot = _projection_snapshot(state, manifest)
-    lifecycle = lifecycle_override if lifecycle_override is not None else read_lifecycle(state)
-    if destination is None:
-        version = object_sha256({"generation": manifest["generation"], "lifecycle": lifecycle_fingerprint(lifecycle)})
-        destination = state / "memory/exports" / version / "safe-mirror"
     try:
+        snapshot = _projection_snapshot(state, manifest)
+        lifecycle = lifecycle_override if lifecycle_override is not None else read_lifecycle(state)
+        if destination is None:
+            version = object_sha256({"generation": manifest["generation"], "lifecycle": lifecycle_fingerprint(lifecycle)})
+            destination = state / "memory/exports" / version / "safe-mirror"
         _assert_snapshot(state, manifest, snapshot)
         result = _write_mirror(db, destination, manifest["generation"], lifecycle)
         _assert_snapshot(state, manifest, snapshot)
@@ -1051,16 +1051,16 @@ def export_safe_mirror(repo: Path, state: Path, destination: Path | None = None,
 def publish_managed_pages(repo: Path, state: Path, *, lifecycle_override: dict[str, Any] | None = None) -> dict[str, Any]:
     """Write only dedicated managed blocks; all user-authored surrounding text stays."""
     db, manifest = open_memory_projection(state)
-    snapshot = _projection_snapshot(state, manifest)
-    directory = repo / "wiki/memory"
-    _assert_snapshot(state, manifest, snapshot)
-    directory.mkdir(parents=True, exist_ok=True)
-    lifecycle = lifecycle_override if lifecycle_override is not None else read_lifecycle(state)
-    begin, end = "<!-- english-memory:begin -->", "<!-- english-memory:end -->"
-    updated, conflicts = [], []
-    links = []
-    current_names = set()
     try:
+        snapshot = _projection_snapshot(state, manifest)
+        directory = repo / "wiki/memory"
+        _assert_snapshot(state, manifest, snapshot)
+        directory.mkdir(parents=True, exist_ok=True)
+        lifecycle = lifecycle_override if lifecycle_override is not None else read_lifecycle(state)
+        begin, end = "<!-- english-memory:begin -->", "<!-- english-memory:end -->"
+        updated, conflicts = [], []
+        links = []
+        current_names = set()
         safe_pages = {key: re.sub(r"[^\w.-]+", "-", key)[:70] + "-" + key_hash(key)[:8]
                       for (key,) in db.execute("SELECT point_key FROM points WHERE answer_safe=1")}
         def visible_link(label: str) -> str:

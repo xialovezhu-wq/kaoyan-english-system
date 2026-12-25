@@ -1,9 +1,11 @@
 import copy
 import json
+import sqlite3
 import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from unittest.mock import patch
 
 from english_pipeline.errors import ValidationError
 from english_pipeline.memory_store import (build_memory_projection, export_safe_mirror,
@@ -334,9 +336,22 @@ class MemoryStoreTests(MemoryFixture):
         changed = copy.deepcopy(self.record)
         changed["visibility"] = "protected"
         self.raw_publish(changed)
+
+        def track_open(state):
+            db, manifest = open_memory_projection(state)
+            self.addCleanup(db.close)
+            opened.append(db)
+            return db, manifest
+
         for action in (export_safe_mirror, publish_managed_pages):
-            with self.assertRaisesRegex(ValidationError, "stale"):
-                action(self.repo, self.state)
+            with self.subTest(action=action.__name__):
+                opened = []
+                with patch("english_pipeline.memory_store.open_memory_projection", track_open):
+                    with self.assertRaisesRegex(ValidationError, "stale"):
+                        action(self.repo, self.state)
+                db, = opened
+                with self.assertRaises(sqlite3.ProgrammingError):
+                    db.execute("SELECT 1")
         self.assertFalse((self.repo / "wiki/memory").exists())
         self.assertFalse((self.state / "memory/backend-mirror.json").exists())
 
