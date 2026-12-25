@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+from contextlib import ExitStack
 import json
 from pathlib import Path
 import sys
@@ -148,7 +149,9 @@ class EnglishPrescreenTests(unittest.TestCase):
         if not (Path(bridge) / "study_evidence_prescreen.py").is_file():
             self.skipTest("optional external Study-Pro-Bridge evidence prescreener is not configured")
         if bridge not in sys.path:
-            sys.path.insert(0, bridge)
+            self.enterContext(patch.object(sys, 'path', [bridge, *sys.path]))
+        if 'study_evidence_prescreen' not in sys.modules:
+            self.addCleanup(sys.modules.pop, 'study_evidence_prescreen', None)
         from study_evidence_prescreen import EvidencePrescreener
         calls = []
         def transport(endpoint, payload):
@@ -177,26 +180,64 @@ class EnglishPrescreenTests(unittest.TestCase):
 
 class PrescreenFixtureTests(unittest.TestCase):
     def test_interrupted_setup_restores_the_callers_patches(self):
-        from english_pipeline import cold_storage
+        from english_pipeline import cold_storage, web_prescreen
         from tests.english_pipeline.cold_fixture import install_cold_fixture
 
-        root = cold_storage.COLD_ROOT
-        outer = patch.object(cold_storage, '_central')
-        central = outer.start()
-        self.addCleanup(outer.stop)
-        directory = self.enterContext(tempfile.TemporaryDirectory())
+        install_cold_fixture(self, Path(self.enterContext(tempfile.TemporaryDirectory())))
+        central = cold_storage._central
+        blocker = patch.object(web_prescreen, '_runner', side_effect=AssertionError('unexpected service'))
+        service = blocker.start()
+        self.addCleanup(blocker.stop)
+        nested = fixture_module.WebReviewTests
+        setup, teardown = nested.setUp, nested.tearDown
+        method = 'test_exact_original_conversation_with_roles_and_hash_is_sent'
+        for stage, fault, counts in (
+            ('setup', RuntimeError, (1, 0, 0)),
+            ('setup', unittest.SkipTest, (0, 0, 1)),
+            ('body', AssertionError, (0, 1, 0)),
+            ('body', unittest.SkipTest, (0, 0, 1)),
+            ('body', None, (0, 0, 0)),
+        ):
+            with self.subTest(stage=stage, fault=fault), ExitStack() as guard:
+                events = []
+                case = EnglishPrescreenTests(method)
+                original_body = getattr(case, method)
 
-        def interrupted_setup(fixture):
-            install_cold_fixture(fixture, Path(directory))
-            raise RuntimeError('interrupted fixture setup')
+                def start(fixture):
+                    # A failing regression must also release the synthetic fixture.
+                    guard.callback(fixture.doCleanups)
+                    setup(fixture)
+                    guard.callback(fixture.temp.cleanup)
+                    fixture.addCleanup(events.append, 'cleanup')
+                    self.assertIsNot(cold_storage._central, central)
+                    self.assertIs(cold_storage.COLD_ROOT, fixture.cold_root)
+                    events.append('setup')
+                    if stage == 'setup':
+                        raise fault('injected setup interruption')
 
-        case = EnglishPrescreenTests('test_default_isolated_repo_never_loads_real_service')
-        with patch.object(fixture_module.WebReviewTests, 'setUp', interrupted_setup):
-            result = case.run()
-        self.assertEqual(len(result.errors), 1)
-        self.assertIn('interrupted fixture setup', result.errors[0][1])
-        self.assertIs(cold_storage.COLD_ROOT, root)
-        self.assertIs(cold_storage._central, central)
+                def finish(fixture):
+                    self.assertIs(cold_storage._central(), fixture.cold_api)
+                    events.append('teardown')
+                    teardown(fixture)
+
+                def body():
+                    original_body()
+                    events.append('body')
+                    if fault:
+                        raise fault('injected body interruption')
+
+                setattr(case, method, body)
+                with patch.object(nested, 'setUp', start), patch.object(nested, 'tearDown', finish):
+                    result = case.run()
+                self.assertEqual(result.testsRun, 1)
+                self.assertEqual((len(result.errors), len(result.failures), len(result.skipped)), counts)
+                expected = ['setup', 'cleanup'] if stage == 'setup' else ['setup', 'body', 'teardown', 'cleanup']
+                self.assertEqual(events, expected)
+                self.assertIs(cold_storage.COLD_ROOT, self.cold_root)
+                self.assertIs(cold_storage._central, central)
+                self.assertIs(cold_storage._central(), self.cold_api)
+                self.assertIs(web_prescreen._runner, service)
+                service.assert_not_called()
 
 
 if __name__ == '__main__':
