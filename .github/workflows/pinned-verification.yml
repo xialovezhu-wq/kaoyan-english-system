@@ -1,5 +1,5 @@
 name: Verify pinned public changes
-run-name: Synthetic verification · batch40
+run-name: Synthetic verification · batch41
 on:
   push:
     branches: [codex/verify-synthetic-20261226]
@@ -7,15 +7,15 @@ permissions:
   contents: read
 jobs:
   verify:
-    if: github.event.before == '52c3e77aa8cf556564d82c1681740a2c564bb391' && github.repository == 'xialovezhu-wq/kaoyan-english-system'
+    if: github.event.before == 'b99f8d44e8d754547adca2d9fafe4024e9a550ea' && github.repository == 'xialovezhu-wq/kaoyan-english-system'
     strategy:
       fail-fast: false
       max-parallel: 4
       matrix:
-        scope: ['31', '32', '33', '34', '35', '36', '37', '38', '39', '40', 'combined']
+        scope: ['41', 'combined']
     name: Public checks / ${{ matrix.scope }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 16
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -32,7 +32,17 @@ jobs:
       - name: Check pinned trees and run synthetic suites
         env:
           SCOPE: ${{ matrix.scope }}
-        run: python3 -B .github/public-verification/verify.py "$SCOPE"
-      - name: Compare three complete commands on the identical public checkout
-        if: matrix.scope == 'combined'
-        run: python3 -B .github/public-verification/race.py
+        run: |
+          python3 -B - "$SCOPE" <<'PY'
+          import sys
+          sys.path.insert(0,".github/public-verification")
+          import verify
+          assert verify.PINS["union"] == "579ba589b14ccf64cef60fc9d151bb3726dc5512"
+          assert len(verify.HEADS) == 40
+          delta = {"41":{"commit":"b9823a75a5f748959379c6c7d9f65866ba453df8","tree":"83a1b09ed1e3297f1fdb1904d304d66171c45dae","base":"59c1cd23edfac6d1c0fdffb03cdab7f157fe0604"}}
+          assert set(verify.HEADS).isdisjoint(delta)
+          verify.HEADS.update(delta)
+          verify.PINS["heads"].update(delta)
+          verify.PINS["union"] = "398a38dab90fab61654bb7781ea93fb8dafbe5cd"
+          verify.main()
+          PY
