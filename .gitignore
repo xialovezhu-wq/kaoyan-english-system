@@ -1,6 +1,11 @@
 # Public source repository: only these root paths may be tracked.
 /*
 !/.gitignore
+!/.github/
+/.github/*
+!/.github/workflows/
+/.github/workflows/*
+!/.github/workflows/public-tests.yml
 !/README.md
 !/LICENSE
 !/LICENSE.*
