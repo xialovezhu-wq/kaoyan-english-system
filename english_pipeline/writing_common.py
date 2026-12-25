@@ -22,9 +22,8 @@ READING_SCOPE = "2010–2026 英语一阅读 A 正文，68 篇。按词形和语
 READING_PARAGRAPH = re.compile(r"(\d{4})-I:p-section2-part-a-(?:([1-4])-)?(\d+)")
 
 
-def reading_counts(source, forms, *, exact=False, all_contexts=False, by_year=False):
-    """Count contiguous reading occurrences. Exact mode compares only observed surface forms."""
-    runs, lemmas, passages = [], defaultdict(set), set()
+def _reading_paragraphs(source):
+    passages = set()
     for year, uid, surface, lemma in source.execute("""
         SELECT p.year,u.id,u.surface_text,u.lemma_text FROM units u JOIN papers p ON p.id=u.paper_id
         WHERE p.series='I' AND p.year BETWEEN 2010 AND 2026 AND u.kind='passage' AND u.scope='main'
@@ -36,6 +35,14 @@ def reading_counts(source, forms, *, exact=False, all_contexts=False, by_year=Fa
             raise ValidationError("未能绑定阅读正文的篇号：" + uid)
         passage = (year, int(match[2] or 1))
         passages.add(passage)
+        yield passage, uid, surface, lemma
+    if passages != {(y, t) for y in range(2010, 2027) for t in range(1, 5)}:
+        raise ValidationError("阅读 A 正文未覆盖 17 年的全部 68 篇")
+
+
+def _reading_index(paragraphs, *, exact):
+    runs, lemmas = [], defaultdict(set)
+    for passage, uid, surface, lemma in paragraphs:
         for literal, roots in zip(surface.split("|"), lemma.split("|"), strict=True):
             tokens = literal.split()
             pairs = list(zip(tokens, tokens if exact else roots.split(), strict=True))
@@ -43,15 +50,16 @@ def reading_counts(source, forms, *, exact=False, all_contexts=False, by_year=Fa
                 lemmas[word].add(root)
             if pairs:
                 runs.append((passage, uid, pairs))
-    if passages != {(y, t) for y in range(2010, 2027) for t in range(1, 5)}:
-        raise ValidationError("阅读 A 正文未覆盖 17 年的全部 68 篇")
+    return runs, lemmas
 
+
+def _count_matches(runs, lemmas, forms, *, exact, all_contexts, by_year=False):
     starts = defaultdict(set)
     patterns, evidence = {}, {}
     for form in sorted(set(forms)):
         pattern = []
         for word in form.split():
-            roots = lemmas.get(word, set())
+            roots = () if exact else lemmas.get(word, ())
             pattern.append({word} | roots if len(roots) == 1 else {word})
         if not pattern:
             continue
@@ -61,11 +69,12 @@ def reading_counts(source, forms, *, exact=False, all_contexts=False, by_year=Fa
         evidence[form] = [0, set(), [], Counter() if by_year else None]
     for passage, uid, pairs in runs:
         for i, (word, root) in enumerate(pairs):
-            for form in starts[word] | starts[root]:
+            for form in (starts[word] if exact else starts[word] | starts[root]):
                 pattern = patterns[form]
                 if i + len(pattern) > len(pairs):
                     continue
-                if all(s in allowed or l in allowed for allowed, (s, l) in zip(pattern, pairs[i:i+len(pattern)])):
+                if all(s in allowed or (not exact and l in allowed)
+                       for allowed, (s, l) in zip(pattern, pairs[i:i+len(pattern)])):
                     row = evidence[form]
                     row[0] += 1
                     if by_year:
@@ -83,6 +92,24 @@ def reading_counts(source, forms, *, exact=False, all_contexts=False, by_year=Fa
             entry["years"] = dict(sorted(years.items()))
         result[form] = entry
     return result
+
+
+def reading_counts(source, forms, *, exact=False, all_contexts=False, by_year=False):
+    """Count contiguous reading occurrences. Exact mode compares only observed surface forms."""
+    runs, lemmas = _reading_index(_reading_paragraphs(source), exact=exact)
+    return _count_matches(runs, lemmas, forms, exact=exact, all_contexts=all_contexts, by_year=by_year)
+
+
+def _evidence_counts(source, forms, all_contexts):
+    # The original exact pass checked every paragraph and run boundary before aligning lemma tokens.
+    paragraphs = []
+    for row in _reading_paragraphs(source):
+        for _ in zip(row[2].split("|"), row[3].split("|"), strict=True):
+            pass
+        paragraphs.append(row)
+    runs, lemmas = _reading_index(paragraphs, exact=False)
+    return (_count_matches(runs, lemmas, forms, exact=True, all_contexts=all_contexts),
+            _count_matches(runs, lemmas, forms, exact=False, all_contexts=all_contexts))
 
 
 def source_version(source):
@@ -105,8 +132,7 @@ def reading_evidence(repo, items, *, all_contexts=False):
     if not forms or any(" ".join(WORD.findall(form)) != form for form in forms):
         raise ValidationError("用 --item 逐项提交要核对的英文单词或连续词组")
     with closing(connect(repo / LEXICON_DB)) as source:
-        exact = reading_counts(source, forms, exact=True, all_contexts=all_contexts)
-        with_word_forms = reading_counts(source, forms, all_contexts=all_contexts)
+        exact, with_word_forms = _evidence_counts(source, forms, all_contexts)
         locators = sorted({uid for counts in (exact, with_word_forms)
                            for row in counts.values() for uid in row["examples"]})
         paragraphs = {}
