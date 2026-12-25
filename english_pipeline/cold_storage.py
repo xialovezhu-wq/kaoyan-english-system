@@ -266,6 +266,9 @@ def cold_artifacts(purpose: str):
             finally:
                 roots = _active.get() or []
                 _active.reset(token)
+                # A registration failure does not turn later complete outputs into partial ones.
+                primary_error = error
+                first_cause = None
                 for root, category, identity, managed in roots:
                     if not managed:
                         continue
@@ -276,9 +279,19 @@ def cold_artifacts(purpose: str):
                             aliases=[str(root)] if root != resolved else [])
                     except Exception as exc:
                         message = f'cold files retained but storage registration failed at {root}: {exc}'
-                        if error is not None:
-                            error.add_note(message)
+                        if primary_error is None:
+                            primary_error = ValidationError(message)
+                            first_cause = exc
                         else:
-                            raise ValidationError(message) from exc
+                            primary_error.add_note(message)
+                    except BaseException as stop:
+                        # Never defer an interrupt, but retain diagnostics from earlier roots.
+                        if first_cause is not None:
+                            stop.add_note(str(primary_error))
+                            for note in getattr(primary_error, '__notes__', ()):
+                                stop.add_note(note)
+                        raise
+                if first_cause is not None:
+                    raise primary_error from first_cause
         return invoke
     return decorate
