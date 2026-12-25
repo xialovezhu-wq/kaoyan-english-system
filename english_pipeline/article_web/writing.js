@@ -204,19 +204,22 @@ function draw(s) {
 }
 function drawPractice(s) {
   const panel = el("practice"), m = s.micro;
+  function renderDraft(target, draft, anchor, fallback = "") {
+    target.textContent = draft?.text || fallback;
+    if (!draft || !anchor || anchor.draft_id !== draft.id || anchor.draft_sha256 !== draft.sha256) return;
+    const chars = Array.from(draft.text);
+    const end = anchor.offset + anchor.length;
+    if (chars.slice(anchor.offset, end).join("") !== anchor.quote) return;
+    const mark = document.createElement("mark");
+    mark.textContent = anchor.quote;
+    target.replaceChildren(chars.slice(0, anchor.offset).join(""), mark, chars.slice(end).join(""));
+    return mark;
+  }
   if (s.reference) {
     panel.hidden=false;panel.replaceChildren();
     const p=document.createElement("p");p.className="draft-reference";panel.append(p);
-    const d=s.reference.draft, a=s.reference.anchor;
-    p.textContent=d?.text || "提交后在这里对照原稿。";
-    if (d && a?.draft_id===d.id && a.draft_sha256===d.sha256) {
-      const chars=Array.from(d.text);
-      if (chars.slice(a.offset,a.offset+a.length).join("")===a.quote) {
-        const mark=document.createElement("mark");mark.textContent=a.quote;
-        p.replaceChildren(document.createTextNode(chars.slice(0,a.offset).join("")),mark,document.createTextNode(chars.slice(a.offset+a.length).join("")));
-        mark.scrollIntoView({block:"nearest"});
-      }
-    }
+    const {draft, anchor} = s.reference;
+    renderDraft(p, draft, anchor, "提交后在这里对照原稿。")?.scrollIntoView({block:"nearest"});
     return;
   }
   panel.hidden = !m;
@@ -253,21 +256,10 @@ function drawPractice(s) {
   function showDraft(id, locate = false) {
     const d = drafts.find(row => row.id === id);
     if (!d) return;
-    excerpt.replaceChildren();
-    const a = fb?.anchor;
-    if (a && a.draft_id === d.id && a.draft_sha256 === d.sha256) {
-      const chars = Array.from(d.text);
-      const quote = chars.slice(a.offset,a.offset+a.length).join("");
-      if (quote === a.quote) {
-        excerpt.append(document.createTextNode(chars.slice(0,a.offset).join("")));
-        const mark = append(excerpt,"mark",quote);
-        excerpt.append(document.createTextNode(chars.slice(a.offset+a.length).join("")));
-        if (locate) { mark.tabIndex=-1; mark.focus(); mark.scrollIntoView({block:"nearest"}); }
-        return;
-      }
-    }
-    excerpt.textContent=d.text;
-    if (locate) status.textContent="原句定位已失效";
+    const mark = renderDraft(excerpt, d, fb?.anchor);
+    if (!locate) return;
+    if (mark) { mark.tabIndex=-1; mark.focus(); mark.scrollIntoView({block:"nearest"}); }
+    else status.textContent="原句定位已失效";
   }
   if (latest) {
     const label=append(original,"label","稿件版本");
