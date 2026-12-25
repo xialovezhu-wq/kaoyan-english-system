@@ -414,6 +414,11 @@ def _current_projection_path(state_dir: Path) -> Path:
     return state_dir / "segment-frontier" / "current.json"
 
 
+def _current_projection_lock(state_dir: Path, *, deadline: float | None):
+    # All threads share current.json. Take this lock last, after releasing packages.lock.
+    return _coordinated_lock(state_dir / "locks" / "segment-frontier" / "current.lock", deadline=deadline)
+
+
 def _projection_entry(event: dict[str, Any]) -> dict[str, Any]:
     return {
         "thread_ref_sha256": event["thread_ref_sha256"],
@@ -845,7 +850,8 @@ def create_conversation_package(
                 "segment frontier appended but current projection was not updated",
                 package_id=package_id,
             )
-        _write_current_projection(resolved_state, thread_ref_sha256, event)
+        with _current_projection_lock(resolved_state, deadline=deadline):
+            _write_current_projection(resolved_state, thread_ref_sha256, event)
         ready = dict(stored_receipt)
         ready["segment_gate_status"] = "ready"
         ready["frontier_path"] = str(
@@ -1068,21 +1074,22 @@ def recover_segment_gate(state_dir: Path, *, thread_ref: str, deadline: float | 
                 "sealed packages remain outside the recoverable continuation chain: "
                 + ", ".join(unresolved)
             )
-        if events:
-            _check_deadline(deadline)
-            _write_current_projection(
-                resolved_state,
-                thread_ref_sha256,
-                events[-1],
-                allow_reset=True,
-            )
-            _require_projection_matches(resolved_state, thread_ref_sha256, events)
-        else:
-            current = _load_current_projection(resolved_state)
-            if thread_ref_sha256 in current["threads"]:
-                del current["threads"][thread_ref_sha256]
-                current["updated_at"] = utc_now()
-                atomic_write_json(_current_projection_path(resolved_state), current)
+        with _current_projection_lock(resolved_state, deadline=deadline):
+            if events:
+                _check_deadline(deadline)
+                _write_current_projection(
+                    resolved_state,
+                    thread_ref_sha256,
+                    events[-1],
+                    allow_reset=True,
+                )
+                _require_projection_matches(resolved_state, thread_ref_sha256, events)
+            else:
+                current = _load_current_projection(resolved_state)
+                if thread_ref_sha256 in current["threads"]:
+                    del current["threads"][thread_ref_sha256]
+                    current["updated_at"] = utc_now()
+                    atomic_write_json(_current_projection_path(resolved_state), current)
         return {
             "schema_version": "english_segment_gate_recovery_receipt_v1",
             "status": "PASS",
