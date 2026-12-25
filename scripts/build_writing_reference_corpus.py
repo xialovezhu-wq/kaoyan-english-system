@@ -1722,7 +1722,12 @@ def verify_existing() -> dict[str, object]:
     if missing:
         raise RuntimeError(f"Missing generated files: {missing}")
     manifest = json.loads((RAW_ROOT / "manifest.json").read_text(encoding="utf-8"))
-    sources = manifest["sources"]
+    receipt = json.loads((RAW_ROOT / "build_receipt.json").read_text(encoding="utf-8"))
+    if not isinstance(manifest, dict) or not isinstance(receipt, dict):
+        raise RuntimeError("Expected a writing reference manifest and build receipt")
+    sources = manifest.get("sources")
+    if not isinstance(sources, list) or not all(isinstance(row, dict) for row in sources):
+        raise RuntimeError("Expected writing reference source records")
     prompt_records = read_jsonl(RAW_ROOT / "ocr" / "prompt_candidates.jsonl")
     errors = read_jsonl(RAW_ROOT / "extracted" / "known_error_candidates.jsonl")
     english_records = read_jsonl(RAW_ROOT / "extracted" / "english_candidates.jsonl")
@@ -1743,10 +1748,31 @@ def verify_existing() -> dict[str, object]:
         "approved_vocabulary_count": len(approved_vocabulary),
         "formal_data_paths_excluded": list(FORMAL_DATA_PATHS),
     }
-    for source_record in sources:
-        path = Path(source_record["external_source_path"])
-        if path.exists() and sha256(path) == source_record["sha256"]:
-            validation["source_sha_current_match"] += 1
+    source_ids = [row.get("source_id") for row in sources]
+    registered = (
+        len(source_ids) == len(SOURCE_BY_ID)
+        and all(isinstance(ident, str) for ident in source_ids)
+        and set(source_ids) == set(SOURCE_BY_ID) == set(EXPECTED_SHA256) == set(EXPECTED_PAGES)
+    )
+    # Originals may move. Bind their contents to this edition by ID, independently of the manifest.
+    if registered:
+        for row in sources:
+            expected = EXPECTED_SHA256[row["source_id"]]
+            location = row.get("external_source_path")
+            if row.get("sha256") == expected and isinstance(location, str):
+                path = Path(location)
+                if path.is_file() and sha256(path) == expected:
+                    validation["source_sha_current_match"] += 1
+
+    def pages_match(layer: str, group: tuple[Source, ...], files: list[Path]) -> bool:
+        expected = {
+            RAW_ROOT / layer / source.slug / "pages" / f"page-{page:03d}.txt"
+            for source in group
+            for page in range(1, EXPECTED_PAGES[source.source_id] + 1)
+        }
+        return set(files) == expected and all(path.is_file() for path in files)
+
+    checks = receipt.get("checks")
     english_by_id = {str(record["candidate_id"]): record for record in english_records}
     topic_by_id = {str(record["topic_candidate_id"]): record for record in topic_records}
     errors_by_id = {str(record["error_id"]): record for record in errors}
@@ -1815,10 +1841,33 @@ def verify_existing() -> dict[str, object]:
         "which overshadows all other components",
     )
     assertions = {
-        "six_sources": len(sources) == 6,
+        "six_sources": len(sources) == 6 and registered,
         "all_source_sha_current": validation["source_sha_current_match"] == 6,
-        "all_core_pages": len(core_page_files) == 129,
-        "all_ocr_pages": len(ocr_page_files) == 33,
+        "registered_source_metadata": registered and all(
+            row.get("pages") == EXPECTED_PAGES[row["source_id"]]
+            and row.get("source_role") == SOURCE_BY_ID[row["source_id"]].role
+            and row.get("extraction") == SOURCE_BY_ID[row["source_id"]].extraction
+            and row.get("expected_sha256_match") is True
+            and row.get("expected_page_count_match") is True
+            for row in sources
+        ),
+        "all_core_pages": registered and pages_match("core", CORE_SOURCES, core_page_files),
+        "all_ocr_pages": registered and pages_match("ocr", OCR_SOURCES, ocr_page_files),
+        "build_receipt": (
+            manifest.get("schema") == "writing_reference_manifest_v1"
+            and manifest.get("candidate_policy") == "unreviewed_not_promoted"
+            and receipt.get("schema") == "writing_reference_build_receipt_v1"
+            and bool(manifest.get("generated_date"))
+            and receipt.get("generated_date") == manifest["generated_date"]
+            and all(receipt.get(k) == validation[k] for k in (
+                "source_count", "core_page_text_count", "ocr_page_text_count", "prompt_candidate_count",
+                "known_error_count", "approved_pattern_count", "approved_vocabulary_count",
+            ))
+            and receipt.get("protected_files_unchanged_during_build") is True
+            and receipt.get("unreviewed_candidate_layer_unchanged_during_build") is True
+            and isinstance(checks, list) and bool(checks)
+            and all(isinstance(check, dict) and check.get("status") == "PASS" for check in checks)
+        ),
         "all_prompt_candidates": len(prompt_records) == 78,
         "all_known_errors": len(errors) == 3,
         "prompt_statuses": all(
