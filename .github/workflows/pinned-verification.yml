@@ -1,5 +1,5 @@
 name: Verify pinned public changes
-run-name: Synthetic verification · b81
+run-name: Synthetic verification · b83
 on:
   push:
     branches: [codex/verify-synthetic-20261226]
@@ -7,12 +7,12 @@ permissions:
   contents: read
 jobs:
   verify:
-    if: github.event.before == 'f19fb813fde2f84baba068378edd3aba7c9fdb58' && github.repository == 'xialovezhu-wq/kaoyan-english-system'
+    if: github.event.before == '13b6c25a36bfdcf34188cd09f01e4e636e7be416' && github.repository == 'xialovezhu-wq/kaoyan-english-system'
     strategy:
       fail-fast: false
       max-parallel: 4
       matrix:
-        scope: ['71', '72', '73', '74', '75', '76', '77', '78', '79', '80', '81', 'combined']
+        scope: ['82', '83', 'combined']
     name: Public checks / ${{ matrix.scope }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -25,7 +25,7 @@ jobs:
         with:
           python-version: '3.12'
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        if: matrix.scope == '77' || matrix.scope == '79' || matrix.scope == 'combined'
+        if: matrix.scope == 'combined'
         with:
           node-version: '24'
           package-manager-cache: false
@@ -458,6 +458,16 @@ jobs:
              "commit": "456876520d3cc9d3dc544a2637ebe0fddb38fa7a",
              "tree": "77f1907e611105d80ec3972329cda78adb15c5a4",
              "base": "59c1cd23edfac6d1c0fdffb03cdab7f157fe0604"
+            },
+            "82": {
+             "commit": "fbf96bbf1420a9b683e96d8eee0bd71f38faf120",
+             "tree": "dd04d4cfbca194d9c5bf2b84456feb60978cacc1",
+             "base": "70857209b2629efb3b2d9a3efc65095af3c39441"
+            },
+            "83": {
+             "commit": "bf53d00c9d481b20f7582dd2cda8053152e71e6d",
+             "tree": "0aed0fe707de7435b31fc362c70589d1bd2866b9",
+             "base": "201028df3c2d6effdfbd126dd2a405f746384cb5"
             }
            },
            "parents": {
@@ -480,9 +490,11 @@ jobs:
             "68": "39",
             "69": "23",
             "70": "33",
-            "79": "23"
+            "79": "23",
+            "82": "56",
+            "83": "57"
            },
-           "union": "061bd3289d5e5f8b51c96c078a7bec5e2075337f",
+           "union": "4bd8b5b54c0622afe15c936f4977053cf70b1b3b",
            "balanced": "70"
           }''')
           BASE = PINS["base"]
