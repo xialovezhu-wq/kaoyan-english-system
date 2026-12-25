@@ -268,7 +268,7 @@ def coach_day(repo, state, day, *, detailed=False, group_id=None):
                 {**predictions[item["id"]], **{k:item[k] for k in ("theme_words", "scene_words", "source", "use", "formats")}}
                 for item in out["template_bank"]["selections"]]
         else:
-            out["prediction_materials"] = [writing_forecast.selection(repo, forecast, k, observed) for k in angles]
+            out["prediction_materials"] = writing_forecast.selections(repo, forecast, angles, observed)
         for item in out["prediction_materials"]:
             item["theme_words"] = [t for t in item["theme_words"] if form_keys[t["id"]].isdisjoint(used_forms)]
             item["practice"] = observed.get(item["id"])

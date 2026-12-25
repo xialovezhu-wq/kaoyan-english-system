@@ -481,7 +481,7 @@ def reference_blocks(repo, db, reference, prediction, phrases):
 def selected_angles(repo, state, bank, ids, day=None, *, forecast=None, observed=None):
     from .reading_to_writing import reading_targets
     if ids and forecast and ids[0] in forecast["directions"]:
-        selections = [writing_forecast.selection(repo, forecast, ident, observed) for ident in ids]
+        selections = writing_forecast.selections(repo, forecast, ids, observed)
         aspects = {a["id"]: a for a in bank.get("argument", {}).get("aspects", [])}
         for item in selections:
             item["themes"] = item["theme_words"]
