@@ -10,6 +10,17 @@ function markSidebarVersion(state) {
 addEventListener("hashchange", () => { if (location.hash.startsWith("#sd?")) location.reload(); });
 let active = null, timer = 0, generation = 0, failures = 0, scale = 1, live = true;
 const pinned = new Set();
+const practiceEditors = new WeakMap();
+for (const type of ["compositionstart","compositionend"]) {
+  document.addEventListener(type, event => {
+    const editor = practiceEditors.get(event.target);
+    if (editor) editor.composing = type === "compositionstart";
+  });
+}
+function olderPractice(snapshot) {
+  // Pause and resume rotate access_epoch but keep incrementing the same attempt's revision.
+  return active?.micro && snapshot.attempt_id === active.attempt_id && snapshot.revision < active.revision;
+}
 function clearLesson() {
   active = null; el("lesson").hidden = true;
   el("page").hidden = true; el("material").removeAttribute("src");
@@ -221,34 +232,59 @@ function drawPractice(s) {
   }
   panel.hidden = !m;
   if (!m) { panel.replaceChildren(); return; }
-  const previous = panel.querySelector("textarea");
-  const retained = previous && panel.dataset.attempt === s.attempt_id &&
-    previous.value !== previous.defaultValue ? previous.value : null;
-  const hadFocus = previous === document.activeElement;
-  panel.dataset.attempt = s.attempt_id;
-  panel.replaceChildren();
   function append(parent, tag, value) {
     const node = document.createElement(tag);
     node.textContent = value;
     parent.append(node);
     return node;
   }
-  const g=m.guided;
-  if (g) {
-    append(panel,"p",({"needs_practice":"本点待练","ready_for_next":"本轮过关","paused":"已暂停","skipped_by_user":"已跳过"})[g.status]);
-    if (g.feedback) append(panel,"p",g.feedback);
+  // Refresh the text and controls around a live textarea without moving it or its ancestors.
+  function slot(parent) {
+    const node = append(parent,"div","");
+    node.style.display = "contents";
+    return node;
   }
-  const message = append(panel,"p",m.prompt);
+  const g=m.guided, drafts=m.drafts, latest=drafts.at(-1), fb=m.feedback;
+  const target=JSON.stringify([s.lesson_id,s.source_version,s.attempt_id,s.access_epoch,
+    g?.question.id,g?.question.sha256,latest?.id,latest?.sha256,fb?.id]);
+  let editor=practiceEditors.get(panel.querySelector("textarea"));
+  if (editor?.target!==target || m.phase==="skipped") {
+    panel.replaceChildren();
+    editor={target, intro:slot(panel)};
+  }
+  const {intro}=editor;
+  intro.replaceChildren();
+  if (g) {
+    append(intro,"p",({"needs_practice":"本点待练","ready_for_next":"本轮过关","paused":"已暂停","skipped_by_user":"已跳过"})[g.status]);
+    if (g.feedback) append(intro,"p",g.feedback);
+  }
+  const message = append(intro,"p",m.prompt);
   message.className = "practice-prompt";
-  if (m.goal) append(panel,"p",m.goal);
+  if (m.goal) append(intro,"p",m.goal);
   if (m.source) {
-    const link = append(panel,"a","回到原文 " + m.source.unit_id);
+    const link = append(intro,"a","回到原文 " + m.source.unit_id);
     link.href = m.source.href; link.target = "_blank"; link.rel = "noopener";
-  } else if (m.source_status) append(panel,"p",m.source_status);
-  if (m.phase === "skipped") { append(panel,"p","已跳过本次短写"); return; }
-  const drafts = m.drafts, latest = drafts.at(-1), fb = m.feedback;
-  const columns = append(panel,"div",""); columns.className = "practice-columns";
-  const original = append(columns,"section",""), edit = append(columns,"section","");
+  } else if (m.source_status) append(intro,"p",m.source_status);
+  if (m.phase === "skipped") { append(intro,"p","已跳过本次短写"); return; }
+  const saved=m.unsubmitted || (g ? "" : latest?.text) || "";
+  if (!editor.input) {
+    const columns = append(panel,"div",""); columns.className = "practice-columns";
+    editor.original=append(columns,"section","");
+    const column=append(columns,"section","");
+    editor.details=slot(column);
+    const label=append(column,"label",g ? "本题回答" : latest ? "我来改" : "我的短写");
+    editor.input=append(label,"textarea","");
+    editor.input.value=saved;
+    editor.edit=slot(column);
+    practiceEditors.set(editor.input,editor);
+  }
+  const {original,details,edit,input}=editor;
+  original.replaceChildren(); details.replaceChildren(); edit.replaceChildren();
+  // Polling can overtake a save even when the user has erased the sent text.
+  const sent=editor.request?.text;
+  if (!editor.composing && input.value===input.defaultValue &&
+      (sent===undefined || input.value===sent) && input.value!==saved) input.value=saved;
+  if (input.defaultValue!==saved) input.defaultValue=saved;
   let select, excerpt;
   function showDraft(id, locate = false) {
     const d = drafts.find(row => row.id === id);
@@ -278,20 +314,14 @@ function drawPractice(s) {
     select.onchange=()=>{showDraft(select.value);act("select_draft",select.value);};
     showDraft(select.value);
   }
-  const status=append(edit,"p",""); status.setAttribute("role","status");
-  function control(text,fn) { const b=append(edit,"button",text);b.type="button";b.onclick=fn;return b; }
+  const status=append(details,"p",""); status.setAttribute("role","status");
+  function control(text,fn,parent=edit) { const b=append(parent,"button",text);b.type="button";b.onclick=fn;return b; }
   if (fb) {
-    append(edit,"p",fb.direction);
-    control("定位原句",()=>{select.value=fb.anchor.draft_id;showDraft(select.value,true);act("locate",select.value);});
+    append(details,"p",fb.direction);
+    control("定位原句",()=>{select.value=fb.anchor.draft_id;showDraft(select.value,true);act("locate",select.value);},details);
   }
-  const label=append(edit,"label",latest?"我来改":"我的短写");
-  const input=append(label,"textarea","");
-  input.defaultValue=retained ?? (m.unsubmitted || latest?.text || "");input.value=input.defaultValue;
-  if (hadFocus) input.focus({preventScroll:true});
-  let busy=false;
   async function act(kind, draftId) {
-    if (busy) return;
-    busy=true;
+    if (editor.request) return;
     const payload={attempt_id:s.attempt_id,revision:s.revision,action_id:crypto.randomUUID(),kind};
     if (draftId && kind!=="point_control") payload.draft_id=draftId;
     if (kind==="point_control") { payload.control=draftId; if(draftId==="explain")payload.text=input.value; }
@@ -301,17 +331,21 @@ function drawPractice(s) {
     }
     if (["submit","accept"].includes(kind)) payload.base_draft=latest?.id??null;
     if (["save_draft","submit","help"].includes(kind)) payload.text=input.value;
+    editor.request=payload;
+    const owner=generation;
+    const current=()=>live && generation===owner && active?.attempt_id===s.attempt_id &&
+      active.access_epoch===s.access_epoch && panel.querySelector("textarea")===input;
     try {
       await read("micro-actions",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload)});
-      input.defaultValue=input.value; status.textContent="已保存";
+      if (!current()) return;
+      if (payload.text !== undefined && active.revision===s.revision) input.defaultValue=payload.text;
+      status.textContent=input.value===input.defaultValue ? "已保存" : "新修改尚未保存";
       const next=await read("projection");
-      if (live && active?.attempt_id===s.attempt_id && next.attempt_id===s.attempt_id) draw(next);
+      if (current() && next.attempt_id===s.attempt_id && next.revision>active.revision) draw(next);
     } catch (_) { status.textContent="未保存，请核对当前版本后重试"; }
-    finally { busy=false; }
+    finally { editor.request=null; }
   }
   if (g) {
-    label.firstChild.textContent="本题回答";
-    input.defaultValue=retained ?? (m.unsubmitted || "");input.value=input.defaultValue;
     const answering=g.enabled && g.status==="needs_practice" && !g.pending_response;
     input.disabled=!answering;
     if (!g.enabled) { append(edit,"p","逐点教学已关闭，原稿可回看。");return; }
@@ -374,7 +408,7 @@ window.addEventListener("message", event => {
   if (frame) frame.style.height = msg.height + "px";
 });
 // Only park an identified course or standby page. Editors and draft mirrors keep their own lifecycle.
-let parked = null;
+let parked = null, helpReceipts = 0;
 const loadingStatus = el("status").textContent;
 function followCourseVisibility() {
   if (!live) return;
@@ -410,11 +444,11 @@ async function refresh() {
   let resumed = false;
   try {
     const r = await read("revision");
-    if (generation !== g) return;
+    if (generation !== g || olderPractice(r)) return;
     if (!active || r.content_hash !== active.content_hash) {
       if (active && r.access_epoch !== active.access_epoch) clearLesson();
       let s = await read("projection");
-      if (generation !== g) return;
+      if (generation !== g || olderPractice(s)) return;
       if (parked) {
         if (document.hidden) return followCourseVisibility();
         const scope = ["entity_key","source_version","attempt_id","access_epoch"];
@@ -436,8 +470,10 @@ async function refresh() {
       if (parked) return;
     }
     if (active.micro || active.reference || active.stage === "standby") { failures = 0; return; }
+    const receipts = helpReceipts;
     const a = await read("actions");
-    if (generation !== g || !active || a.access_epoch !== active.access_epoch || a.payload_revision !== active.revision) return;
+    if (generation !== g || receipts !== helpReceipts || !active ||
+        a.access_epoch !== active.access_epoch || a.payload_revision !== active.revision) return;
     const last = a.actions.at(-1);
     if (last || !resumed) el("delivery").textContent = last ? (last.status==="coach_read" ? "教练已读" : "已发送，待教练读取") : "";
     if (failures) el("status").textContent = active.stage_label + " · 资料版本 " + active.revision;
@@ -451,7 +487,7 @@ async function refresh() {
   }
 }
 function showHelpReceipt(s, message) {
-  if (active === s) el("delivery").textContent = message;
+  if (active === s) { helpReceipts++; el("delivery").textContent = message; }
   else if (parked?.previous === s) parked.help = message;
 }
 el("help").onclick = async () => {
