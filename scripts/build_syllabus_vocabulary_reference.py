@@ -24,6 +24,7 @@ import unicodedata
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from datetime import date
+from decimal import Decimal
 from pathlib import Path
 from typing import Iterable, Sequence
 
@@ -941,20 +942,16 @@ def apply_manual_audit(rows: list[dict[str, object]]) -> list[dict[str, object]]
     ] + [
         (*case, False, "targeted_correction") for case in MANUAL_CORRECTION_CASES
     ]
-    for (
-        audit_id,
-        section,
-        page,
-        column,
-        expected,
-        aliases,
-        y_hint,
-        sample_member,
-        review_kind,
-    ) in review_cases:
+    # Resolve every locator before promoting a row. A repeated OCR glyph can
+    # occur across a section title, even in the same page and column.
+    selected_rows = []
+    positions = defaultdict(list)
+    section_order = {spec.key: index for index, spec in enumerate(SECTIONS)}
+    for audit_id, section, page, column, expected, aliases, y_hint, *_ in review_cases:
         accepted_values = {expected, *aliases}
+        hint = Decimal(str(y_hint))
         candidates = [
-            row
+            (abs(Decimal(str(row["y_ratio"])) - hint), row)
             for row in rows
             if int(row["pdf_page"]) == page
             and row["column"] == column
@@ -964,7 +961,22 @@ def apply_manual_audit(rows: list[dict[str, object]]) -> list[dict[str, object]]
             raise RuntimeError(
                 f"人工抽样项无法定位：{audit_id} / p{page} / {column} / {expected} / {aliases}"
             )
-        selected = min(candidates, key=lambda row: abs(float(row["y_ratio"]) - y_hint))
+        nearest = min(distance for distance, _ in candidates)
+        matches = [row for distance, row in candidates if distance == nearest]
+        if len(matches) != 1:
+            raise RuntimeError(f"人工抽样项位置不唯一：{audit_id} / p{page} / {column}")
+        selected = matches[0]
+        positions[page, column].append((section_order[section], float(selected["y_ratio"]), audit_id))
+        selected_rows.append(selected)
+
+    for (page, column), marks in positions.items():
+        marks.sort()
+        for earlier, later in zip(marks, marks[1:]):
+            if earlier[0] != later[0] and earlier[1] >= later[1]:
+                raise RuntimeError(f"人工抽样项跨分部：p{page} / {column} / {earlier[2]} / {later[2]}")
+
+    for case, selected in zip(review_cases, selected_rows, strict=True):
+        audit_id, section, page, column, expected, _, _, sample_member, review_kind = case
         observed_before = str(selected["normalized"])
         outcome_before = "match" if observed_before == expected else "mismatch"
         selected["normalized"] = expected
@@ -977,9 +989,9 @@ def apply_manual_audit(rows: list[dict[str, object]]) -> list[dict[str, object]]
             "expected": expected,
             "observed_before": observed_before,
             "correction_applied": observed_before != expected,
-                "review_result": "match_after_review",
-                "review_kind": review_kind,
-            }
+            "review_result": "match_after_review",
+            "review_kind": review_kind,
+        }
         selected["manual_audit_id"] = audit_id
         if observed_before != expected:
             selected["warnings"].append("manual_correction_from_rendered_pdf")
