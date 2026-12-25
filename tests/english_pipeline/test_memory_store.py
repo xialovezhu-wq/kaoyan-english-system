@@ -267,6 +267,25 @@ class MemoryStoreTests(MemoryFixture):
         self.assertEqual(made["counts"]["issues"]["unavailable"], 1)
         self.assertEqual(made["counts"]["safe_point_count"], 1)
 
+        self.source.write_text("真实首答。\n提示后的观察。\n", encoding="utf-8")
+        invalid = copy.deepcopy(self.record)
+        invalid["episodes"][0]["evidence"] = [{
+            "path": "articles/record.md",
+            "sha256": file_sha256(self.source),
+            "locator": "lines/1-3",
+        }]
+        self.raw_publish(invalid)
+        invalid_locator = build_memory_projection(self.repo, self.state)
+        self.assertEqual(invalid_locator["counts"]["issues"]["locator_invalid"], 1)
+        self.assertEqual(invalid_locator["counts"]["safe_point_count"], 0)
+
+        unresolved = copy.deepcopy(invalid)
+        unresolved["episodes"][0]["evidence"][0]["locator"] = "old-section"
+        self.raw_publish(unresolved)
+        old_locator = build_memory_projection(self.repo, self.state)
+        self.assertEqual(old_locator["counts"]["issues"]["locator_unresolved"], 1)
+        self.assertEqual(old_locator["counts"]["safe_point_count"], 1)
+
     def test_corrupt_summary_is_unavailable_without_poisoning_other_points(self):
         self.publish()
         index = json.loads((self.state / "personal-summary/current.json").read_text())
