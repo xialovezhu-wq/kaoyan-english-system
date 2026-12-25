@@ -14,9 +14,9 @@ class FollowupChaptersTests(unittest.TestCase):
         from tests.english_pipeline.test_direct_packages import DirectConversationPackageTests
 
         fixture = DirectConversationPackageTests()
+        self.addCleanup(fixture.doCleanups)
         fixture.setUp()
         self.addCleanup(fixture.tearDown)
-        self.addCleanup(fixture.doCleanups)
         req = fixture._request("chapter-boundaries", resolved=True)
         req["conversation"] = [
             dict(role="user", content=text, message_id=f"turn-{i}") for i, text in enumerate(texts)
