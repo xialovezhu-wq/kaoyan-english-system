@@ -117,7 +117,9 @@ def inventory(repo, state, manifest):
                 j, a = pair
                 if a.get("mime_type") != "text/html":
                     continue
-                f = checked_asset(doc, a)
+                f = checked_asset(doc, a, figures_only=True)
+                if f is None:
+                    continue
                 try:
                     figures, _ = _parse_asset(f, a["sha256"])
                 except (ValueError, TypeError, AttributeError, RecursionError):
