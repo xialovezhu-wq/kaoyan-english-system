@@ -267,7 +267,21 @@ def _validate_sol_actions_v2(
             raise ValidationError(f"{context} needs target and item")
 
 
+def _require_exact_independent_tags(actions_doc: dict[str, Any]) -> None:
+    for group in ("actions", "unresolved"):
+        for action in actions_doc[group]:
+            for ref in action["_resolved_evidence"]:
+                kind = ref["binding"]["kind"]
+                if kind != "independent_correct_use":
+                    continue
+                tags = ref["value"]["metadata"]["evidence_tags"]
+                if tags != kind and not (isinstance(tags, list) and kind in tags
+                                         and all(isinstance(tag, str) for tag in tags)):
+                    raise ValidationError("independent use needs an exact tag or a list of text tags")
+
+
 def _validate_fresh_actions(actions_doc: dict[str, Any]) -> None:
+    _require_exact_independent_tags(actions_doc)
     for index, action in enumerate(actions_doc["actions"], start=1):
         if action["action_type"] != "sentence_pattern_merge":
             continue
