@@ -1,6 +1,7 @@
 """Synthetic rows for the booklet's manual audit and section transitions."""
 from copy import deepcopy
 import importlib.util
+from itertools import product
 from pathlib import Path
 import sys
 from types import SimpleNamespace
@@ -67,3 +68,65 @@ class ManualAnchorTests(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     book.apply_manual_audit(rows)
                 self.assertNotIn("manual_audit_id", target)
+
+
+def split_sample(rows):
+    rows.sort(key=lambda item: (item["pdf_page"], item["column"], item["y_ratio"]))
+    book.apply_manual_audit(rows)
+    rejected = []
+    rows, _ = book.apply_manual_rejects(rows, rejected)
+    rows = book.filter_unresolved_single_characters(rows, rejected)
+    rows = book.filter_layout_noise(rows, rejected)
+    return rows, book.detect_boundaries(rows)
+
+
+class SectionAnchorTests(unittest.TestCase):
+    def test_same_words_on_earlier_pages_preserve_ordinary_rows_and_previous_ending(self):
+        transitions = ((71, "abdomen", "ankle", "zoo", "part_1_true_exam"),
+                       (88, "abdicate", "capuchin", "zip", "part_2_zero_frequency"))
+        for (page, left, right, tail, previous), depth, copy_left, copy_right in product(
+                transitions, (1, 2), (False, True), (False, True)):
+            with self.subTest(page=page, depth=depth, left=copy_left, right=copy_right):
+                ordinary = []
+                for p in range(page - depth, page):
+                    for lane, word, repeat in (("left", left, copy_left), ("right", right, copy_right)):
+                        ordinary.append(row(p, lane, .18, "winter"))
+                        if repeat:
+                            ordinary.append(row(p, lane, .55, word))
+                kept, boundaries = split_sample(sample() + ordinary)
+                self.assertEqual([b.pdf_page for b in boundaries], [71, 88])
+                ending = next(r for r in kept if r["pdf_page"] == page and r["normalized"] == tail)
+                for item in [*ordinary, ending]:
+                    self.assertIn(item, kept)
+                    self.assertEqual(book.assign_section(item, boundaries), (previous, None))
+
+    def test_verified_row_wins_over_an_earlier_copy_on_the_same_page(self):
+        for page, word, tail in ((71, "ankle", "zoo"), (88, "capuchin", "zip")):
+            with self.subTest(page=page):
+                ordinary_tail = row(page, "right", .05, "year")
+                kept, bounds = split_sample(sample() + [row(page, "right", .02, word), ordinary_tail])
+                mark = next(b for b in bounds if b.pdf_page == page)
+                self.assertEqual(mark.evidence["columns"]["right"]["previous"], tail)
+                self.assertLess(ordinary_tail["y_ratio"], mark.split_by_column["right"])
+                self.assertIn(ordinary_tail, kept)
+
+    def test_other_page_cannot_replace_a_missing_or_uncertain_start(self):
+        rows = [r for r in sample() if r["normalized"] != "abdomen"]
+        rows.extend([row(70, "left", .55, "abdomen"), row(70, "right", .55, "ankle")])
+        with self.assertRaises(RuntimeError):
+            book.detect_boundaries(rows)
+        rows.append(row(71, "left", .36, "abdomenn"))
+        first, _ = book.detect_boundaries(rows)
+        self.assertEqual((first.pdf_page, first.status), (71, "boundary_pending_review"))
+
+    def test_title_and_footer_filters_and_uncertain_split_still_work(self):
+        extra = [row(5, "left", .05, "title"), row(5, "left", .81, "able"),
+                 row(5, "left", .92, "footer"), row(71, "right", .24, "heading")]
+        kept, _ = split_sample(sample() + extra)
+        self.assertEqual([r["raw"] for r in extra if r in kept], ["able"])
+        left = row(71, "left", .36, "abdomen")
+        for prior, expected in ((.30, "exact_anchor"), (.34, "anchor_gap_pending_review")):
+            _, status, _ = book.column_split([row(71, "left", prior, "zone"), left], "abdomen")
+            self.assertEqual(status, expected)
+        _, status, _ = book.column_split([row(71, "left", .36, "abdomenn")], "abdomen")
+        self.assertEqual(status, "anchor_gap_pending_review")

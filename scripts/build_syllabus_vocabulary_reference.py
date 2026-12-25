@@ -1091,8 +1091,26 @@ def apply_manual_rejects(
 def find_anchor(rows: Iterable[dict[str, object]], value: str) -> list[dict[str, object]]:
     exact = [row for row in rows if row["normalized"] == value]
     if exact:
+        # OCR can repeat a section's first word on the same page. Keep the
+        # reviewed occurrence first without disturbing unaudited ties.
+        exact.sort(key=lambda row: not (
+            row.get("manual_audit_id") and row.get("verification_status") == "verified_manual_visual"
+        ))
         return exact
     return [row for row in rows if similarity(str(row["normalized"]), value) >= 0.88]
+
+
+def _transition_page(spec: SectionSpec) -> int:
+    """Both visually reviewed first words must identify the same printed transition."""
+    starts = {"left": spec.left_start, "right": spec.right_start}
+    locations = [
+        (column, page)
+        for _, section, page, column, word, *_ in MANUAL_AUDIT_CASES
+        if section == spec.key and starts.get(column) == word
+    ]
+    if sorted(column for column, _ in locations) != ["left", "right"] or locations[0][1] != locations[1][1]:
+        raise RuntimeError(f"分部首词人工核验位置不一致：{spec.label}")
+    return locations[0][1]
 
 
 def filter_layout_noise(
@@ -1135,17 +1153,13 @@ def filter_layout_noise(
     # only y/z entries before the exact a-column anchors on those same pages;
     # anything else in the interstitial title band is layout OCR noise.
     for spec in SECTIONS[1:]:
-        left_anchors = [
-            row
-            for row in rows
-            if row["column"] == "left" and row["normalized"] == spec.left_start
-        ]
-        if not left_anchors:
+        page = _transition_page(spec)
+        page_rows = [row for row in rows if int(row["pdf_page"]) == page]
+        if not any(row["column"] == "left" and row["normalized"] == spec.left_start for row in page_rows):
             continue
-        page = int(left_anchors[0]["pdf_page"])
         for column, expected_start in (("left", spec.left_start), ("right", spec.right_start)):
             ordered = sorted(
-                (row for row in rows if int(row["pdf_page"]) == page and row["column"] == column),
+                (row for row in page_rows if row["column"] == column),
                 key=lambda row: float(row["y_ratio"]),
             )
             anchors = find_anchor(ordered, expected_start)
@@ -1226,20 +1240,10 @@ def column_split(
 def detect_boundaries(rows: Sequence[dict[str, object]]) -> list[Boundary]:
     boundaries: list[Boundary] = []
     for spec in SECTIONS[1:]:
-        left_candidates = [
-            row for row in rows if row["column"] == "left" and row["normalized"] == spec.left_start
-        ]
-        if not left_candidates:
-            left_candidates = [
-                row
-                for row in rows
-                if row["column"] == "left"
-                and similarity(str(row["normalized"]), spec.left_start) >= 0.88
-            ]
-        if not left_candidates:
-            raise RuntimeError(f"无法定位分部起始词：{spec.label} / {spec.left_start}")
-        page = int(left_candidates[0]["pdf_page"])
+        page = _transition_page(spec)
         page_rows = [row for row in rows if int(row["pdf_page"]) == page]
+        if not find_anchor([row for row in page_rows if row["column"] == "left"], spec.left_start):
+            raise RuntimeError(f"无法定位分部起始词：{spec.label} / {spec.left_start}")
         split_by_column: dict[str, float] = {}
         statuses: list[str] = []
         evidence: dict[str, object] = {"page": page, "columns": {}}
