@@ -333,7 +333,7 @@ def _complete_snapshot_closeout(repo_root: Path, state_dir: Path, receipt: dict[
 def verify_native_readback(repo: Path, state: Path, formal_version: str,
                            memory: dict[str, Any]) -> dict[str, Any]:
     """Reopen the same guarded point view that local English teaching uses."""
-    from .memory_query import query_memory_context
+    from .memory_query import _PageJsonCache, query_memory_context
     from .memory_store import open_memory_projection
     from .personal_summary import OBSERVATION_ORDER_AMBIGUOUS, key_hash
 
@@ -348,12 +348,15 @@ def verify_native_readback(repo: Path, state: Path, formal_version: str,
             db.close()
             raise ValidationError("native memory generation differs from current summary index")
         with closing(db):
-            for key in sorted(set(memory["affected_keys"])):
+            selected = sorted(set(memory["affected_keys"]))
+            page_cache = _PageJsonCache() if len(selected) >= 3 else None
+            for key in selected:
                 row = db.execute("SELECT summary_sha256, answer_safe FROM points WHERE point_key=?", (key,)).fetchone()
                 expected = routes.get(key_hash(key), {}).get("sha256")
                 if not row or not expected or row["summary_sha256"] != expected:
                     raise ValidationError("native memory summary identity mismatch:" + key)
-                output = query_memory_context(repo, state, keys=[key], view="teaching", max_bytes=16384)
+                output = query_memory_context(repo, state, keys=[key], view="teaching", max_bytes=16384,
+                                              _page_cache=page_cache)
                 if (output.get("generation") != generation or output.get("summary_index_sha256") != index_sha
                         or not output.get("coverage", {}).get("projection_available")):
                     raise ValidationError("native memory readback version mismatch:" + key)
