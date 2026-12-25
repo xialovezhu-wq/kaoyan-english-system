@@ -1,5 +1,5 @@
 name: Verify pinned public changes
-run-name: Synthetic verification · batch41
+run-name: Synthetic verification · batch41b
 on:
   push:
     branches: [codex/verify-synthetic-20261226]
@@ -7,7 +7,7 @@ permissions:
   contents: read
 jobs:
   verify:
-    if: github.event.before == 'b99f8d44e8d754547adca2d9fafe4024e9a550ea' && github.repository == 'xialovezhu-wq/kaoyan-english-system'
+    if: github.event.before == 'e19e987fb20d0e47d50a65d5e833bd6ce369ac65' && github.repository == 'xialovezhu-wq/kaoyan-english-system'
     strategy:
       fail-fast: false
       max-parallel: 4
@@ -39,10 +39,10 @@ jobs:
           import verify
           assert verify.PINS["union"] == "579ba589b14ccf64cef60fc9d151bb3726dc5512"
           assert len(verify.HEADS) == 40
-          delta = {"41":{"commit":"b9823a75a5f748959379c6c7d9f65866ba453df8","tree":"83a1b09ed1e3297f1fdb1904d304d66171c45dae","base":"59c1cd23edfac6d1c0fdffb03cdab7f157fe0604"}}
+          delta = {"41":{"commit":"3440e474a314851b7fc3112d10634399257d0afa","tree":"4adbff39362163e1fb7b0c529ec5f293991cbd56","base":"59c1cd23edfac6d1c0fdffb03cdab7f157fe0604"}}
           assert set(verify.HEADS).isdisjoint(delta)
           verify.HEADS.update(delta)
           verify.PINS["heads"].update(delta)
-          verify.PINS["union"] = "398a38dab90fab61654bb7781ea93fb8dafbe5cd"
+          verify.PINS["union"] = "0a8b6cb02bd60386f9835e96f3e7b48a6ba79321"
           verify.main()
           PY
