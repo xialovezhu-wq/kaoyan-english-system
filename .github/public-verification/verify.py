@@ -37,7 +37,11 @@ def verify(number):
     for field in ("commit", "base", "tree"):
         if not re.fullmatch(r"[0-9a-f]{40}", ref[field]):
             raise ValueError("Unexpected object identity")
-    expected_base = {"11": HEADS["2"]["commit"], "12": HEADS["11"]["commit"]}.get(number, BASE)
+    parents = PINS["parents"]
+    parent = parents.get(number)
+    if parent is not None and int(parent) >= int(number):
+        raise ValueError("Out of order dependency")
+    expected_base = HEADS[parent]["commit"] if parent else BASE
     commit = ref["commit"]
     if (ref["base"] != expected_base or oid(commit + "^{tree}") != ref["tree"]
             or git("merge-base", expected_base, commit).decode().strip() != expected_base):
@@ -54,6 +58,17 @@ def patch(start, end, *files):
         raise ValueError("Overlapping changes require manual review")
 
 
+def carries(number, ancestor):
+    while number:
+        if number == ancestor:
+            return True
+        parent = PINS["parents"].get(number)
+        if parent is not None and int(parent) >= int(number):
+            raise ValueError("Invalid dependency order")
+        number = parent
+    return False
+
+
 def prepare(number):
     overlays = []
     if number == "combined":
@@ -68,12 +83,12 @@ def prepare(number):
         ref = verify(number)
         source = ref["tree"]
         git("read-tree", ref["commit"])
-        if number not in ("2","11","12"):
+        if not carries(number, "2"):
             if git("diff", "--name-only", BASE, ref["commit"], "--", *FIXTURES):
                 raise ValueError("Reader overlay overlaps the tested PR")
             patch(BASE, verify("2")["commit"], *FIXTURES)
             overlays.append("reader-test-fixture-2")
-        if number not in ("11","12"):
+        if not carries(number, "11"):
             if git("ls-files", "--", RUNNER):
                 raise ValueError("Runner overlay overlaps the tested PR")
             patch(HEADS["2"]["commit"], verify("11")["commit"], RUNNER)
@@ -85,7 +100,8 @@ def prepare(number):
         meta, path = line.split(b"\t",1)
         if meta.split()[0] not in (b"100644", b"100755") or b".." in path.split(b"/") or path.startswith(b"/"):
             raise ValueError("Only regular repository files are allowed")
-    if number != "combined" and oid(tree+":"+RUNNER) != oid(HEADS["11"]["commit"]+":"+RUNNER):
+    runner = "33" if number == "combined" or carries(number, "33") else "11"
+    if oid(tree+":"+RUNNER) != oid(HEADS[runner]["commit"]+":"+RUNNER):
         raise ValueError("Unexpected runner")
     print(json.dumps(dict(case=number, source=source, tree=tree, overlays=overlays)), flush=True)
     return tree
