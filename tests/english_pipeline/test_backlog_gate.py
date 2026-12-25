@@ -262,18 +262,21 @@ class BacklogGateTests(unittest.TestCase):
             atomic_write_json(folder / f"dry-{number}.json", {"mode": "dry_run", "package_ids": []})
         return docs, folder
 
-    def _plan_cli(self, *flags, command="plan-local-intake", persist=False, error=False):
-        args = [command, "--repo-root", str(self.repo), "--state-dir", str(self.state),
+    def _plan_cli(self, *flags, command="plan-local-intake", persist=False, error=False, state=None):
+        state = self.state if state is None else state
+        args = [command, "--repo-root", str(self.repo), "--state-dir", str(state),
                 "--cutoff-date", "2026-08-27", *flags]
         if not persist:
             args.append("--no-persist")
         out, err = io.StringIO(), io.StringIO()
         opens = []
         original = Path.open
+        receipts = (state / "receipts/nightly").resolve()
 
         def record(path, *args, **kwargs):
-            if path.parent.parent == self.state / "receipts/nightly":
-                opens.append(path)
+            parent = path.parent.parent
+            if parent.name == receipts.name and parent.resolve() == receipts:
+                opens.append(receipts / path.parent.name / path.name)
             return original(path, *args, **kwargs)
 
         with patch.object(Path, "open", record), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
@@ -291,12 +294,23 @@ class BacklogGateTests(unittest.TestCase):
         docs, folder = self._preview_fixture()
         before = self._state_tree_hash()
         original, full_reads = self._plan_cli(command="plan-backlog")
-        preview, reads = self._plan_cli()
-        self.assertEqual(preview, original)
-        self.assertLess(len(reads), len(full_reads))
-        self.assertEqual(self._state_tree_hash(), before)
-        _, subset_reads = self._plan_cli("--package-id", docs[-1]["package_id"])
-        self.assertEqual(subset_reads, sorted(folder.glob("*.json")))
+        expected = sorted(folder.resolve().glob("*.json"))
+        self.assertTrue(expected)
+        self.assertEqual(set(full_reads), set(expected))
+        direct = self.state.resolve()
+        # Keep a different spelling even on machines where the temp root has no symlink.
+        alias = direct / ".." / direct.name
+        self.assertNotEqual(direct, alias)
+        self.assertTrue(direct.samefile(alias))
+        for state in (direct, alias):
+            with self.subTest(state=state):
+                preview, reads = self._plan_cli(state=state)
+                self.assertEqual(preview, original)
+                self.assertEqual(set(reads), set(expected))
+                self.assertLess(len(reads), len(full_reads))
+                self.assertEqual(self._state_tree_hash(), before)
+                _, subset_reads = self._plan_cli("--package-id", docs[-1]["package_id"], state=state)
+                self.assertEqual(subset_reads, expected)
         with patch.object(backlog, "_ReceiptPreview", side_effect=AssertionError("preview only")):
             stored, stored_reads = self._plan_cli(persist=True)
             self.assertEqual(stored["plan_id"], original["plan_id"])
@@ -315,6 +329,7 @@ class BacklogGateTests(unittest.TestCase):
         native, original_reads = self._plan_cli(command="plan-backlog")
         preview, reads = self._plan_cli()
         self.assertEqual(preview, native)
+        self.assertTrue(reads)
         self.assertLess(len(reads), len(original_reads))
 
     def test_preview_does_not_open_receipts_for_damaged_or_recovering_packages(self):
@@ -358,6 +373,7 @@ class BacklogGateTests(unittest.TestCase):
         self.assertEqual(expected["packages"][-1]["status"], "needs_user")
         preview, reduced = self._plan_cli()
         self.assertEqual(preview, expected)
+        self.assertTrue(reduced)
         self.assertLess(len(reduced), len(reads))
 
         receipt = Path(result["day_results"][0]["writer_receipt_path"])
