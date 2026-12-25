@@ -267,6 +267,26 @@ def version_readback(repo, state, pid, comparison_id=None):
                 comparisons=output, source_issues=source_issues, formal_write_count=0)
 
 
+def _draft_document_counts(rows, terms):
+    """Count each matching query term once per draft, even when a stored term repeats."""
+    if len(terms) > 2:
+        counts = dict.fromkeys(terms, 0)
+        for row in rows:
+            words = row["terms"]
+            if not isinstance(words, list):
+                break
+            try:
+                present = terms.intersection(words)
+            except TypeError:
+                break
+            for term in present:
+                counts[term] += 1
+        else:
+            return counts
+    # Short queries need no extra sets. Preserve containment and error order for nonstandard rows.
+    return {term: sum(term in row["terms"] for row in rows) for term in terms}
+
+
 def first_draft_candidates(state,generation,query):
     """Find task locators only on explicit original-draft history requests; native memory enforces scope afterwards."""
     path=state/CATALOG
@@ -283,7 +303,7 @@ def first_draft_candidates(state,generation,query):
                          (("申请",),("application",)), (("道歉",),("apology",)), (("投诉",),("complaint",))):
         if any(label in query for label in labels):terms.update(words)
     rows=catalog["members"]
-    document_counts={term:sum(term in r["terms"] for r in rows) for term in terms}
+    document_counts = _draft_document_counts(rows, terms)
     ranked=[]
     for r in rows:
         score=sum(len(term)/(1+document_counts[term]) for term in terms.intersection(r["terms"]))
