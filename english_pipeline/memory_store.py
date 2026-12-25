@@ -28,6 +28,7 @@ from .util import (atomic_write_json, atomic_write_text, canonical_bytes,
 
 PROJECTION_SCHEMA = "english_memory_projection_v1"
 RECIPE = "english-memory-evidence-v9"
+_BULK_AUDIT_MIN_POINTS = 128
 _BANK_IDS = r"\d{8}-\d{3}(?:,\s*\d{8}-\d{3})*"
 _BANK_LOCATOR = re.compile(
     rf"(?:csv[: ]\s*)?id=(?P<ids>{_BANK_IDS})"
@@ -688,8 +689,10 @@ def _remove_point(db: sqlite3.Connection, key: str) -> None:
     db.execute("DELETE FROM points WHERE point_key=?", (key,))
 
 
-def _insert_point(db: sqlite3.Connection, key: str, pointer: dict[str, Any], audit: _SourceAudit) -> None:
-    _remove_point(db, key)
+def _insert_point(db: sqlite3.Connection, key: str, pointer: dict[str, Any], audit: _SourceAudit,
+                  *, replace_existing: bool = True) -> None:
+    if replace_existing:
+        _remove_point(db, key)
     try:
         record = _read_record(audit.state / "personal-summary", pointer)
         if normalize_key(key) != key or not isinstance(record.get("episodes"), list):
@@ -861,6 +864,10 @@ def build_memory_projection(repo: Path, state: Path, *, keys: list[str] | None =
                     previous = None
             _schema(db)
             old_hashes = dict(db.execute("SELECT point_key,summary_sha256 FROM points"))
+            # Untargeted previews start empty and visit each canonical key once.
+            # A recipe mismatch can leave a loaded backup. Keep published FTS bytes stable.
+            fresh_audit = (publish is False and audit_sources is True and keys is None
+                           and not old_hashes and len(pointers) >= _BULK_AUDIT_MIN_POINTS)
             if keys is None or previous is None:
                 touched = set(pointers)
             else:
@@ -870,7 +877,7 @@ def build_memory_projection(repo: Path, state: Path, *, keys: list[str] | None =
                 _remove_point(db, key)
             for key in sorted(touched):
                 if key in pointers:
-                    _insert_point(db, key, pointers[key], audit)
+                    _insert_point(db, key, pointers[key], audit, replace_existing=not fresh_audit)
             db.execute("DELETE FROM sources WHERE source_key NOT IN (SELECT source_key FROM dependencies)")
             counts = _counts(db)
             fingerprint = {"recipe": RECIPE, "summary_index_sha256": index_sha,
