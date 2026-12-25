@@ -33,23 +33,30 @@ T3 默认沿本科原生整题／整篇入口把已获准内容交给全局浏�
 
 作文单元另保留精确课程/模块/题目身份、完整题面、原始手写稿或文本、转录中的疑义、首稿教学估分及依据、用户历次改稿和助手示范稿，明确是否得到提示。已有评分原样作为对话证据保存，本技能不重新打分。题面 question/answer_free 与范文或披露答案的讲评 explanation/protected 分开；“正式写作文”本身不触发正式入库。
 
-真实 session 从运行环境和原始日志取得，不能用上下文窗口 ID。已知完整参数直接调用 scripts/capture_current_english.py；它读取原文、计算哈希与时间、写入本机独立 package 并返回原生回执，不由模型手填 JSON 或接续令牌。
+用 `python3 scripts/capture_current_english.py` 从原会话日志按 `--start-line` 至 `--end-line`（含两端）依次封存双方原话。真实 session 取自运行环境并核对日志，不用上下文窗口 ID，不手填对话 JSON。合成演练只用隔离的 `--repo-root`、`--state-dir` 和配套的合成 `--rollout`、`--session-id`，不接真实库。无原始会话时说明所需证据，无匹配回执不报成功。
 
-已准备的文章按 source-id 与 unit-id 精确绑定，保留已知 source-hash 校验。首次导入未准备的原始资料才按需读 [来源合同](references/pipeline-handoff-contract.md)；缺少非破坏性元数据写 missing_fields，不阻止证据保存。不得为提速省略原图或校验。
+已备文章沿用 `--source-id`、`--unit-id` 和已知的 `--source-hash`。首次导入按需查[来源合同](references/pipeline-handoff-contract.md)。按 `--image-role LINE:BLOCK:ROLE`（块从 0 起）区分原文图 `source_article_image`、题图 `question_image` 和解析图 `explanation_image`。原生入口将原件字节、角色和 SHA-256 绑定到对应消息。缺原件或非必要元数据列入 `missing_fields`，保留已有证据。
 
 ## 保护与后续
 
 快速保存回执的 `memory_use` 是包外的调用证据。它只核本单元原日志中已有且完整的查询回执，缺项显示 unknown。时间预算不足时以原包和经授权的 ZIP 回执为准，继续教学。
 
-原文、题干、选项和解析按显式 source_kind、answer_exposure 分开。正文为 article，仓外普通句为 user_provided；题干/选项不转成普通正文，答案和解析用 explanation/protected。提供出版方答案资料时按需读 schema/protected_exam_analysis.md。
+显式传 `--source-kind` 与 `--answer-exposure`。正文用 article，仓外普通句用 user_provided，题干和选项保留 question、option 身份。含答案、解析或解析图时用 `explanation` 和 `protected`。保存、翻译和回看均不解锁答案，回执不复述答案。出版方答案资料按需查 schema/protected_exam_analysis.md。
 
-旧包保持原字节，后到补充只封新消息并关联原包。新单元不需要上一包成功，不读 frontier 或历史归档。相同单元相同证据返回已有包，不生成第二份学习记录。
+未弄懂也可独立快存。新单元不等上一包，不接令牌，不读 frontier 或历史归档。相同证据重试复用原包。补充只封新消息，用 `--supplement-of` 关联不可变原包。
 
-普通独立单元以 english_package_receipt_v3、created/idempotent_noop 和 segment_gate_status=ready 验收，按需给 package_path 或回执链接（详见[回执说明](references/output-template.md)）；说明这是原始证据已保存，不等于已正式编纂或已更新教学记忆。只有当前明确要求旧网页分片才加 --review-route web 并返回 ZIP。不逐文件重复读回，不手工二次打包，不刷新看板，不做整日审计。失败按明确缺项重试同一单元；ZIP 失败复用已封原包，普通教学可继续。
+核对 `english_package_receipt_v3` 的 `capture_mode=independent_unit`、`status=created` 或 `idempotent_noop`、`segment_gate_status=ready` 和消息、附件数。按[回执说明](references/output-template.md)回报单元、`package_path` 或对应回执链接及实际缺项，说明仅封存、未正式入库。只有明确要求旧网页分片才加 `--review-route web` 并返回 ZIP。失败按原边界重试，ZIP 失败复用已封原包，教学可继续。无需逐文件重复读回、手工打包、刷新看板或整日审计。
 
 formal_write_count=0、background_processing=none、model_call_count=0、mcp_call_count=0。快速保存不写 bank、学习事件、调度、个人摘要或正式题卡，也不查询、刷新或等待记忆索引、Basic Memory／QMD。已有稳定来源与单元身份随原包保存即可；不为接入记忆层新增人工标注。正式入库转 daily-intake-curation，网页返回转 web-return，当前明确要求网页分包才转 web-bundle，教学转 intensive-reading。
 
 临时包或附件绝对路径只属于证据容器，不写入正式 Obsidian 页面。正式入库后才发布展示素材与归档。摘要走后置正式发布；用户明确要求的原件复审由摘要维护入口独立处理，不属于本 Skill。保存只保留提示、确认和作答的原始顺序，不在封包时判定这些表现。
+
+## 仅在明确需要时回看或恢复
+
+以下子命令用 `python3 scripts/english_learning_pipeline.py`。两者都不触发正式入库。
+
+- **只查旧证据。** 现有资料不足且有 `raw_archive_locator` 时，按[归档回看](references/raw-archive-fallback.md)运行 `reopen-archive --package-id ID`。核 T9 卷 UUID、哨兵、定位键、安全相对路径及清单和包哈希，失败即停，不扫盘。查消息用 `--message-sequence N`（从 1 起），只返回指定的获准消息。仅点名附件时加 `--attachment-role ROLE`，只取对应元数据（`content_returned=false`），解析图、答案图仍受保护。
+- **只恢复指定的 v2 旧链。** 用户明确要求时用 `recover-segment-gate --thread-ref 原值`。对照原回执核线程、目标包和 `continuation_token` 的接续关系。空链也可能返回 `PASS`。未核实或有冲突时保留原包，报告该链待恢复，不另建包、不阻塞新单元。
 
 ## 已有机器提取稿的证据边界
 
