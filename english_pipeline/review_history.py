@@ -3,7 +3,7 @@
 from contextlib import closing
 
 from .errors import ValidationError
-from .memory_query import query_memory_context
+from .memory_query import _PageJsonCache, query_memory_context
 from .memory_store import open_memory_projection
 
 
@@ -54,10 +54,12 @@ def history_page(repo, state, *, day=None, source=None, search="", offset=0, lim
     points = {}
     withheld = 0
     incomplete = []
-    for key, episode_id in candidates[:limit]:
+    selected = candidates[:limit]
+    page_cache = _PageJsonCache() if len(selected) >= 3 else None
+    for key, episode_id in selected:
         result = query_memory_context(
             repo, state, keys=[key], ids=[episode_id] if episode_id else [],
-            view="history", source_id=source, max_bytes=16384
+            view="history", source_id=source, max_bytes=16384, _page_cache=page_cache
         )
         if result.get("generation") != version:
             raise ValidationError("the active history generation changed during the read")
