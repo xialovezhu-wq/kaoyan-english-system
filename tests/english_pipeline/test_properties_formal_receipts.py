@@ -20,8 +20,16 @@ from tests.english_pipeline import test_formal_model_review as model_fixtures
 
 
 def snapshot(root):
-    return {p.relative_to(root): (p.stat().st_ino, p.stat().st_mtime_ns, file_sha256(p))
-            for p in root.rglob("*") if p.is_file()}
+    files, pending = {}, [root]
+    while pending:
+        with os.scandir(pending.pop()) as entries:
+            for entry in entries:
+                if entry.is_dir(follow_symlinks=False):
+                    pending.append(entry.path)
+                elif entry.is_file():
+                    info = entry.stat()
+                    files[entry.path] = (info.st_ino, info.st_mtime_ns, file_sha256(Path(entry.path)))
+    return files
 
 
 def review_policy(case, enabled):
