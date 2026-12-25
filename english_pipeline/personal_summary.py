@@ -9,7 +9,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from .answer_safety import point_answer_risk
+from .answer_safety import contains_answer_signal, point_answer_risk
 from .errors import IdempotencyConflict, ValidationError
 from .util import (LOCAL_ZONE, atomic_write_bytes, atomic_write_json, canonical_bytes, captured_reference_text,
                    exclusive_lock, file_sha256, learner_message_spans, learner_quote_at, load_json, object_sha256, parse_iso_date)
@@ -354,6 +354,11 @@ def key_hash(value: str) -> str:
     return object_sha256(normalize_key(value))
 
 
+def _check_teaching_size(record):
+    if len(canonical_bytes({k: v for k, v in record.items() if k != "episodes"})) > TEACHING_OBJECT_BYTES:
+        raise ValidationError(f"point teaching metadata exceeds 12 KiB: {record['key']}; retain full observations and shorten the projection")
+
+
 def publish_personal_summaries(repo: Path, state: Path, document: dict[str, Any], *,
                                 formal_receipt: dict[str, Any] | None = None,
                                 bootstrap_existing_formal: bool = False,
@@ -554,7 +559,13 @@ def publish_personal_summaries(repo: Path, state: Path, document: dict[str, Any]
                     proof = _verified_latest_order(repo, preferred, group)
                     if proof:
                         record["latest_episode_order"] = proof
-            if record["visibility"] == "answer_free" and point_answer_risk(record):
+            retained_hint = None
+            if old and incoming_episodes and not new_ids and "latest_episode_id" not in supplied:
+                # A verified same-day ordering can narrow the current group to one turn.
+                current_ids = {preferred} if record.get("latest_episode_order") else group_ids
+                if current_ids.isdisjoint(ep["episode_id"] for ep in incoming_episodes):
+                    retained_hint = old["teaching_hint"]
+            if record["visibility"] == "answer_free" and (point_answer_risk(record) or contains_answer_signal(retained_hint)):
                 raise ValidationError("answer-free summary contains a concrete answer or answer-analysis reference; review and use protected")
             record["schema_version"] = SCHEMA
             record["publication_basis"] = ("explicit_raw_source_review:" + review.review_id if review else
@@ -563,9 +574,12 @@ def publish_personal_summaries(repo: Path, state: Path, document: dict[str, Any]
                                            else formal_receipt["receipt_id"])
             if maintenance:
                 record["maintenance_parent_sha256"] = pointer["sha256"]
+            # An older retry must still pass validation before its cue is discarded.
+            _check_teaching_size(record)
+            if retained_hint is not None:
+                record["teaching_hint"] = retained_hint
+                _check_teaching_size(record)
             data = canonical_bytes(record)
-            if len(canonical_bytes({k: v for k, v in record.items() if k != "episodes"})) > TEACHING_OBJECT_BYTES:
-                raise ValidationError(f"point teaching metadata exceeds 12 KiB: {canonical}; retain full observations and shorten the projection")
             digest = object_sha256(record)
             target = root / "objects" / f"{digest}.json"
             target.parent.mkdir(exist_ok=True)
