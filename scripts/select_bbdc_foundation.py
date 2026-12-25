@@ -488,11 +488,19 @@ def load_graph_runtime(
     review_path = "bank/review_exclusion_ledger.jsonl"
     if (root / review_path).is_file() and review_path not in {row.get("path") for row in manifest.get("inputs", [])}:
         stale_inputs.append(review_path)
-    bad_outputs = []
-    for path_text, record in manifest.get("outputs", {}).items():
-        path = root / path_text
-        if not path.is_file() or sha256(path) != record.get("sha256"):
-            bad_outputs.append(path_text)
+    expected_outputs = {path.relative_to(root).as_posix() for path in required if path.name != "manifest.json"}
+    expected_outputs.add("wiki/relationships/作文-大纲词-错词关系图谱.md")
+    outputs = manifest.get("outputs")
+    if not isinstance(outputs, dict):
+        outputs = {}
+    bad_outputs = sorted(outputs.keys() ^ expected_outputs)
+    if not bad_outputs:
+        for path_text, record in outputs.items():
+            path = root / path_text
+            if (not isinstance(record, dict) or not path.is_file()
+                    or type(record.get("bytes")) is not int or path.stat().st_size != record["bytes"]
+                    or sha256(path) != record.get("sha256")):
+                bad_outputs.append(path_text)
     node_by_id = {str(row.get("node_id")): row for row in nodes}
     structural_errors = []
     if len(node_by_id) != len(nodes):
