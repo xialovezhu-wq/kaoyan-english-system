@@ -1,6 +1,7 @@
 """Compile trusted English renderers into scope-checked in-page figure assets."""
 from __future__ import annotations
 
+from functools import lru_cache
 from html import escape
 import importlib.util
 import json
@@ -19,13 +20,26 @@ SENTENCE_PAYLOAD = re.compile(
     r'<script type="application/json" id="sentence-[0-9a-f]{12}-data">(.*?)</script>', re.S
 )
 
+_MAX_CACHED_RENDERER_BYTES = 128 * 1024
+
+
+def _compile_renderer(filename, source):
+    return compile(source, filename, "exec", dont_inherit=True)
+
+
+_cached_renderer_code = lru_cache(maxsize=1)(_compile_renderer)
+
 
 def native_renderer(repo):
     module_path = Path(__file__).resolve().parents[1] / (
         "codex-skill-sources/kaoyan-english-intensive-reading/scripts/render_sentence_diagram.py")
     spec = importlib.util.spec_from_file_location("english_article_figure", module_path)
     renderer = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(renderer)
+    # Recheck the bytes even on timestamp collisions. Only the code object is
+    # reusable. Each execution needs fresh module globals and its own repo.
+    source = module_path.read_bytes()
+    compiler = _cached_renderer_code if len(source) <= _MAX_CACHED_RENDERER_BYTES else _compile_renderer
+    exec(compiler(str(module_path), source), renderer.__dict__)
     renderer.project_root = lambda: repo
     return renderer
 
