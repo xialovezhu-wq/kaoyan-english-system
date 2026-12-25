@@ -7,6 +7,11 @@ from html.parser import HTMLParser
 from pathlib import Path
 from unittest.mock import patch
 
+if __package__:
+    from .reader_fixture import install_reader_fixture
+else:
+    from reader_fixture import install_reader_fixture
+
 
 BASE = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("diagram", BASE / "scripts/render_sentence_diagram.py")
@@ -30,6 +35,7 @@ class Tabs(HTMLParser):
 
 class QuestionDiagramTests(unittest.TestCase):
     def setUp(self):
+        self.repo = install_reader_fixture(self)
         self.sentence = {
             "sentence": "kept the room quiet.",
             "translation": "使房间保持安静。",
@@ -156,8 +162,13 @@ class QuestionDiagramTests(unittest.TestCase):
         result = {"correct_answer": "A", "source_sentences": {
             k: {"text": t, "paragraph_id": "P01"} for k,t in
             (("S01", "Birds only sing."), ("S02", "They stop at noon."), ("S03", "A further example follows."))}}
-        with patch("english_pipeline.reading_preparation.query_review", return_value=result):
+        from english_pipeline.reading_preparation import DEFAULT_OUTPUT
+
+        with patch("english_pipeline.reading_preparation.query_review", return_value=result) as query_review:
             rendered = diagram.review_fragment(data, "example")
+            query_review.assert_called_once()
+            self.assertEqual(query_review.call_args.kwargs["repo_root"], self.repo)
+            self.assertEqual(query_review.call_args.args[0], self.repo / DEFAULT_OUTPUT)
             self.assertIn('"primary_units":["S01","S02"]', rendered)
             review["evidence"][0]["focus"] = "external snippet"
             with self.assertRaisesRegex(ValueError,"one exact phrase"):
