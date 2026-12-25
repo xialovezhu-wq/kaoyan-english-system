@@ -12,7 +12,7 @@ from typing import Any
 
 from .errors import ValidationError
 from .sources import build_source_catalog, resolve_article_source, plain_practice_text
-from .util import atomic_write_json, bytes_sha256, canonical_bytes, exclusive_lock, file_sha256, load_json, object_sha256, text_sha256
+from .util import atomic_write_json, bytes_sha256, exclusive_lock, file_sha256, load_json, object_sha256, text_sha256
 
 
 SCHEMA = "english_reading_preparation_v1"
@@ -106,6 +106,18 @@ def _practice_safe_markdown(path: Path) -> tuple[list[str], list[dict[str, Any]]
     return paragraphs, questions
 
 
+def _linear_corpus_match(paths, binding, read_record):
+    matches = []
+    for path in paths:
+        record = read_record(path)
+        if (record.get("source_id") == binding["source_id"]
+                or record.get("article_path") == binding["source_article"]):
+            matches.append(record)
+    if len(matches) > 1:
+        raise ValidationError("practice-safe corpus binding is ambiguous")
+    return matches[0] if matches else None
+
+
 class _CorpusIndex:
     """One build's exact paths, parsed records, and raw-byte commitments."""
     def __init__(self, repo: Path):
@@ -146,15 +158,7 @@ class _CorpusIndex:
 
     def match(self, binding):
         if self.linear_lookup:
-            matches = []
-            for path in self.paths:
-                record = self.read_record(path)
-                if (record.get("source_id") == binding["source_id"]
-                        or record.get("article_path") == binding["source_article"]):
-                    matches.append(record)
-            if len(matches) > 1:
-                raise ValidationError("practice-safe corpus binding is ambiguous")
-            return matches[0] if matches else None
+            return _linear_corpus_match(self.paths, binding, self.read_record)
         if not self.indexed:
             for path in self.paths:
                 record = self.load(path)
@@ -189,15 +193,7 @@ def _corpus_record(repo: Path, binding: dict[str, Any], corpus_index=None) -> di
     if corpus_index is not None:
         return corpus_index.match(binding)
     candidates = sorted((repo / "raw/articles/exam-reading-corpus").glob("20??/text-*.json"))
-    matches = []
-    for path in candidates:
-        record = load_json(path)
-        if (record.get("source_id") == binding["source_id"]
-                or record.get("article_path") == binding["source_article"]):
-            matches.append(record)
-    if len(matches) > 1:
-        raise ValidationError("practice-safe corpus binding is ambiguous")
-    return matches[0] if matches else None
+    return _linear_corpus_match(candidates, binding, load_json)
 
 
 def _source_payload(repo: Path, binding: dict[str, Any], corpus_index=None) -> tuple[list[str], list[dict[str, Any]], dict[str, Any] | None]:
@@ -298,8 +294,7 @@ def expected_files(repo_root: Path, *, corpus_index=None) -> dict[str, Any]:
             protected_path = repo / source["protected_analysis_path"]
             protected_entries.append({"source_id": binding["source_id"], "reference_id": binding["reference_id"],
                                       "protected_path": source["protected_analysis_path"],
-                                      "protected_sha256": (corpus_index.watch(protected_path) if corpus_index is not None
-                                                           else file_sha256(protected_path)),
+                                      "protected_sha256": corpus_index.watch(protected_path),
                                       "visibility": "protected", "ordinary_query_eligible": False})
     index_core = {"schema_version": SCHEMA, "subject": "english", "visibility": "practice_safe",
                   "answer_exposure": "answer_free", "article_count": len(index_entries),
