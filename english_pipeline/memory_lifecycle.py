@@ -118,7 +118,7 @@ def _refresh_pending(value: dict[str, Any]) -> None:
         global_pending |= bool(row.get("unmapped_scope"))
         for key in row.get("affected_keys", []):
             entry = pending.setdefault(key, {"reason": row.get("pending_component", "personal_summary"), "receipt_ids": []})
-            entry["receipt_ids"].append(rid)
+            entry.setdefault("receipt_ids", []).append(rid)
     for tid, row in value.get("pending_publications", {}).items():
         for key in row.get("keys", []):
             entry = pending.setdefault(key, {"reason": row.get("pending_component", "memory_index"), "publication_ids": []})

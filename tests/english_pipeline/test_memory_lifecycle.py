@@ -12,6 +12,28 @@ from english_pipeline.personal_summary import SCHEMA, publish_personal_summaries
 from english_pipeline.util import atomic_write_json, file_sha256, object_sha256
 
 
+class PendingKeysTests(unittest.TestCase):
+    def test_transaction_keeps_earlier_receipts_and_publication_for_same_point(self):
+        from english_pipeline.memory_lifecycle import _refresh_pending
+
+        key = "writing:comparison"
+        lifecycle = {
+            "pending_transactions": {"new": {"affected_keys": [key], "unmapped_scope": False}},
+            "pending_receipts": {
+                "first": {"status": "pending", "affected_keys": [key], "unmapped_scope": True},
+                "done": {"status": "ready", "affected_keys": [key]},
+                "second": {"status": "pending", "affected_keys": [key]},
+            },
+            "pending_publications": {"index": {"keys": [key]}},
+        }
+        _refresh_pending(lifecycle)
+        self.assertEqual(lifecycle["pending_keys"][key], {
+            "reason": "formal_transaction", "transaction_ids": ["new"],
+            "receipt_ids": ["first", "second"], "publication_ids": ["index"],
+        })
+        self.assertTrue(lifecycle["global_pending"])
+
+
 class MemoryLifecycleTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
