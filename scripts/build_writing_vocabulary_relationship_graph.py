@@ -1372,13 +1372,21 @@ def verify_only() -> dict[str, Any]:
             raise GraphError(f"optional formal input changed: {path_text}")
     if formal_current != manifest.get("formal_zero_write_guard"):
         raise GraphError("formal zero-write guard hash mismatch")
-    for path_text, record in manifest.get("outputs", {}).items():
+    outputs = manifest.get("outputs")
+    expected = {relpath(path) for path in required if path != MANIFEST_PATH}
+    if not isinstance(outputs, dict):
+        raise GraphError("manifest outputs must be an object")
+    if outputs.keys() != expected:
+        raise GraphError(f"manifest output set mismatch: {sorted(outputs.keys() ^ expected)}")
+    for path_text, record in outputs.items():
         path = ROOT / path_text
+        if not isinstance(record, dict):
+            raise GraphError(f"invalid manifest output record: {path_text}")
         if not path.is_file():
             raise GraphError(f"manifest output missing: {path_text}")
         if sha256_file(path) != record.get("sha256"):
             raise GraphError(f"output hash mismatch: {path_text}")
-        if path.stat().st_size != record.get("bytes"):
+        if type(record.get("bytes")) is not int or path.stat().st_size != record["bytes"]:
             raise GraphError(f"output size mismatch: {path_text}")
     if manifest.get("counts") != summary:
         raise GraphError("manifest counts differ from summary")
