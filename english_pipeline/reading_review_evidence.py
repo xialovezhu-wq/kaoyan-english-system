@@ -203,8 +203,35 @@ def _fig_rows(diagram, fields, terms):
 
 def _chapter(text, uid, questions, *, inline=False):
     """Find real question/sentence headings, including ordered first-choice lists."""
-    m = re.fullmatch(r"(Q\d+)(?:-(?:STEM|[ABCD]))?", uid or "")
-    wanted = m[1] if m else uid
+    return _chapter_lookup(text, questions, inline=inline)(uid)
+
+
+def _chapter_lookup(text, questions, *, inline=False):
+    """Bind a lookup to one message and its question order."""
+    indexes = {}
+
+    def ranges(uid):
+        match = re.fullmatch(r"(Q\d+)(?:-(?:STEM|[ABCD]))?", uid or "")
+        wanted = match[1] if match else uid
+        # Only question lookups fold option labels and interpret numbered lists.
+        mode = bool(match), bool(inline and wanted)
+        if mode not in indexes:
+            heads = _chapter_heads(text, questions, question=mode[0], inline=mode[1])
+            indexes[mode] = heads, {key for _, key in heads}
+        heads, labels = indexes[mode]
+        if len(labels) < 2 or not wanted or wanted not in labels:
+            return [(0, len(text))] if text else []
+        # The common introduction gives the attempt/help conditions for all the numbered items.
+        intervals = [(0, heads[0][0])] if heads[0][0] else []
+        for i, (pos, key) in enumerate(heads):
+            if key == wanted:
+                intervals.append((pos, heads[i + 1][0] if i + 1 < len(heads) else len(text)))
+        return intervals
+
+    return ranges
+
+
+def _chapter_heads(text, questions, *, question, inline):
     heads = []
     for h in UNIT_HEADING.finditer(text):
         key = h[1].upper()
@@ -221,8 +248,8 @@ def _chapter(text, uid, questions, *, inline=False):
             else:
                 continue
             key = f"Q{num}" if "题" in key else f"S{num:02}"
-        heads.append((h.start(), key.split("-")[0] if m else key))
-    if inline and wanted:
+        heads.append((h.start(), key.split("-")[0] if question else key))
+    if inline:
         pattern = r"(?:^|(?<=[。！？；\n]))[ \t]*(第\s*\d+\s*[题句]|[SQ]\d+)(?=[\s·:：，、]|我|是|选|应|说)"
         for h in re.finditer(pattern, text, re.I):
             raw = h[1].upper()
@@ -231,10 +258,10 @@ def _chapter(text, uid, questions, *, inline=False):
                 label = f"Q{number}" if raw.endswith("题") else f"S{number:02}"
             else:
                 label = raw
-            if (m and label.startswith("Q")) or (not m and label.startswith("S")):
+            if (question and label.startswith("Q")) or (not question and label.startswith("S")):
                 heads.append((h.start(), label))
     ents = list(NUMBERED.finditer(text))
-    if m and len(ents) > 1:
+    if question and len(ents) > 1:
         nums = [int(x[1]) for x in ents]
         for ix, h in enumerate(ents):
             line = text[h.end() :].split("\n", 1)[0]
@@ -252,15 +279,7 @@ def _chapter(text, uid, questions, *, inline=False):
             else:
                 continue
             heads.append((h.start(), key))
-    heads = sorted(set(heads))
-    if len(set(k for _, k in heads)) < 2 or not any(k == wanted for _, k in heads):
-        return [(0, len(text))] if text else []
-    # The common introduction gives the attempt/help conditions for all the numbered items.
-    intervals = [(0, heads[0][0])] if heads[0][0] else []
-    for i, (pos, key) in enumerate(heads):
-        if key == wanted:
-            intervals.append((pos, heads[i + 1][0] if i + 1 < len(heads) else len(text)))
-    return intervals
+    return sorted(set(heads))
 
 
 def _split(text, start, end, limit):
