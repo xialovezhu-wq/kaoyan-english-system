@@ -33,7 +33,6 @@ class WritingZipMemberTests(unittest.TestCase):
             archive.writestr("conversations.json", data)
             for name, content in files:
                 archive.writestr(name, content)
-        return data
 
     def read(self):
         return sources.external_export(self.path, self.session)
@@ -42,12 +41,12 @@ class WritingZipMemberTests(unittest.TestCase):
         return [body for _, body, _ in self.read().messages[-1]["original_attachments"]]
 
     def test_zip_paths_and_original_member_names_survive_repeated_lookup(self):
-        ids = ["item", "two2", "dash", "host", "id42", "conversations", "item"]
-        raw = self.archive(ids, [
+        ids = ["item", "two2", "dash", "host", "id42", "notes", "item"]
+        self.archive(ids, [
             ("inner/item", b"exact"), ("two2.png", b"dot"), ("inner/dash-file", b"dash"),
             ("file-host-picture", b"prefixed"), ("inner/id42/.", b"terminal-dot"),
-            ("nested/item/", b""), ("not/itemOther", b"irrelevant")])
-        self.assertEqual(self.bodies(), [b"exact", b"dot", b"dash", b"prefixed", b"terminal-dot", raw, b"exact"])
+            ("notes.json", b"standalone"), ("nested/item/", b""), ("not/itemOther", b"irrelevant")])
+        self.assertEqual(self.bodies(), [b"exact", b"dot", b"dash", b"prefixed", b"terminal-dot", b"standalone", b"exact"])
 
     def test_duplicate_entries_and_distinct_paths_stay_ambiguous(self):
         with warnings.catch_warnings():
