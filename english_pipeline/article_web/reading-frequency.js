@@ -10,6 +10,17 @@
   const words = text => [...text.matchAll(new RegExp(wordPattern, "gu"))];
   let current = null;
   let sequence = 0;
+  if (inFigure) {
+    // A frame's message address survives navigation. Give each document a
+    // fresh starting point, keeping integer IDs and ample room to increment.
+    let seed;
+    try {
+      seed = window.crypto?.getRandomValues?.(new Uint32Array(2));
+    } catch {
+      // Some frames expose the API but reject the call. Use the same fallback as when absent.
+    }
+    sequence = seed ? (seed[0] & 0xfffff) * 2 ** 32 + seed[1] : Math.floor(Math.random() * 2 ** 52);
+  }
 
   function form(text) {
     const value = text.trim().replace(/^[("'“‘]+/u, "");
