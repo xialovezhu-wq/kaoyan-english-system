@@ -24,11 +24,17 @@ from pathlib import Path
 from typing import Any, Iterable
 
 
-ROOT = Path(__file__).resolve().parents[1]
-if str(ROOT) not in sys.path:
+# Both direct execution and custom module loaders may start outside the repository.
+if str(ROOT := Path(__file__).resolve().parents[1]) not in sys.path:
     sys.path.insert(0, str(ROOT))
-from english_pipeline.review_status import effective_mastered_norms, effective_mastered_ids, effective_review_status, load_review_status_ledger
-from english_pipeline.util import normalize_item
+from english_pipeline import constants
+from english_pipeline.review_status import (
+    effective_mastered_ids,
+    effective_mastered_norms,
+    effective_review_status,
+    load_review_status_ledger,
+)
+from english_pipeline.util import file_sha256, normalize_item
 
 WRITING_MANIFEST = ROOT / "raw/writing_reference/manifest.json"
 WRITING_CANDIDATES = ROOT / "raw/writing_reference/extracted/english_candidates.jsonl"
@@ -67,31 +73,10 @@ GRAPH_INPUTS = (
 GRAPH_OPTIONAL_INPUTS = (REVIEW_LEDGER,)
 FORMAL_ZERO_WRITE_GUARD = (MASTER_BANK, MASTERED_ITEMS, SENTENCE_PATTERNS, REVIEW_LEDGER)
 
-MASTER_FIELDS = [
-    "id",
-    "date",
-    "type",
-    "item",
-    "source_article",
-    "source_sentence",
-    "meaning",
-    "usage",
-    "writing_value",
-    "tags",
-    "review_note",
-    "appear_count",
-    "last_seen",
-]
-MASTERED_FIELDS = [
-    "item",
-    "matched_id",
-    "matched_type",
-    "mastered_date",
-    "evidence_sentence",
-    "evidence_context",
-    "proof_note",
-]
-ALLOWED_MASTER_TYPES = {"单词", "词组", "熟词僻义", "句型", "长难句", "写作表达"}
+# Keep the builder's public, mutable schema values local to this module.
+MASTER_FIELDS = constants.MASTER_HEADER.copy()
+MASTERED_FIELDS = constants.MASTERED_HEADER.copy()
+ALLOWED_MASTER_TYPES = constants.MASTER_TYPES.copy()
 APPROVED_WRITING_STATUSES = {"approved", "corrected"}
 
 # Function words produce high-volume, low-information token links.  Removing
@@ -162,6 +147,7 @@ LEXICAL_STOPWORDS = {
     "yours",
 }
 
+LOOKUP_INDEXES = ("normalized", "token", "theme", "source", "node_type", "status")
 LEXICAL_RELATIONS = {
     "WRITING_TOKEN_MATCHES_SYLLABUS",
     "LEARNER_TOKEN_MATCHES_WRITING",
@@ -183,11 +169,7 @@ def stable_hash(text: str, length: int = 16) -> str:
 
 
 def sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
+    return file_sha256(path)
 
 
 def normalize_text(value: Any) -> str:
@@ -209,15 +191,10 @@ def normalize_text(value: Any) -> str:
 def lexical_tokens(value: Any) -> list[str]:
     text = re.sub(r"\[[A-Z][A-Z0-9_]*\]", " ", str(value or ""))
     tokens = re.findall(r"[A-Za-z]+(?:[-'][A-Za-z]+)*", normalize_text(text))
-    return sorted(
-        {
-            token.strip("-'")
-            for token in tokens
-            if token.strip("-'")
-            and len(token.strip("-'")) >= 3
-            and token.strip("-'") not in LEXICAL_STOPWORDS
-        }
-    )
+    return sorted({
+        token for token in tokens
+        if len(token) >= 3 and token not in LEXICAL_STOPWORDS
+    })
 
 
 def read_json(path: Path) -> dict[str, Any]:
@@ -428,6 +405,10 @@ def add_edge(
         )
 
 
+def _candidate_refs(row: dict[str, Any]) -> list[str]:
+    return row.get("source_candidate_ids") or [row.get("source_candidate_id")]
+
+
 def build_graph() -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any], dict[str, Any]]:
     writing_manifest = read_json(WRITING_MANIFEST)
     syllabus_manifest = read_json(SYLLABUS_MANIFEST)
@@ -443,26 +424,18 @@ def build_graph() -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str,
 
     if len(writing_manifest.get("sources", [])) != 6:
         raise GraphError("writing manifest must contain exactly 6 registered sources")
-    if len(writing_candidates) != 1513:
-        raise GraphError(f"expected 1513 writing candidates, got {len(writing_candidates)}")
-    if len(topic_candidates) != 453:
-        raise GraphError(f"expected 453 topic candidates, got {len(topic_candidates)}")
-    if len(approved_patterns) != 25:
-        raise GraphError(f"expected 25 approved patterns, got {len(approved_patterns)}")
-    if len(approved_vocabulary) != 46:
-        raise GraphError(f"expected 46 approved vocabulary records, got {len(approved_vocabulary)}")
-    if len(syllabus_entries) != 5746:
-        raise GraphError(f"expected 5746 syllabus occurrences, got {len(syllabus_entries)}")
-    if len(syllabus_unique) != 5742:
-        raise GraphError(f"expected 5742 unique syllabus headwords, got {len(syllabus_unique)}")
-    pattern_ref_count = sum(
-        len(row.get("source_candidate_ids") or [row.get("source_candidate_id")])
-        for row in approved_patterns
-    )
-    vocab_ref_count = sum(
-        len(row.get("source_candidate_ids") or [row.get("source_candidate_id")])
-        for row in approved_vocabulary
-    )
+    for records, expected, label in (
+        (writing_candidates, 1513, "writing candidates"),
+        (topic_candidates, 453, "topic candidates"),
+        (approved_patterns, 25, "approved patterns"),
+        (approved_vocabulary, 46, "approved vocabulary records"),
+        (syllabus_entries, 5746, "syllabus occurrences"),
+        (syllabus_unique, 5742, "unique syllabus headwords"),
+    ):
+        if len(records) != expected:
+            raise GraphError(f"expected {expected} {label}, got {len(records)}")
+    pattern_ref_count = sum(len(_candidate_refs(row)) for row in approved_patterns)
+    vocab_ref_count = sum(len(_candidate_refs(row)) for row in approved_vocabulary)
     if pattern_ref_count != 33:
         raise GraphError(f"expected 33 approved-pattern source refs, got {pattern_ref_count}")
     if vocab_ref_count != 46:
@@ -470,6 +443,18 @@ def build_graph() -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str,
 
     nodes: dict[str, dict[str, Any]] = {}
     edges: dict[tuple[str, str, str], dict[str, Any]] = {}
+
+    def add_source_edge(node_id: str, source_id: str, ref: str, *, status: str, evidence_kind: str) -> None:
+        add_edge(
+            edges,
+            node_id,
+            source_id,
+            "DERIVED_FROM_SOURCE",
+            status=status,
+            automatic_use_allowed=False,
+            source_ref=[ref],
+            evidence_kind=evidence_kind,
+        )
 
     # Seven registered PDF reference sources: six writing sources and one
     # syllabus booklet.  Source nodes themselves are provenance, not language
@@ -516,233 +501,149 @@ def build_graph() -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str,
     # unreviewed/rejected language is never auto-usable.
     candidate_ids: set[str] = set()
     writing_lexical_text: dict[str, str] = {}
-    for row in writing_candidates:
-        node_id = row["candidate_id"]
-        candidate_ids.add(node_id)
-        status = "rejected_candidate" if row.get("review_status") == "rejected" else "unreviewed_candidate"
-        source_ref = f"{relpath(WRITING_CANDIDATES)}#L{row['_line_no']}"
-        add_node(
-            nodes,
-            {
-                "schema": "writing_vocab_relation_node_v1",
-                "node_id": node_id,
-                "node_type": "writing_english_candidate",
-                "label": row.get("verbatim", ""),
-                "normalized": normalize_text(row.get("normalized", "")),
-                "candidate_kind": row.get("candidate_kind", ""),
-                "status": status,
-                "automatic_use_allowed": False,
-                "language_status": row.get("language_status", "unreviewed"),
-                "source_id": row["source_id"],
-                "source_page": row.get("source_page"),
-                "source_line": row.get("source_line"),
-                "source_ref": [source_ref],
-            },
-        )
-        writing_lexical_text[node_id] = row.get("normalized", "")
-        add_edge(
-            edges,
-            node_id,
-            row["source_id"],
-            "DERIVED_FROM_SOURCE",
-            status="direct_source_location",
-            automatic_use_allowed=False,
-            source_ref=[source_ref],
-            evidence_kind="recorded_source_id_page_line",
-        )
-
-    for row in topic_candidates:
-        node_id = row["topic_candidate_id"]
-        candidate_ids.add(node_id)
-        status = "rejected_candidate" if row.get("review_status") == "rejected" else "unreviewed_candidate"
-        source_ref = f"{relpath(TOPIC_CANDIDATES)}#L{row['_line_no']}"
-        add_node(
-            nodes,
-            {
-                "schema": "writing_vocab_relation_node_v1",
-                "node_id": node_id,
-                "node_type": "writing_topic_candidate",
-                "label": row.get("english_candidate") or row.get("verbatim", ""),
-                "normalized": normalize_text(row.get("english_candidate", "")),
-                "bilingual_verbatim": row.get("verbatim", ""),
-                "chinese_candidate": row.get("chinese_candidate", ""),
-                "status": status,
-                "automatic_use_allowed": False,
-                "language_status": row.get("language_status", "unreviewed"),
-                "source_id": row["source_id"],
-                "source_page": row.get("source_page"),
-                "source_line": row.get("source_line"),
-                "source_ref": [source_ref],
-            },
-        )
-        writing_lexical_text[node_id] = row.get("english_candidate", "")
-        add_edge(
-            edges,
-            node_id,
-            row["source_id"],
-            "DERIVED_FROM_SOURCE",
-            status="direct_source_location",
-            automatic_use_allowed=False,
-            source_ref=[source_ref],
-            evidence_kind="recorded_source_id_page_line",
-        )
+    for records, path, kind, id_field in (
+        (writing_candidates, WRITING_CANDIDATES, "english", "candidate_id"),
+        (topic_candidates, TOPIC_CANDIDATES, "topic", "topic_candidate_id"),
+    ):
+        for row in records:
+            node_id = row[id_field]
+            candidate_ids.add(node_id)
+            rejected = row.get("review_status") == "rejected"
+            source_ref = f"{relpath(path)}#L{row['_line_no']}"
+            if kind == "english":
+                label = row.get("verbatim", "")
+                text = row.get("normalized", "")
+                details = {"candidate_kind": row.get("candidate_kind", "")}
+            else:
+                text = row.get("english_candidate", "")
+                label = text or row.get("verbatim", "")
+                details = {
+                    "bilingual_verbatim": row.get("verbatim", ""),
+                    "chinese_candidate": row.get("chinese_candidate", ""),
+                }
+            add_node(
+                nodes,
+                {
+                    "schema": "writing_vocab_relation_node_v1",
+                    "node_id": node_id,
+                    "node_type": f"writing_{kind}_candidate",
+                    "label": label,
+                    "normalized": normalize_text(text),
+                    **details,
+                    "status": "rejected_candidate" if rejected else "unreviewed_candidate",
+                    "automatic_use_allowed": False,
+                    "language_status": row.get("language_status", "unreviewed"),
+                    "source_id": row["source_id"],
+                    "source_page": row.get("source_page"),
+                    "source_line": row.get("source_line"),
+                    "source_ref": [source_ref],
+                },
+            )
+            writing_lexical_text[node_id] = text
+            add_source_edge(
+                node_id, row["source_id"], source_ref,
+                status="direct_source_location",
+                evidence_kind="recorded_source_id_page_line",
+            )
 
     approved_writing_ids: list[str] = []
-    for row in approved_patterns:
-        node_id = row["approved_id"]
-        approved_writing_ids.append(node_id)
-        status = row.get("status", "")
-        allowed = status in APPROVED_WRITING_STATUSES and row.get("language_status") == "reviewed"
-        source_ref = f"{relpath(APPROVED_PATTERNS)}#L{row['_line_no']}"
-        slots = sorted(set(re.findall(r"\[([A-Z][A-Z0-9_]*)\]", row.get("template", ""))))
-        add_node(
-            nodes,
-            {
-                "schema": "writing_vocab_relation_node_v1",
-                "node_id": node_id,
-                "node_type": "approved_writing_pattern",
-                "label": row.get("template", ""),
-                "normalized": normalize_text(row.get("template", "")),
-                "verbatim": row.get("verbatim", ""),
-                "category": row.get("category", ""),
-                "slots": slots,
-                "usage_constraints": row.get("usage_constraints", []),
-                "status": status,
-                "automatic_use_allowed": allowed,
-                "automatic_use_scope": "eligible_with_usage_constraints_and_filled_slots",
-                "source_id": row["source_id"],
-                "source_page": row.get("source_page"),
-                "source_candidate_ids": row.get("source_candidate_ids") or [row.get("source_candidate_id")],
-                "source_ref": [source_ref],
-            },
-        )
-        writing_lexical_text[node_id] = row.get("template", "")
-        category_id = add_taxonomy_node(nodes, "writing_function", row["category"], [source_ref], True)
-        add_edge(
-            edges,
-            node_id,
-            category_id,
-            "HAS_FUNCTION",
-            status="reviewed_exact_metadata",
-            automatic_use_allowed=allowed,
-            source_ref=[source_ref],
-            evidence_kind="approved_pattern_category_field",
-            automatic_use_scope="routing_only_not_naturalness",
-        )
-        for slot in slots:
-            slot_id = add_taxonomy_node(nodes, "writing_slot", slot, [source_ref], False)
-            add_edge(
-                edges,
-                node_id,
-                slot_id,
-                "USES_SLOT",
-                status="placeholder_extracted_slot_spec_missing",
-                automatic_use_allowed=False,
-                source_ref=[source_ref],
-                evidence_kind="literal_bracket_placeholder",
-                constraint_status="runtime_or_human_constraint_required",
+    for records, path, kind in (
+        (approved_patterns, APPROVED_PATTERNS, "pattern"),
+        (approved_vocabulary, APPROVED_VOCABULARY, "vocabulary"),
+    ):
+        for row in records:
+            node_id = row["approved_id"]
+            approved_writing_ids.append(node_id)
+            status = row.get("status", "")
+            allowed = status in APPROVED_WRITING_STATUSES and row.get("language_status") == "reviewed"
+            source_ref = f"{relpath(path)}#L{row['_line_no']}"
+            template = row.get("template", "")
+            if kind == "pattern":
+                text = template
+                slots = sorted(set(re.findall(r"\[([A-Z][A-Z0-9_]*)\]", template)))
+                details = {"category": row.get("category", ""), "slots": slots}
+                scope = "eligible_with_usage_constraints_and_filled_slots"
+            else:
+                text = row.get("normalized", "")
+                slots = []
+                details = {"theme": row.get("theme", ""), "form": row.get("form", "")}
+                scope = "eligible_with_usage_constraints"
+            refs = _candidate_refs(row)
+            add_node(
+                nodes,
+                {
+                    "schema": "writing_vocab_relation_node_v1",
+                    "node_id": node_id,
+                    "node_type": f"approved_writing_{kind}",
+                    "label": template,
+                    "normalized": normalize_text(text),
+                    "verbatim": row.get("verbatim", ""),
+                    **details,
+                    "usage_constraints": row.get("usage_constraints", []),
+                    "status": status,
+                    "automatic_use_allowed": allowed,
+                    "automatic_use_scope": scope,
+                    "source_id": row["source_id"],
+                    "source_page": row.get("source_page"),
+                    "source_candidate_ids": refs,
+                    "source_ref": [source_ref],
+                },
             )
-        for candidate_id in row.get("source_candidate_ids") or [row.get("source_candidate_id")]:
-            if candidate_id not in candidate_ids:
-                raise GraphError(f"approved pattern references missing candidate: {candidate_id}")
-            candidate_rejected = nodes[candidate_id]["status"] == "rejected_candidate"
-            add_edge(
-                edges,
-                node_id,
-                candidate_id,
-                "DERIVED_FROM_CANDIDATE",
-                status="corrected_from_rejected_candidate" if candidate_rejected else "manually_reviewed_provenance",
-                automatic_use_allowed=False,
-                source_ref=[source_ref],
-                evidence_kind="approved_record_source_candidate_id",
+            writing_lexical_text[node_id] = text
+            if kind == "pattern":
+                category_id = add_taxonomy_node(nodes, "writing_function", row["category"], [source_ref], True)
+                routes = [(category_id, "HAS_FUNCTION", "approved_pattern_category_field")]
+            else:
+                theme_id = add_taxonomy_node(nodes, "theme", row["theme"], [source_ref], True)
+                form_id = add_taxonomy_node(nodes, "writing_form", row["form"], [source_ref], True)
+                routes = [
+                    (theme_id, "HAS_THEME", "approved_vocabulary_theme_field"),
+                    (form_id, "HAS_FORM", "approved_vocabulary_form_field"),
+                ]
+            for target, relation, evidence in routes:
+                add_edge(
+                    edges,
+                    node_id,
+                    target,
+                    relation,
+                    status="reviewed_exact_metadata",
+                    automatic_use_allowed=allowed,
+                    source_ref=[source_ref],
+                    evidence_kind=evidence,
+                    automatic_use_scope="routing_only_not_naturalness",
+                )
+            for slot in slots:
+                slot_id = add_taxonomy_node(nodes, "writing_slot", slot, [source_ref], False)
+                add_edge(
+                    edges,
+                    node_id,
+                    slot_id,
+                    "USES_SLOT",
+                    status="placeholder_extracted_slot_spec_missing",
+                    automatic_use_allowed=False,
+                    source_ref=[source_ref],
+                    evidence_kind="literal_bracket_placeholder",
+                    constraint_status="runtime_or_human_constraint_required",
+                )
+            for candidate_id in refs:
+                if candidate_id not in candidate_ids:
+                    raise GraphError(f"approved {kind} references missing candidate: {candidate_id}")
+                candidate_rejected = nodes[candidate_id]["status"] == "rejected_candidate"
+                add_edge(
+                    edges,
+                    node_id,
+                    candidate_id,
+                    "DERIVED_FROM_CANDIDATE",
+                    status="corrected_from_rejected_candidate" if candidate_rejected else "manually_reviewed_provenance",
+                    automatic_use_allowed=False,
+                    source_ref=[source_ref],
+                    evidence_kind="approved_record_source_candidate_id",
+                )
+            add_source_edge(
+                node_id, row["source_id"], source_ref,
+                status="manually_reviewed_provenance",
+                evidence_kind="approved_record_source_id_page",
             )
-        add_edge(
-            edges,
-            node_id,
-            row["source_id"],
-            "DERIVED_FROM_SOURCE",
-            status="manually_reviewed_provenance",
-            automatic_use_allowed=False,
-            source_ref=[source_ref],
-            evidence_kind="approved_record_source_id_page",
-        )
-
-    for row in approved_vocabulary:
-        node_id = row["approved_id"]
-        approved_writing_ids.append(node_id)
-        status = row.get("status", "")
-        allowed = status in APPROVED_WRITING_STATUSES and row.get("language_status") == "reviewed"
-        source_ref = f"{relpath(APPROVED_VOCABULARY)}#L{row['_line_no']}"
-        add_node(
-            nodes,
-            {
-                "schema": "writing_vocab_relation_node_v1",
-                "node_id": node_id,
-                "node_type": "approved_writing_vocabulary",
-                "label": row.get("template", ""),
-                "normalized": normalize_text(row.get("normalized", "")),
-                "verbatim": row.get("verbatim", ""),
-                "theme": row.get("theme", ""),
-                "form": row.get("form", ""),
-                "usage_constraints": row.get("usage_constraints", []),
-                "status": status,
-                "automatic_use_allowed": allowed,
-                "automatic_use_scope": "eligible_with_usage_constraints",
-                "source_id": row["source_id"],
-                "source_page": row.get("source_page"),
-                "source_candidate_ids": row.get("source_candidate_ids") or [row.get("source_candidate_id")],
-                "source_ref": [source_ref],
-            },
-        )
-        writing_lexical_text[node_id] = row.get("normalized", "")
-        theme_id = add_taxonomy_node(nodes, "theme", row["theme"], [source_ref], True)
-        form_id = add_taxonomy_node(nodes, "writing_form", row["form"], [source_ref], True)
-        add_edge(
-            edges,
-            node_id,
-            theme_id,
-            "HAS_THEME",
-            status="reviewed_exact_metadata",
-            automatic_use_allowed=allowed,
-            source_ref=[source_ref],
-            evidence_kind="approved_vocabulary_theme_field",
-            automatic_use_scope="routing_only_not_naturalness",
-        )
-        add_edge(
-            edges,
-            node_id,
-            form_id,
-            "HAS_FORM",
-            status="reviewed_exact_metadata",
-            automatic_use_allowed=allowed,
-            source_ref=[source_ref],
-            evidence_kind="approved_vocabulary_form_field",
-            automatic_use_scope="routing_only_not_naturalness",
-        )
-        for candidate_id in row.get("source_candidate_ids") or [row.get("source_candidate_id")]:
-            if candidate_id not in candidate_ids:
-                raise GraphError(f"approved vocabulary references missing candidate: {candidate_id}")
-            candidate_rejected = nodes[candidate_id]["status"] == "rejected_candidate"
-            add_edge(
-                edges,
-                node_id,
-                candidate_id,
-                "DERIVED_FROM_CANDIDATE",
-                status="corrected_from_rejected_candidate" if candidate_rejected else "manually_reviewed_provenance",
-                automatic_use_allowed=False,
-                source_ref=[source_ref],
-                evidence_kind="approved_record_source_candidate_id",
-            )
-        add_edge(
-            edges,
-            node_id,
-            row["source_id"],
-            "DERIVED_FROM_SOURCE",
-            status="manually_reviewed_provenance",
-            automatic_use_allowed=False,
-            source_ref=[source_ref],
-            evidence_kind="approved_record_source_id_page",
-        )
 
     # One node per normalized syllabus headword.  Only manually verified
     # statuses can be auto-used; OCR consensus is still a locator, not proof.
@@ -756,6 +657,7 @@ def build_graph() -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str,
         if canonical is None:
             raise GraphError(f"syllabus unique row references missing entry: {node_id}")
         source_ref = f"{relpath(SYLLABUS_UNIQUE)}#L{row['_line_no']}"
+        normalized = normalize_text(row["normalized"])
         add_node(
             nodes,
             {
@@ -763,7 +665,7 @@ def build_graph() -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str,
                 "node_id": node_id,
                 "node_type": "syllabus_headword",
                 "label": row["normalized"],
-                "normalized": normalize_text(row["normalized"]),
+                "normalized": normalized,
                 "status": status,
                 "automatic_use_allowed": allowed,
                 "automatic_use_scope": "eligible_as_syllabus_foundation" if allowed else "locator_only",
@@ -777,19 +679,13 @@ def build_graph() -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str,
                 "source_ref": [source_ref, f"{relpath(SYLLABUS_ENTRIES)}#{node_id}"],
             },
         )
-        normalized = normalize_text(row["normalized"])
         if re.fullmatch(r"[a-z]+(?:[-'][a-z]+)*", normalized):
             if normalized in syllabus_token_index:
                 raise GraphError(f"duplicate unique syllabus token: {normalized}")
             syllabus_token_index[normalized] = node_id
-        add_edge(
-            edges,
-            node_id,
-            syllabus_source_id,
-            "DERIVED_FROM_SOURCE",
+        add_source_edge(
+            node_id, syllabus_source_id, source_ref,
             status="headword_occurrence_provenance",
-            automatic_use_allowed=False,
-            source_ref=[source_ref],
             evidence_kind="canonical_entry_and_occurrence_list",
         )
 
@@ -908,10 +804,8 @@ def build_graph() -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str,
     # 写作模板 and not marked low-reuse are eligible.  Generic lexical overlap
     # is not enough: links to learner items require an exact authored entry in
     # the card's 相关词汇/搭配 field.
-    sp_ids: list[str] = []
     for card in sp_cards:
         node_id = card["sp_id"]
-        sp_ids.append(node_id)
         allowed = "写作模板" in card["scenes"] and not card["reuse"].startswith("低")
         source_ref = f"{relpath(SENTENCE_PATTERNS)}#{node_id}"
         add_node(
@@ -963,22 +857,30 @@ def build_graph() -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str,
 
     # Exact token graph.  These links only prove spelling identity, never
     # meaning, theme, collocational naturalness, or permission to combine.
+    def add_lexical_edge(start: str, end: str, relation: str, tokens: list[str]) -> None:
+        exact_string = relation == "LEARNER_EXACT_MATCHES_WRITING"
+        add_edge(
+            edges,
+            start,
+            end,
+            relation,
+            status="lexical_candidate",
+            automatic_use_allowed=False,
+            source_ref=[*nodes[start]["source_ref"], *nodes[end]["source_ref"]],
+            evidence_kind="exact_normalized_string_identity" if exact_string else "exact_normalized_token_identity",
+            matched_tokens=tokens,
+            assertion_boundary=(
+                "not_semantic_not_user_unknown_not_naturalness"
+                if relation == "LEARNER_TOKEN_MATCHES_SYLLABUS"
+                else "not_semantic_not_collocational_not_naturalness"
+            ),
+        )
+
     for writing_id, lexical_text in writing_lexical_text.items():
         for token in lexical_tokens(lexical_text):
             syllabus_id = syllabus_token_index.get(token)
             if syllabus_id:
-                add_edge(
-                    edges,
-                    writing_id,
-                    syllabus_id,
-                    "WRITING_TOKEN_MATCHES_SYLLABUS",
-                    status="lexical_candidate",
-                    automatic_use_allowed=False,
-                    source_ref=[*nodes[writing_id]["source_ref"], *nodes[syllabus_id]["source_ref"]],
-                    evidence_kind="exact_normalized_token_identity",
-                    matched_tokens=[token],
-                    assertion_boundary="not_semantic_not_collocational_not_naturalness",
-                )
+                add_lexical_edge(writing_id, syllabus_id, "WRITING_TOKEN_MATCHES_SYLLABUS", [token])
 
     reviewed_token_index: dict[str, list[str]] = defaultdict(list)
     reviewed_normalized_index: dict[str, list[str]] = defaultdict(list)
@@ -991,46 +893,13 @@ def build_graph() -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str,
         learner_node = nodes[learner_id]
         normalized = learner_node["normalized"]
         for writing_id in reviewed_normalized_index.get(normalized, []):
-            add_edge(
-                edges,
-                learner_id,
-                writing_id,
-                "LEARNER_EXACT_MATCHES_WRITING",
-                status="lexical_candidate",
-                automatic_use_allowed=False,
-                source_ref=[*learner_node["source_ref"], *nodes[writing_id]["source_ref"]],
-                evidence_kind="exact_normalized_string_identity",
-                matched_tokens=lexical_tokens(normalized),
-                assertion_boundary="not_semantic_not_collocational_not_naturalness",
-            )
+            add_lexical_edge(learner_id, writing_id, "LEARNER_EXACT_MATCHES_WRITING", lexical_tokens(normalized))
         for token in lexical_tokens(learner_node["label"]):
             syllabus_id = syllabus_token_index.get(token)
             if syllabus_id:
-                add_edge(
-                    edges,
-                    learner_id,
-                    syllabus_id,
-                    "LEARNER_TOKEN_MATCHES_SYLLABUS",
-                    status="lexical_candidate",
-                    automatic_use_allowed=False,
-                    source_ref=[*learner_node["source_ref"], *nodes[syllabus_id]["source_ref"]],
-                    evidence_kind="exact_normalized_token_identity",
-                    matched_tokens=[token],
-                    assertion_boundary="not_semantic_not_user_unknown_not_naturalness",
-                )
+                add_lexical_edge(learner_id, syllabus_id, "LEARNER_TOKEN_MATCHES_SYLLABUS", [token])
             for writing_id in reviewed_token_index.get(token, []):
-                add_edge(
-                    edges,
-                    learner_id,
-                    writing_id,
-                    "LEARNER_TOKEN_MATCHES_WRITING",
-                    status="lexical_candidate",
-                    automatic_use_allowed=False,
-                    source_ref=[*learner_node["source_ref"], *nodes[writing_id]["source_ref"]],
-                    evidence_kind="exact_normalized_token_identity",
-                    matched_tokens=[token],
-                    assertion_boundary="not_semantic_not_collocational_not_naturalness",
-                )
+                add_lexical_edge(learner_id, writing_id, "LEARNER_TOKEN_MATCHES_WRITING", [token])
 
     sorted_nodes = sorted(nodes.values(), key=lambda row: (row["node_type"], row["node_id"]))
     sorted_edges = sorted(
@@ -1039,12 +908,7 @@ def build_graph() -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str,
     )
 
     lookup_maps: dict[str, dict[str, set[str]]] = {
-        "normalized": defaultdict(set),
-        "token": defaultdict(set),
-        "theme": defaultdict(set),
-        "source": defaultdict(set),
-        "node_type": defaultdict(set),
-        "status": defaultdict(set),
+        name: defaultdict(set) for name in LOOKUP_INDEXES
     }
     for node in sorted_nodes:
         node_id = node["node_id"]
@@ -1178,25 +1042,21 @@ def validate_graph(
         failures.append("summary node_count mismatch")
     if summary.get("edge_count") != len(edges):
         failures.append("summary edge_count mismatch")
-    if summary.get("reference_source_count") != 7:
-        failures.append("reference source count is not 7")
-    if summary.get("approved_pattern_count") != 25:
-        failures.append("approved pattern count is not 25")
-    if summary.get("approved_vocabulary_count") != 46:
-        failures.append("approved vocabulary count is not 46")
-    if summary.get("writing_candidate_count") != 1513:
-        failures.append("writing candidate count is not 1513")
-    if summary.get("topic_candidate_count") != 453:
-        failures.append("topic candidate count is not 453")
-    if summary.get("syllabus_unique_count") != 5742:
-        failures.append("syllabus unique count is not 5742")
-    if summary.get("approved_pattern_source_ref_count") != 33:
-        failures.append("approved pattern source ref count is not 33")
-    if summary.get("approved_vocabulary_source_ref_count") != 46:
-        failures.append("approved vocabulary source ref count is not 46")
+    for field, label, expected in (
+        ("reference_source_count", "reference source", 7),
+        ("approved_pattern_count", "approved pattern", 25),
+        ("approved_vocabulary_count", "approved vocabulary", 46),
+        ("writing_candidate_count", "writing candidate", 1513),
+        ("topic_candidate_count", "topic candidate", 453),
+        ("syllabus_unique_count", "syllabus unique", 5742),
+        ("approved_pattern_source_ref_count", "approved pattern source ref", 33),
+        ("approved_vocabulary_source_ref_count", "approved vocabulary source ref", 46),
+    ):
+        if summary.get(field) != expected:
+            failures.append(f"{label} count is not {expected}")
 
     indexes = lookup.get("indexes", {})
-    for required_index in ("normalized", "token", "theme", "source", "node_type", "status"):
+    for required_index in LOOKUP_INDEXES:
         mapping = indexes.get(required_index)
         if not isinstance(mapping, dict):
             failures.append(f"lookup index missing: {required_index}")
