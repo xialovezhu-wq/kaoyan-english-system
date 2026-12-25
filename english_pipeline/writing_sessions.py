@@ -482,8 +482,12 @@ def checkpoint(repo,state,tr,*,stage=None,message_id=None,candidates=(),closing=
                         cap=next(c for c in b["captures"] if c["package_id"]==ref["package_id"])
                         cap.setdefault("verified_embedded_aliases",{})[mid]={"original_gaps":cap["gaps"].pop(mid),"sha256s":hashes}
                         continue
-                intent=dict(attempt=u["attempt_id"],day=study_day(row),ids=[mid],digests={mid:digest_message(row)},parents=[ref["package_id"]])
-                if ref.get("version"):intent["versions"]={mid:ref["version"]}
+                # A later export can report a newer host timestamp for the same sealed version.
+                version=ref.get("version",{})
+                at=version.get("source_updated_at") or row["created_at"]
+                intent=dict(attempt=u["attempt_id"],day=study_day({"created_at":at}),ids=[mid],
+                            digests={mid:digest_message(row)},parents=[ref["package_id"]])
+                if version:intent["versions"]={mid:version}
                 intent["key"]="EN-WRREPAIR-"+object_sha256([tr.key,intent])[:30].upper()
                 b["intent"]=intent;persist(folder,b);seal(repo,state,tr,folder,b,intent,rows)
             saved=evidence_index(b)
