@@ -4,6 +4,12 @@ import tempfile
 import unittest
 from pathlib import Path
 
+if __package__:
+    from .reader_fixture import install_reader_fixture
+else:
+    from reader_fixture import install_reader_fixture
+
+
 BASE = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location('diagram', BASE / 'scripts/render_sentence_diagram.py')
 diagram = importlib.util.module_from_spec(spec)
@@ -12,6 +18,7 @@ spec.loader.exec_module(diagram)
 
 class CompactDiagramTests(unittest.TestCase):
     def setUp(self):
+        self.repo = install_reader_fixture(self)
         self.data = {'sentence': 'The report challenged the assumption.',
                      'translation': '那份报告质疑了这一假设。',
                      'rows': [[{'id': 's', 'text': 'The report', 'translation': '那份报告', 'role': '主语'},
