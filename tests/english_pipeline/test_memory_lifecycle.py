@@ -361,8 +361,8 @@ class MemoryLifecycleTests(unittest.TestCase):
         from english_pipeline.sentence_support import preflight_sentence_support
         from english_pipeline.util import utc_now
         fixture = DirectConversationPackageTests()
-        fixture.setUp()
         self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
         self.addCleanup(fixture.tearDown)
         source = fixture.repo / "articles/learner.json"
         atomic_write_json(source, {"messages": [{"role": "user", "content": "open to dispute 的意思还不确定。"}]})
