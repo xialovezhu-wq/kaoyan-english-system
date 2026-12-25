@@ -447,3 +447,35 @@ def serialize_review_status_ledger(records: Iterable[Mapping[str, Any]]) -> byte
         )
         + "\n"
     ).encode("utf-8")
+
+
+def review_window(days: int | None) -> tuple[str, bool, str]:
+    if days is None:
+        return "invalid-date", False, "needs-date-fix"
+    if days < 0:
+        return "future-date", False, "needs-date-fix"
+    if days == 0:
+        return "recent-today", False, "recent-repeat"
+    if days == 1:
+        return "D1", True, "due"
+    if 2 <= days <= 4:
+        return "D3", True, "due"
+    if days == 5:
+        return "between-D3-D7", False, "between-window"
+    if 6 <= days <= 8:
+        return "D7", True, "due"
+    if 9 <= days <= 12:
+        return "between-D7-D15", False, "between-window"
+    if 13 <= days <= 17:
+        return "D15", True, "due"
+    if 18 <= days <= 25:
+        return "between-D15-D30", False, "between-window"
+    if 26 <= days <= 34:
+        return "D30", True, "due"
+    if 35 <= days <= 51:
+        return "between-D30-D60", False, "between-window"
+    if 52 <= days <= 68:
+        return "D60", True, "due"
+    if 69 <= days <= 79:
+        return "between-D60-D90", False, "between-window"
+    return "D90+", True, "due"

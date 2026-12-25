@@ -12,53 +12,32 @@ from __future__ import annotations
 
 import argparse
 import csv
-import hashlib
 import json
 import re
 import sys
 from collections import defaultdict
 from datetime import date, datetime
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from english_pipeline import constants as _constants
 from english_pipeline.review_status import (
     effective_mastered_norms,
     effective_mastered_ids,
     effective_review_status,
     load_review_status_ledger,
+    review_window as _review_window,
 )
+from english_pipeline.util import file_sha256 as _file_sha256
 
 
-MASTER_HEADER = [
-    "id",
-    "date",
-    "type",
-    "item",
-    "source_article",
-    "source_sentence",
-    "meaning",
-    "usage",
-    "writing_value",
-    "tags",
-    "review_note",
-    "appear_count",
-    "last_seen",
-]
-
-MASTERED_HEADER = [
-    "item",
-    "matched_id",
-    "matched_type",
-    "mastered_date",
-    "evidence_sentence",
-    "evidence_context",
-    "proof_note",
-]
+MASTER_HEADER = _constants.MASTER_HEADER.copy()
+MASTERED_HEADER = _constants.MASTERED_HEADER.copy()
 
 ALLOWED_USER_EVIDENCE = {"", "unknown", "mistranslated", "missed", "candidate"}
 ALLOWED_MODES = {"argumentative", "picture", "chart", "letter", "notice"}
@@ -130,35 +109,7 @@ def parse_date(value: str) -> date | None:
 
 
 def due_bucket(days: int | None) -> tuple[str, bool, str]:
-    if days is None:
-        return "invalid-date", False, "needs-date-fix"
-    if days < 0:
-        return "future-date", False, "needs-date-fix"
-    if days == 0:
-        return "recent-today", False, "recent-repeat"
-    if days == 1:
-        return "D1", True, "due"
-    if 2 <= days <= 4:
-        return "D3", True, "due"
-    if days == 5:
-        return "between-D3-D7", False, "between-window"
-    if 6 <= days <= 8:
-        return "D7", True, "due"
-    if 9 <= days <= 12:
-        return "between-D7-D15", False, "between-window"
-    if 13 <= days <= 17:
-        return "D15", True, "due"
-    if 18 <= days <= 25:
-        return "between-D15-D30", False, "between-window"
-    if 26 <= days <= 34:
-        return "D30", True, "due"
-    if 35 <= days <= 51:
-        return "between-D30-D60", False, "between-window"
-    if 52 <= days <= 68:
-        return "D60", True, "due"
-    if 69 <= days <= 79:
-        return "between-D60-D90", False, "between-window"
-    return "D90+", True, "due"
+    return _review_window(days)
 
 
 def load_jsonl(path: Path) -> list[dict[str, Any]]:
@@ -184,11 +135,7 @@ def load_csv(path: Path, expected: list[str]) -> list[dict[str, str]]:
 
 
 def sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
+    return _file_sha256(path)
 
 
 def word_tokens(value: str) -> list[str]:
@@ -222,6 +169,13 @@ def learner_evidence(row: dict[str, str]) -> tuple[str, int]:
     if any(label in joined for label in ("题目定位", "题干选项", "选项", "定位句")):
         return "question_location_evidence", 3
     return "due_old_word", 4
+
+
+def _ranked_candidates(candidates: list[dict[str, Any]], limit: int) -> list[dict[str, Any]]:
+    selected = sorted(candidates, key=lambda row: row["_sort"])[:limit]
+    for row in selected:
+        row.pop("_sort", None)
+    return selected
 
 
 def select_old_words(
@@ -287,10 +241,7 @@ def select_old_words(
             }
         )
 
-    selected = sorted(candidates, key=lambda row: row["_sort"])[:limit]
-    for row in selected:
-        row.pop("_sort", None)
-    return selected
+    return _ranked_candidates(candidates, limit)
 
 
 def select_patterns(patterns: list[dict[str, Any]], mode: str, pos: str, limit: int) -> list[dict[str, Any]]:
@@ -351,10 +302,7 @@ def select_writing_vocab(
                 "_sort": rank,
             }
         )
-    selected = sorted(candidates, key=lambda row: row["_sort"])[:limit]
-    for row in selected:
-        row.pop("_sort", None)
-    return selected
+    return _ranked_candidates(candidates, limit)
 
 
 def syllabus_indexes(
@@ -487,10 +435,7 @@ def select_sp(cards: list[dict[str, Any]], target_norm: str, old_words: list[dic
                 ),
             }
         )
-    selected = sorted(candidates, key=lambda row: row["_sort"])[:limit]
-    for row in selected:
-        row.pop("_sort", None)
-    return selected
+    return _ranked_candidates(candidates, limit)
 
 
 def load_graph_runtime(
@@ -695,7 +640,6 @@ def build_packet(args: argparse.Namespace) -> dict[str, Any]:
 
     master_rows = load_csv(paths["master"], MASTER_HEADER)
     mastered_rows = load_csv(paths["mastered"], MASTERED_HEADER)
-    mastered_norms = {norm(row.get("item", "")) for row in mastered_rows if norm(row.get("item", ""))}
     review_records = load_review_status_ledger(paths["review_status"])
     review_status = effective_review_status(review_records)
     mastered_norms = effective_mastered_norms(mastered_rows, review_records)

@@ -19,31 +19,18 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from english_pipeline import constants as _constants
 from english_pipeline.review_status import (
     effective_mastered_norms,
     effective_mastered_ids,
     effective_review_status,
     load_review_status_ledger,
+    review_window as _review_window,
 )
 
 
-MASTER_HEADER = [
-    "id",
-    "date",
-    "type",
-    "item",
-    "source_article",
-    "source_sentence",
-    "meaning",
-    "usage",
-    "writing_value",
-    "tags",
-    "review_note",
-    "appear_count",
-    "last_seen",
-]
-
-ALLOWED_TYPES = {"单词", "词组", "熟词僻义", "句型", "长难句", "写作表达"}
+MASTER_HEADER = _constants.MASTER_HEADER.copy()
+ALLOWED_TYPES = _constants.MASTER_TYPES.copy()
 OLD_WORD_TYPES = {"单词", "词组", "熟词僻义", "句型", "写作表达"}
 
 
@@ -62,35 +49,7 @@ def parse_ymd(value: str) -> date | None:
 
 
 def bucket_for(days: int | None) -> tuple[str, bool, str]:
-    if days is None:
-        return "invalid-date", False, "needs-date-fix"
-    if days < 0:
-        return "future-date", False, "needs-date-fix"
-    if days == 0:
-        return "recent-today", False, "recent-repeat"
-    if days == 1:
-        return "D1", True, "due"
-    if 2 <= days <= 4:
-        return "D3", True, "due"
-    if days == 5:
-        return "between-D3-D7", False, "between-window"
-    if 6 <= days <= 8:
-        return "D7", True, "due"
-    if 9 <= days <= 12:
-        return "between-D7-D15", False, "between-window"
-    if 13 <= days <= 17:
-        return "D15", True, "due"
-    if 18 <= days <= 25:
-        return "between-D15-D30", False, "between-window"
-    if 26 <= days <= 34:
-        return "D30", True, "due"
-    if 35 <= days <= 51:
-        return "between-D30-D60", False, "between-window"
-    if 52 <= days <= 68:
-        return "D60", True, "due"
-    if 69 <= days <= 79:
-        return "between-D60-D90", False, "between-window"
-    return "D90+", True, "due"
+    return _review_window(days)
 
 
 def read_csv_dict(path: Path) -> tuple[list[str], list[dict[str, str]], list[tuple[int, int]]]:
@@ -130,6 +89,12 @@ def write_csv(path: Path, fieldnames: list[str], rows: list[dict[str, object]]) 
             writer.writerow({key: row.get(key, "") for key in fieldnames})
 
 
+def _review_age(row: dict[str, object]) -> int:
+    """Rank missing and future dates after every nonnegative age."""
+    days = row["days_since_seen"]
+    return days if isinstance(days, int) and days >= 0 else -1
+
+
 def build(root: Path, today: date) -> dict[str, object]:
     master_path = root / "bank" / "master_bank.csv"
     mastered_path = root / "bank" / "mastered_items.csv"
@@ -140,8 +105,7 @@ def build(root: Path, today: date) -> dict[str, object]:
     if header != MASTER_HEADER:
         raise SystemExit(f"master_bank.csv header mismatch: {header!r}")
 
-    mastered_header, mastered_rows, mastered_bad = read_csv_dict(mastered_path)
-    mastered_norms = {norm_item(row.get("item", "")) for row in mastered_rows if norm_item(row.get("item", ""))}
+    _, mastered_rows, mastered_bad = read_csv_dict(mastered_path)
     review_records = load_review_status_ledger(review_status_path)
     review_status = effective_review_status(review_records)
     mastered_norms = effective_mastered_norms(mastered_rows, review_records)
@@ -215,38 +179,21 @@ def build(root: Path, today: date) -> dict[str, object]:
 
     active_items = []
     for item_norm, rows in by_norm.items():
-        rows_sorted = sorted(
-            rows,
-            key=lambda r: (
-                r["active_status"] != "active",
-                -(int(r["days_since_seen"]) if str(r["days_since_seen"]).isdigit() else -1),
-            ),
-        )
         active_rows = [row for row in rows if row["active_status"] == "active"]
-        if not active_rows:
-            rows_for_item = rows
-            active_status = "mastered_excluded"
-        else:
-            rows_for_item = active_rows
-            active_status = "active"
+        rows_for_item = active_rows or rows
+        active_status = "active" if active_rows else "mastered_excluded"
 
-        latest_basis = max(
-            (parse_ymd(str(row.get("basis_date", ""))) for row in rows_for_item if row.get("basis_date")),
-            default=None,
-        )
-        days_values = [
-            int(row["days_since_seen"])
-            for row in rows_for_item
-            if str(row.get("days_since_seen", "")).isdigit()
-        ]
-        days = min(days_values) if days_values else None
+        # ISO dates sort chronologically. Future dates remain visible but do not set review age.
+        latest_basis = max(row["basis_date"] for row in rows_for_item)
+        ages = map(_review_age, rows_for_item)
+        days = min((age for age in ages if age >= 0), default=None)
         bucket, is_due, policy = bucket_for(days)
         representative = sorted(
             rows_for_item,
             key=lambda row: (
                 row.get("type") not in OLD_WORD_TYPES,
                 0 if row.get("is_due_today") == "yes" else 1,
-                -(int(row["days_since_seen"]) if str(row["days_since_seen"]).isdigit() else -1),
+                -_review_age(row),
             ),
         )[0]
         all_ids = [str(row.get("id", "")) for row in rows_for_item if row.get("id")]
@@ -266,7 +213,7 @@ def build(root: Path, today: date) -> dict[str, object]:
                 "writing_value": merge_text([str(row.get("writing_value", "")) for row in rows_for_item]),
                 "tags": "|".join(all_tags),
                 "source_article": merge_text([str(row.get("source_article", "")) for row in rows_for_item], limit=2),
-                "latest_basis_date": latest_basis.isoformat() if latest_basis else "",
+                "latest_basis_date": latest_basis,
                 "days_since_seen": "" if days is None else days,
                 "due_bucket": bucket,
                 "is_due_today": "yes" if is_due else "no",
@@ -281,35 +228,23 @@ def build(root: Path, today: date) -> dict[str, object]:
         )
 
     active_only = [row for row in active_items if row["active_status"] == "active"]
-    active_due = [row for row in active_only if row["is_due_today"] == "yes"]
-    oldest_sorted = sorted(
-        active_only,
-        key=lambda row: int(row["days_since_seen"]) if str(row.get("days_since_seen", "")).isdigit() else -1,
-        reverse=True,
-    )
+    oldest_sorted = sorted(active_only, key=_review_age, reverse=True)
     for rank, row in enumerate(oldest_sorted, start=1):
         row["oldest_fallback_rank"] = rank
     for row in active_items:
         row.setdefault("oldest_fallback_rank", "")
 
-    row_index = sorted(
-        row_index,
-        key=lambda row: (
+    def csv_order(row: dict[str, object]):
+        return (
             row["active_status"] != "active",
             row["is_due_today"] != "yes",
-            -(int(row["days_since_seen"]) if str(row["days_since_seen"]).isdigit() else -1),
+            -_review_age(row),
             row["item_norm"],
-        ),
-    )
-    active_items = sorted(
-        active_items,
-        key=lambda row: (
-            row["active_status"] != "active",
-            row["is_due_today"] != "yes",
-            -(int(row["days_since_seen"]) if str(row["days_since_seen"]).isdigit() else -1),
-            row["item_norm"],
-        ),
-    )
+        )
+
+    row_index.sort(key=csv_order)
+    active_items.sort(key=csv_order)
+    active_row_count = sum(1 for row in row_index if row["active_status"] == "active")
 
     row_fields = [
         "generated_date",
@@ -369,7 +304,6 @@ def build(root: Path, today: date) -> dict[str, object]:
     write_csv(item_path, item_fields, active_items)
 
     bucket_counts = Counter(row["due_bucket"] for row in active_only)
-    item_bucket_counts = Counter(row["due_bucket"] for row in active_items if row["active_status"] == "active")
     type_counts = Counter(row.get("type", "") for row in master_rows)
     lint_counts = Counter(
         flag
@@ -405,7 +339,7 @@ def build(root: Path, today: date) -> dict[str, object]:
         "",
         f"- master_bank 数据行：{len(master_rows)}",
         f"- mastered_items 数据行：{len(mastered_rows)}",
-        f"- 活跃逐行记录：{sum(1 for row in row_index if row['active_status'] == 'active')}",
+        f"- 活跃逐行记录：{active_row_count}",
         f"- 去重后活跃 item：{len(active_only)}",
         f"- 今天命中记忆曲线窗口的活跃 item：{len(due_items)}",
         f"- CSV 字段错位行：{len(bad_width)}",
@@ -438,7 +372,7 @@ def build(root: Path, today: date) -> dict[str, object]:
         "future-date",
     ]
     for key in bucket_order:
-        count = item_bucket_counts.get(key, 0)
+        count = bucket_counts.get(key, 0)
         if count:
             summary.append(f"| {key} | {count} |")
 
@@ -451,7 +385,7 @@ def build(root: Path, today: date) -> dict[str, object]:
         summary.append("| 无 | - | - | - | - |")
 
     summary.extend(["", "## oldest-fallback 样例", "", "| rank | item | days | type | meaning |", "|---:|---|---:|---|---|"])
-    for row in fallback_items[:20]:
+    for row in fallback_items:
         summary.append(
             f"| {row.get('oldest_fallback_rank', '')} | {row['item']} | {row['days_since_seen']} | {row['type']} | {str(row['meaning']).replace('|', '/')} |"
         )
@@ -470,7 +404,7 @@ def build(root: Path, today: date) -> dict[str, object]:
     return {
         "master_rows": len(master_rows),
         "mastered_rows": len(mastered_rows),
-        "active_rows": sum(1 for row in row_index if row["active_status"] == "active"),
+        "active_rows": active_row_count,
         "active_items": len(active_only),
         "due_items": len(due_items),
         "row_path": row_path,
