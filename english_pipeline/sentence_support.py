@@ -6,7 +6,7 @@ import os
 import re
 import shutil
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 from .answer_safety import contains_answer_signal
 from .errors import IdempotencyConflict, ValidationError
@@ -988,6 +988,17 @@ def _generation_tree_hash(generation_root: Path) -> str:
     )
 
 
+def _pointer_digest(pointer: dict[str, Any]) -> str:
+    return object_sha256({key: value for key, value in pointer.items() if key != "pointer_payload_sha256"})
+
+
+def _pointer_bytes(core: dict[str, Any], *, label: str, max_bytes: int) -> bytes:
+    payload = _content_bytes({**core, "pointer_payload_sha256": object_sha256(core)})
+    if len(payload) > max_bytes:
+        raise ValidationError(f"{label} exceeds its bounded size")
+    return payload
+
+
 def _load_sentence_pointer(
     state_root: Path, source_id: str, sentence_id: str
 ) -> dict[str, Any] | None:
@@ -1007,14 +1018,7 @@ def _load_sentence_pointer(
         or pointer.get("source_id") != source_id
         or pointer.get("sentence_id") != sentence_id
         or not isinstance(pointer.get("entry"), dict)
-        or pointer.get("pointer_payload_sha256")
-        != object_sha256(
-            {
-                key: value
-                for key, value in pointer.items()
-                if key != "pointer_payload_sha256"
-            }
-        )
+        or pointer.get("pointer_payload_sha256") != _pointer_digest(pointer)
     ):
         raise ValidationError("sentence-support exact pointer is invalid")
     return pointer
@@ -1039,14 +1043,7 @@ def _load_source_pointer(state_root: Path, source_id: str) -> dict[str, Any] | N
         or not isinstance(entries, list)
         or pointer.get("entry_count") != len(entries)
         or len(entries) > MAX_QUERY_RECORDS
-        or pointer.get("pointer_payload_sha256")
-        != object_sha256(
-            {
-                key: value
-                for key, value in pointer.items()
-                if key != "pointer_payload_sha256"
-            }
-        )
+        or pointer.get("pointer_payload_sha256") != _pointer_digest(pointer)
     ):
         raise ValidationError("sentence-support source pointer is invalid")
     keys = [entry.get("support_key") for entry in entries if isinstance(entry, dict)]
@@ -1055,24 +1052,31 @@ def _load_source_pointer(state_root: Path, source_id: str) -> dict[str, Any] | N
     return pointer
 
 
+def _find_pointer(
+    generation_roots: list[Path],
+    load: Callable[..., dict[str, Any] | None],
+    *identifiers: str,
+) -> tuple[Path, dict[str, Any]] | None:
+    """Keep the matched generation so a query hashes the pointer it actually read."""
+    for root in generation_roots:
+        pointer = load(root, *identifiers)
+        if pointer is not None:
+            return root, pointer
+    return None
+
+
 def _load_sentence_pointer_from_chain(
     generation_roots: list[Path], source_id: str, sentence_id: str
 ) -> dict[str, Any] | None:
-    for root in generation_roots:
-        pointer = _load_sentence_pointer(root, source_id, sentence_id)
-        if pointer is not None:
-            return pointer
-    return None
+    match = _find_pointer(generation_roots, _load_sentence_pointer, source_id, sentence_id)
+    return match[1] if match is not None else None
 
 
 def _load_source_pointer_from_chain(
     generation_roots: list[Path], source_id: str
 ) -> dict[str, Any] | None:
-    for root in generation_roots:
-        pointer = _load_source_pointer(root, source_id)
-        if pointer is not None:
-            return pointer
-    return None
+    match = _find_pointer(generation_roots, _load_source_pointer, source_id)
+    return match[1] if match is not None else None
 
 
 def _record_from_entry(state_root: Path, entry: dict[str, Any]) -> dict[str, Any]:
@@ -1090,6 +1094,21 @@ def _record_from_entry(state_root: Path, entry: dict[str, Any]) -> dict[str, Any
     ):
         raise ValidationError("sentence-support record differs from its index entry")
     return record
+
+
+def _history_coverage(
+    package_ids: Iterable[str], writer_receipt: dict[str, Any], scope: dict[str, Any]
+) -> tuple[list[str], str]:
+    excluded = [
+        package_id
+        for package_id in package_ids
+        if writer_receipt.get("package_dispositions", {}).get(package_id) != "completed"
+    ]
+    if excluded:
+        return excluded, "needs_user_excluded"
+    if scope.get("mode") == "full_local_date":
+        return excluded, "complete_local_date"
+    return excluded, "package_subset"
 
 
 def _new_record(
@@ -1126,9 +1145,10 @@ def _new_record(
             raise IdempotencyConflict(
                 "sentence-support refresh would regress history chronology"
             )
-    prior_history = previous_record.get("history_episodes", []) if same_source and previous_record else []
+    # Keep the previous locator for audit. Only matching source and sentence versions share observations.
+    inherited = previous_record if same_source and previous_record is not None else {}
     history = _merge_unique(
-        prior_history,
+        inherited.get("history_episodes", []),
         [
             {
                 **episode,
@@ -1139,7 +1159,7 @@ def _new_record(
         ],
         MAX_HISTORY_EPISODES,
     )
-    prior_cues = previous_record.get("teaching_cues", {}) if same_source and previous_record else {}
+    prior_cues = inherited.get("teaching_cues", {})
     cues = {
         key: _merge_unique(
             prior_cues.get(key, []),
@@ -1166,19 +1186,13 @@ def _new_record(
         )
         for key in sorted(_CUE_FIELDS)
     }
-    prior_vocab = previous_record.get("vocabulary_candidates", []) if same_source and previous_record else []
     vocabulary = _merge_unique(
-        prior_vocab,
+        inherited.get("vocabulary_candidates", []),
         proposal_row["vocabulary_candidates"],
         MAX_VOCABULARY_CANDIDATES,
     )
-    prior_packages = (
-        previous_record.get("package_bindings", [])
-        if same_source and previous_record
-        else []
-    )
     package_bindings = _merge_unique(
-        prior_packages,
+        inherited.get("package_bindings", []),
         [
             {
                 "package_id": proposal_row["package_id"],
@@ -1191,7 +1205,7 @@ def _new_record(
         MAX_PACKAGE_BINDINGS,
     )
     writer_closure = _writer_package_closure(writer_receipt, proposal_row["package_id"])
-    prior_formal = previous_record.get("formal_refs", {}) if same_source and previous_record else {}
+    prior_formal = inherited.get("formal_refs", {})
     formal_refs = {
         key: sorted(
             set(prior_formal.get(key, [])) | set(writer_closure["formal_refs"][key])
@@ -1199,31 +1213,10 @@ def _new_record(
         for key in writer_closure["formal_refs"]
     }
     latest_context = proposal_row["paragraph_context"]
-    if (
-        latest_context.get("text") is None
-        and latest_context.get("locator") is None
-        and same_source
-        and previous_record is not None
-    ):
-        latest_context = previous_record.get("paragraph_context", latest_context)
-    excluded_ids = [
-        package_id
-        for package_id in manifest.get("package_ids", [])
-        if writer_receipt.get("package_dispositions", {}).get(package_id)
-        != "completed"
-    ]
-    scope = manifest.get("sentence_support_history_scope", {})
-    coverage_status = (
-        "needs_user_excluded"
-        if excluded_ids
-        else "complete_local_date"
-        if scope.get("mode") == "full_local_date"
-        else "package_subset"
-    )
-    prior_complete_through = (
-        previous_record.get("history_complete_through")
-        if same_source and previous_record is not None
-        else None
+    if latest_context.get("text") is None and latest_context.get("locator") is None:
+        latest_context = inherited.get("paragraph_context", latest_context)
+    excluded_ids, coverage_status = _history_coverage(
+        manifest.get("package_ids", []), writer_receipt, manifest.get("sentence_support_history_scope", {})
     )
     record = {
         "schema_version": RECORD_SCHEMA_VERSION,
@@ -1238,7 +1231,7 @@ def _new_record(
         "history_complete_through": (
             manifest["study_date"]
             if coverage_status == "complete_local_date"
-            else prior_complete_through
+            else inherited.get("history_complete_through")
         ),
         "latest_refresh_study_date": manifest["study_date"],
         "history_coverage_status": coverage_status,
@@ -1266,8 +1259,54 @@ def _new_record(
     return _compact_protected_action_closures(record)
 
 
+def _record_entry(
+    record: dict[str, Any], relative_path: str, digest: str, size: int
+) -> dict[str, Any]:
+    """Use the same index fields for projected records and published pointers."""
+    return {
+        "support_key": record["support_key"],
+        "record_kind": record["record_kind"],
+        "status": record["status"],
+        "source_identity": record["source_identity"],
+        "record_path": relative_path,
+        "record_sha256": digest,
+        "record_bytes": size,
+        "history_complete_through": record["history_complete_through"],
+        "latest_refresh_study_date": record["latest_refresh_study_date"],
+        "history_coverage_status": record["history_coverage_status"],
+    }
+
+
 def _receipt_core(receipt: dict[str, Any]) -> dict[str, Any]:
     return {key: value for key, value in receipt.items() if key != "receipt_id"}
+
+
+def _verify_generation_receipt(
+    state_root: Path,
+    last_refresh: dict[str, Any],
+    index_sha256: str,
+    *,
+    label: str,
+) -> bool:
+    """A missing receipt is distinct from a present receipt with a stale binding."""
+    receipt_path = support_receipt_path(
+        state_root,
+        str(last_refresh.get("study_date") or ""),
+        str(last_refresh.get("batch_id") or ""),
+    )
+    if not receipt_path.is_file():
+        return False
+    receipt = _regular_json(receipt_path, label=label, max_bytes=512 * 1024)
+    if (
+        receipt.get("schema_version") != RECEIPT_SCHEMA_VERSION
+        or receipt.get("status") != "PASS"
+        or receipt.get("batch_id") != last_refresh.get("batch_id")
+        or receipt.get("index_snapshot_sha256") != index_sha256
+        or receipt.get("receipt_id")
+        != "EN-SUPPORT-" + object_sha256(_receipt_core(receipt))[:16].upper()
+    ):
+        raise ValidationError("sentence-support current generation receipt drift")
+    return True
 
 
 def _validate_closed_current_generation(
@@ -1280,27 +1319,10 @@ def _validate_closed_current_generation(
     last_refresh = index.get("last_refresh")
     if not isinstance(last_refresh, dict):
         raise ValidationError("sentence-support current generation lacks refresh binding")
-    receipt_path = support_receipt_path(
-        state_root,
-        str(last_refresh.get("study_date") or ""),
-        str(last_refresh.get("batch_id") or ""),
-    )
-    if not receipt_path.is_file():
-        raise ValidationError("sentence-support current generation is not receipt-closed")
-    receipt = _regular_json(
-        receipt_path,
-        label="sentence-support current generation receipt",
-        max_bytes=512 * 1024,
-    )
-    if (
-        receipt.get("schema_version") != RECEIPT_SCHEMA_VERSION
-        or receipt.get("status") != "PASS"
-        or receipt.get("batch_id") != last_refresh.get("batch_id")
-        or receipt.get("index_snapshot_sha256") != index_sha256
-        or receipt.get("receipt_id")
-        != "EN-SUPPORT-" + object_sha256(_receipt_core(receipt))[:16].upper()
+    if not _verify_generation_receipt(
+        state_root, last_refresh, index_sha256, label="sentence-support current generation receipt"
     ):
-        raise ValidationError("sentence-support current generation receipt drift")
+        raise ValidationError("sentence-support current generation is not receipt-closed")
     return _resolve_generation_root(state_root, index)
 
 
@@ -1426,24 +1448,9 @@ def preflight_sentence_support(
             raise ValidationError(
                 "sentence-support projected exact query exceeds 16 KiB before formal apply"
             )
-        pending_entries[key] = {
-            "support_key": key,
-            "record_kind": row["record_kind"],
-            "status": predicted_record["status"],
-            "source_identity": predicted_record["source_identity"],
-            "record_path": record_path.relative_to(state_root).as_posix(),
-            "record_sha256": record_sha,
-            "record_bytes": record_bytes,
-            "history_complete_through": predicted_record[
-                "history_complete_through"
-            ],
-            "latest_refresh_study_date": predicted_record[
-                "latest_refresh_study_date"
-            ],
-            "history_coverage_status": predicted_record[
-                "history_coverage_status"
-            ],
-        }
+        pending_entries[key] = _record_entry(
+            predicted_record, record_path.relative_to(state_root).as_posix(), record_sha, record_bytes
+        )
         projected_records.append(
             {
                 "package_id": row["package_id"],
@@ -1812,18 +1819,7 @@ def _refresh_sentence_support(
                 if record_bytes > MAX_RECORD_BYTES:
                     raise ValidationError("sentence-support record exceeds hot-path budget")
                 relative_record_path = record_path.relative_to(state_root).as_posix()
-                entry = {
-                    "support_key": key,
-                    "record_kind": proposal_row["record_kind"],
-                    "status": record["status"],
-                    "source_identity": record["source_identity"],
-                    "record_path": relative_record_path,
-                    "record_sha256": record_sha,
-                    "record_bytes": record_bytes,
-                    "history_complete_through": record["history_complete_through"],
-                    "latest_refresh_study_date": record["latest_refresh_study_date"],
-                    "history_coverage_status": record["history_coverage_status"],
-                }
+                entry = _record_entry(record, relative_record_path, record_sha, record_bytes)
                 final_entries_by_key[key] = entry
                 resolved_formal_ids = sorted(
                     {
@@ -1872,20 +1868,14 @@ def _refresh_sentence_support(
                     "entry": entry,
                     "updated_batch_id": manifest["batch_id"],
                 }
-                sentence_pointer = {
-                    **sentence_pointer_core,
-                    "pointer_payload_sha256": object_sha256(
-                        sentence_pointer_core
-                    ),
-                }
                 sentence_pointer_path = _sentence_pointer_path(
                     stage_generation, source["source_id"], source["sentence_id"]
                 )
-                sentence_payload = _content_bytes(sentence_pointer)
-                if len(sentence_payload) > MAX_SENTENCE_POINTER_BYTES:
-                    raise ValidationError(
-                        "sentence-support exact pointer exceeds its bounded size"
-                    )
+                sentence_payload = _pointer_bytes(
+                    sentence_pointer_core,
+                    label="sentence-support exact pointer",
+                    max_bytes=MAX_SENTENCE_POINTER_BYTES,
+                )
                 atomic_write_bytes(sentence_pointer_path, sentence_payload)
                 source_pointer = _load_source_pointer_from_chain(
                     lookup_generations, source["source_id"]
@@ -1917,17 +1907,11 @@ def _refresh_sentence_support(
                     ),
                     "updated_batch_id": manifest["batch_id"],
                 }
-                updated_source_pointer = {
-                    **updated_source_pointer_core,
-                    "pointer_payload_sha256": object_sha256(
-                        updated_source_pointer_core
-                    ),
-                }
-                source_payload = _content_bytes(updated_source_pointer)
-                if len(source_payload) > MAX_SOURCE_POINTER_BYTES:
-                    raise ValidationError(
-                        "sentence-support source pointer exceeds its bounded size"
-                    )
+                source_payload = _pointer_bytes(
+                    updated_source_pointer_core,
+                    label="sentence-support source pointer",
+                    max_bytes=MAX_SOURCE_POINTER_BYTES,
+                )
                 atomic_write_bytes(
                     _source_pointer_path(stage_generation, source["source_id"]),
                     source_payload,
@@ -1994,19 +1978,8 @@ def _refresh_sentence_support(
             atomic_write_bytes(current_index_path(state_root), index_snapshot_path.read_bytes())
             if file_sha256(current_index_path(state_root)) != published_index_sha:
                 raise ValidationError("sentence-support current index failed atomic reopen")
-        excluded_package_ids = [
-            package_id
-            for package_id in manifest["package_ids"]
-            if writer_receipt.get("package_dispositions", {}).get(package_id)
-            != "completed"
-        ]
-        coverage_status = (
-            "needs_user_excluded"
-            if excluded_package_ids
-            else "complete_local_date"
-            if manifest.get("sentence_support_history_scope", {}).get("mode")
-            == "full_local_date"
-            else "package_subset"
+        excluded_package_ids, coverage_status = _history_coverage(
+            manifest["package_ids"], writer_receipt, manifest.get("sentence_support_history_scope", {})
         )
         receipt_core = {
             "schema_version": RECEIPT_SCHEMA_VERSION,
@@ -2393,6 +2366,26 @@ def _project_query_record(record: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _query_history_coverage(records: list[dict[str, Any]]) -> dict[str, Any]:
+    complete = bool(records) and all(
+        row["record"].get("history_coverage_status") == "complete_local_date"
+        for row in records
+    )
+    through = None
+    if complete:
+        dates = [row["record"].get("history_complete_through") for row in records]
+        if all(isinstance(date, str) and date for date in dates):
+            through = max(dates)
+    return {
+        "history_complete_through": through,
+        "history_coverage_status": "complete_local_date" if complete else "partial_source_slice",
+        "latest_refresh_study_date": max(
+            str(row["record"].get("latest_refresh_study_date") or "")
+            for row in records
+        ),
+    }
+
+
 def query_sentence_support(
     state_dir: Path,
     *,
@@ -2428,72 +2421,38 @@ def query_sentence_support(
         last_refresh = index.get("last_refresh")
         if not isinstance(last_refresh, dict):
             return _query_failure("tampered", **identity)
-        query_receipt_path = support_receipt_path(
-            state_root,
-            str(last_refresh.get("study_date") or ""),
-            str(last_refresh.get("batch_id") or ""),
-        )
-        if not query_receipt_path.is_file():
-            return _query_failure("generation_not_closed", **identity)
-        query_receipt = _regular_json(
-            query_receipt_path,
-            label="sentence-support query generation receipt",
-            max_bytes=512 * 1024,
-        )
-        if (
-            query_receipt.get("schema_version") != RECEIPT_SCHEMA_VERSION
-            or query_receipt.get("status") != "PASS"
-            or query_receipt.get("batch_id") != last_refresh.get("batch_id")
-            or query_receipt.get("index_snapshot_sha256") != index_sha
-            or query_receipt.get("receipt_id")
-            != "EN-SUPPORT-"
-            + object_sha256(_receipt_core(query_receipt))[:16].upper()
+        if not _verify_generation_receipt(
+            state_root, last_refresh, index_sha, label="sentence-support query generation receipt"
         ):
-            return _query_failure("tampered", **identity)
+            return _query_failure("generation_not_closed", **identity)
         generation_root = _resolve_generation_root(state_root, index)
         if generation_root is None:
             return _query_failure("missing", **identity)
         generation_roots = _resolve_generation_chain(state_root, index)
         if sentence_id is not None:
-            pointer = None
-            pointer_path = None
-            for candidate_root in generation_roots:
-                pointer = _load_sentence_pointer(
-                    candidate_root, source_id, sentence_id
-                )
-                if pointer is not None:
-                    pointer_path = _sentence_pointer_path(
-                        candidate_root, source_id, sentence_id
-                    )
-                    break
-            if pointer is None:
+            match = _find_pointer(generation_roots, _load_sentence_pointer, source_id, sentence_id)
+            if match is None:
                 source_pointer = _load_source_pointer_from_chain(
                     generation_roots, source_id
                 )
                 if source_pointer is not None and any(
-                    isinstance(entry, dict)
-                    and entry.get("source_identity", {}).get("sentence_id")
-                    == sentence_id
+                    entry["source_identity"].get("sentence_id") == sentence_id
                     for entry in source_pointer.get("entries", [])
                     if isinstance(entry, dict)
                     and isinstance(entry.get("source_identity"), dict)
                 ):
                     return _query_failure("tampered", **identity)
                 return _query_failure("missing", **identity)
+            matched_root, pointer = match
+            pointer_path = _sentence_pointer_path(matched_root, source_id, sentence_id)
             entries = [pointer["entry"]]
-            assert pointer_path is not None
         else:
-            pointer = None
-            pointer_path = None
-            for candidate_root in generation_roots:
-                pointer = _load_source_pointer(candidate_root, source_id)
-                if pointer is not None:
-                    pointer_path = _source_pointer_path(candidate_root, source_id)
-                    break
-            if pointer is None:
+            match = _find_pointer(generation_roots, _load_source_pointer, source_id)
+            if match is None:
                 return _query_failure("missing", **identity)
+            matched_root, pointer = match
+            pointer_path = _source_pointer_path(matched_root, source_id)
             entries = list(pointer["entries"])
-            assert pointer_path is not None
     except (OSError, ValueError, json.JSONDecodeError, ValidationError):
         return _query_failure("tampered", **identity)
     if len(entries) > max_records:
@@ -2553,41 +2512,7 @@ def query_sentence_support(
         "lookup_pointer_sha256": file_sha256(pointer_path),
         "records": records,
         "record_count": len(records),
-        "history_complete_through": (
-            max(
-                value
-                for value in (
-                    row["record"].get("history_complete_through")
-                    for row in records
-                )
-                if isinstance(value, str) and value
-            )
-            if records
-            and all(
-                row["record"].get("history_coverage_status")
-                == "complete_local_date"
-                and isinstance(
-                    row["record"].get("history_complete_through"), str
-                )
-                and row["record"].get("history_complete_through")
-                for row in records
-            )
-            else None
-        ),
-        "history_coverage_status": (
-            "complete_local_date"
-            if records
-            and all(
-                row["record"].get("history_coverage_status")
-                == "complete_local_date"
-                for row in records
-            )
-            else "partial_source_slice"
-        ),
-        "latest_refresh_study_date": max(
-            str(row["record"].get("latest_refresh_study_date") or "")
-            for row in records
-        ),
+        **_query_history_coverage(records),
         "formal_write_count": 0,
     }
     if len(_content_bytes(result)) > max_bytes:
