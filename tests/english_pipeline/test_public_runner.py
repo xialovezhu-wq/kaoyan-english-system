@@ -1,12 +1,58 @@
 """Check public test discovery and execution without invoking the whole runner recursively."""
 import io
 from contextlib import redirect_stderr
+from pathlib import Path
 import sys
+from tempfile import TemporaryDirectory
 from types import ModuleType
 import unittest
 from unittest.mock import Mock, patch
 
 from tests import run_public as runner
+
+
+class CheckedCacheTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        for name in runner.PUBLIC_DIRS:
+            (self.root / name).mkdir()
+        self.module = self.root / "english_pipeline/example.py"
+        self.module.write_text("value = 1\n")
+
+    def test_cache_is_fresh_and_discarded_after_every_run(self):
+        cache = self.module.parent / "__pycache__"
+        cache.mkdir()
+        (cache / "stale.pyc").write_bytes(b"do not copy")
+        (self.root / "bank").mkdir()
+        before = dict(runner.public_files(self.root))
+        for _ in range(2):
+            with runner.checked_checkout(self.root) as copy:
+                self.assertFalse((copy / "bank").exists())
+                self.assertEqual(dict(runner.public_files(copy)), before)
+                bytecode, = copy.rglob("*.pyc")
+                self.assertTrue(bytecode.name.startswith("example."))
+                self.assertEqual(int.from_bytes(bytecode.read_bytes()[4:8], "little"), 3)
+            self.assertFalse(copy.exists())
+        self.assertEqual(list(cache.iterdir()), [cache / "stale.pyc"])
+        self.assertEqual(dict(runner.public_files(self.root)), before)
+
+    def test_changed_source_or_copy_fails_and_cleans_up(self):
+        for original in (False, True):
+            with self.assertRaisesRegex(ValueError, "inputs changed"):
+                with runner.checked_checkout(self.root) as copy:
+                    file = self.module if original else copy / self.module.relative_to(self.root)
+                    file.write_text("value = 2\n")
+            self.assertFalse(copy.exists())
+        with self.assertRaisesRegex(RuntimeError, "fixture failure"):
+            with runner.checked_checkout(self.root) as copy:
+                raise RuntimeError("fixture failure")
+        self.assertFalse(copy.exists())
+
+    def test_symlink_is_rejected_before_running_the_copy(self):
+        (self.root / "tests/link.py").symlink_to(self.module)
+        with self.assertRaisesRegex(ValueError, "Linked public input"):
+            with runner.checked_checkout(self.root):
+                self.fail("A linked file reached execution")
 
 
 class PublicRunnerTests(unittest.TestCase):

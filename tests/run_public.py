@@ -1,6 +1,7 @@
 """Run the public test suites in fresh processes. Usage: python3 -B tests/run_public.py --workers 2"""
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import argparse
 import json
 import os
@@ -11,6 +12,7 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
+PUBLIC_DIRS = ("english_pipeline", "scripts", "tests", "schema", "prompts", "examples", "codex-skill-sources")
 SUITES = {
     "pipeline": "tests/english_pipeline",
     "intake": "codex-skill-sources/kaoyan-english-daily-intake-curation/tests",
@@ -20,6 +22,50 @@ BRIDGE_SKIP = (
     "test_web_prescreen.EnglishPrescreenTests.test_shared_core_roundtrip_uses_bound_evidence_and_cache_without_writes",
     "optional external Study-Pro-Bridge evidence prescreener is not configured",
 )
+
+
+def public_files(root):
+    for name in PUBLIC_DIRS:
+        folder = root / name
+        if folder.is_symlink() or not folder.is_dir():
+            raise ValueError(f"Expected a public source directory: {name}")
+        for path in folder.rglob("*"):
+            if path.is_symlink():
+                raise ValueError(f"Linked public input: {path}")
+            relative = path.relative_to(root)
+            if "__pycache__" in relative.parts or path.suffix in (".pyc", ".pyo") or path.is_dir():
+                continue
+            if not path.is_file():
+                raise ValueError(f"Non-regular public input: {path}")
+            yield relative, path.read_bytes()
+
+
+@contextmanager
+def checked_checkout(root):
+    """Build a private, single-run cache without using caches from the source checkout."""
+    import py_compile
+
+    if Path(tempfile.gettempdir()).resolve().is_relative_to(root.resolve()):
+        raise ValueError("The temporary directory must be outside the source checkout")
+    inputs = dict(public_files(root))
+    with tempfile.TemporaryDirectory() as tmp:
+        copy = Path(tmp).resolve()
+        for name in PUBLIC_DIRS:
+            (copy / name).mkdir()
+        for relative, data in inputs.items():
+            dest = copy / relative
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(data)
+            if relative.parts[0] == "english_pipeline" and dest.suffix == ".py":
+                # An inherited PYTHONPYCACHEPREFIX must never redirect writes outside this copy.
+                cache = dest.parent / "__pycache__" / f"{dest.stem}.{sys.implementation.cache_tag}.pyc"
+                py_compile.compile(str(dest), cfile=str(cache), doraise=True, optimize=0,
+                                   invalidation_mode=py_compile.PycInvalidationMode.CHECKED_HASH)
+        if dict(public_files(copy)) != inputs:
+            raise ValueError("The test copy differs from the public inputs")
+        yield copy
+        if dict(public_files(copy)) != inputs or dict(public_files(root)) != inputs:
+            raise ValueError("Public inputs changed while running tests")
 
 
 def cases(suite):
@@ -37,24 +83,31 @@ def shares_fixture(case):
                    for hook in ("setUpClass", "tearDownClass")))
 
 
-def partition(tests, count):
+def partition(tests, count, *, checked_cache=False):
     # Approximate tenths of a second from a serial run. Weights never select tests.
     writing = "test_writing_session_memory"
     weights = {writing: 133, "test_web_review": 46, "test_direct_packages": 26, "test_backlog_gate": 26}
+    default, split = 5, (72, 61)
+    if checked_cache and count == 4:
+        # Faster fresh readers move the bottleneck to the package and history tests.
+        weights = {writing: 40, "test_web_review": 28, "test_direct_packages": 13, "test_backlog_gate": 21,
+                   "test_memory_history_batch": 9, "test_memory_preview": 5, "test_vocab_handoff": 5,
+                   "test_memory_query": 5, "test_package_attachment_links": 4, "test_memory_lifecycle": 3}
+        default, split = 1, (21, 19)
     groups = {}
     for test in tests:
         key = type(test).__module__
         if (count == 4 and key == writing and test.id().endswith(".test_writer_recovery_and_independent_new_reader")
                 and not shares_fixture(test)):
             key = test.id()
-            weights[key], weights[writing] = 72, 61
+            weights[key], weights[writing] = split
         groups[test.id()] = key
     loads = [0] * count
     owners = {}
-    for key in sorted(set(groups.values()), key=lambda k: (-weights.get(k, 5), k)):
+    for key in sorted(set(groups.values()), key=lambda k: (-weights.get(k, default), k)):
         index = loads.index(min(loads))
         owners[key] = index
-        loads[index] += weights.get(key, 5)
+        loads[index] += weights.get(key, default)
     shards = [[] for _ in loads]
     for test in tests:
         shards[owners[groups[test.id()]]].append(test)
@@ -73,14 +126,14 @@ def verify_coverage(reports):
         raise ValueError("Executed test IDs differ from discovery")
 
 
-def run_shard(name, index, count, receipt):
+def run_shard(name, index, count, receipt, *, checked_cache=False):
     sys.path.insert(0, str(ROOT))
     loader = unittest.TestLoader()
     suite = loader.discover(SUITES[name])
     if loader.errors:
         raise RuntimeError("\n".join(loader.errors))
     tests = list(cases(suite))
-    selected = partition(tests, count)[index]
+    selected = partition(tests, count, checked_cache=checked_cache)[index]
     executed = []
 
     class Result(unittest.TextTestResult):
@@ -98,7 +151,7 @@ def run_shard(name, index, count, receipt):
     receipt.write_text(json.dumps({"discovered": [t.id() for t in tests], "executed": executed}))
 
 
-def launch(job):
+def launch(job, root=ROOT):
     name, command = job
     with tempfile.TemporaryDirectory() as tmp:
         home = Path(tmp).resolve()
@@ -108,8 +161,10 @@ def launch(job):
                    STUDY_BRIDGE_ROOT=os.environ.get("STUDY_BRIDGE_ROOT", str(home / "bridge")))
         report = home / "result.json"
         if name in SUITES:
-            command = [sys.executable, "-B", __file__, "_shard", name, *command, str(report)]
-        proc = subprocess.run(command, cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            command = [sys.executable, "-B", str(root / "tests/run_public.py"), "_shard", name, *command, str(report)]
+            if root != ROOT:
+                command.append("--checked-cache")
+        proc = subprocess.run(command, cwd=root, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         print(f"--- {name} ---\n{proc.stdout}", flush=True)
         proc.check_returncode()
         return name, json.loads(report.read_text()) if name in SUITES else None
@@ -118,18 +173,28 @@ def launch(job):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--workers", type=int, choices=(1, 2, 4), default=2)
-    workers = parser.parse_args().workers
+    parser.add_argument("--checked-cache", action="store_true",
+                        help="Run from a disposable public source copy with checked-hash Python bytecode.")
+    args = parser.parse_args()
+    if args.checked_cache:
+        with checked_checkout(ROOT) as copy:
+            run_suites(args.workers, copy)
+    else:
+        run_suites(args.workers, ROOT)
+
+
+def run_suites(workers, root):
     jobs = []
     for name in SUITES:
         count = workers if name == "pipeline" else 1
         jobs.extend((name, [str(i), str(count)]) for i in range(count))
     jobs.append(("instructions", [sys.executable, "-B", "scripts/verify_gpt56_prompt_stack.py"]))
-    scripts = sorted((ROOT / "tests").glob("*.test.mjs"))
+    scripts = sorted((root / "tests").glob("*.test.mjs"))
     if scripts:
         jobs.append(("node", ["node", "--test", *scripts]))
     reports = defaultdict(list)
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        pending = [pool.submit(launch, job) for job in jobs]
+        pending = [pool.submit(launch, job, root) for job in jobs]
         for future in pending:
             name, report = future.result()
             if report is not None:
@@ -141,6 +206,7 @@ def main():
 
 if __name__ == "__main__":
     if sys.argv[1:2] == ["_shard"]:
-        run_shard(sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), Path(sys.argv[5]))
+        run_shard(sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), Path(sys.argv[5]),
+                  checked_cache=sys.argv[6:] == ["--checked-cache"])
     else:
         main()
