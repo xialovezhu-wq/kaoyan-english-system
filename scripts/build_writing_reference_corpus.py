@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -651,18 +652,21 @@ def normalize_same_source(value: str) -> str:
     return re.sub(r"\s+", " ", value).strip()
 
 
-def write_text(path: Path, value: str) -> None:
+def text_bytes(value: str) -> bytes:
+    return (value.rstrip() + "\n").replace("\n", os.linesep).encode("utf-8")
+
+
+def json_bytes(value: object) -> bytes:
+    return text_bytes(json.dumps(value, ensure_ascii=False, indent=2))
+
+
+def jsonl_bytes(records: Iterable[dict[str, object]]) -> bytes:
+    return text_bytes("\n".join(json.dumps(record, ensure_ascii=False) for record in records))
+
+
+def write_output(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(value.rstrip() + "\n", encoding="utf-8")
-
-
-def write_json(path: Path, value: object) -> None:
-    write_text(path, json.dumps(value, ensure_ascii=False, indent=2))
-
-
-def write_jsonl(path: Path, records: Iterable[dict[str, object]]) -> None:
-    lines = [json.dumps(record, ensure_ascii=False, sort_keys=False) for record in records]
-    write_text(path, "\n".join(lines))
+    path.write_bytes(data)
 
 
 def protected_file_snapshot() -> dict[str, str]:
@@ -815,7 +819,7 @@ def extract_text_page(source: Source, page: int) -> str:
     ).replace("\r\n", "\n").replace("\r", "\n").rstrip("\f\n")
 
 
-def ocr_page(source: Source, page: int, *, refresh: bool) -> str:
+def ocr_page(source: Source, page: int, *, refresh: bool, outputs: dict[Path, bytes]) -> str:
     destination = RAW_ROOT / "ocr" / source.slug / "pages" / f"page-{page:03d}.txt"
     if destination.exists() and not refresh:
         return destination.read_text(encoding="utf-8").rstrip("\n")
@@ -842,7 +846,7 @@ def ocr_page(source: Source, page: int, *, refresh: bool) -> str:
         text = run(
             ["tesseract", str(prefix.with_suffix(".png")), "stdout", "-l", "eng", "--psm", "6"]
         ).replace("\r\n", "\n").replace("\r", "\n").rstrip()
-    write_text(destination, text)
+    outputs[destination] = text_bytes(text)
     return text
 
 
@@ -1581,6 +1585,7 @@ def build(args: argparse.Namespace) -> dict[str, object]:
         source_info[source.source_id] = info
         manifest.append(source_manifest(source, info, digest))
 
+    outputs: dict[Path, bytes] = {}
     core_pages: dict[str, dict[int, str]] = {}
     english_records: list[dict[str, object]] = []
     heading_records: list[dict[str, object]] = []
@@ -1591,7 +1596,7 @@ def build(args: argparse.Namespace) -> dict[str, object]:
         for page in range(1, page_count + 1):
             text = extract_text_page(source, page)
             pages[page] = text
-            write_text(RAW_ROOT / "core" / source.slug / "pages" / f"page-{page:03d}.txt", text)
+            outputs[RAW_ROOT / "core" / source.slug / "pages" / f"page-{page:03d}.txt"] = text_bytes(text)
         core_pages[source.source_id] = pages
         english_records.extend(english_line_candidates(source, pages))
         heading_records.extend(heading_candidates(source, pages))
@@ -1604,16 +1609,15 @@ def build(args: argparse.Namespace) -> dict[str, object]:
         pages: dict[int, str] = {}
         page_count = int(source_info[source.source_id]["pages"])
         for page in range(1, page_count + 1):
-            pages[page] = ocr_page(source, page, refresh=args.refresh_ocr)
+            pages[page] = ocr_page(source, page, refresh=args.refresh_ocr, outputs=outputs)
         ocr_pages[source.source_id] = pages
         prompt_records.extend(prompt_candidates(source, pages, mapping))
 
     approved_patterns = build_approved_patterns(english_records, core_pages, build_date)
     approved_vocabulary = build_approved_vocabulary(topic_records, build_date)
 
-    write_text(RAW_ROOT / "README.md", readme_text(build_date))
-    write_json(
-        RAW_ROOT / "manifest.json",
+    outputs[RAW_ROOT / "README.md"] = text_bytes(readme_text(build_date))
+    outputs[RAW_ROOT / "manifest.json"] = json_bytes(
         {
             "schema": "writing_reference_manifest_v1",
             "generated_date": build_date.isoformat(),
@@ -1621,15 +1625,14 @@ def build(args: argparse.Namespace) -> dict[str, object]:
             "sources": manifest,
         },
     )
-    write_jsonl(RAW_ROOT / "extracted" / "english_candidates.jsonl", english_records)
-    write_jsonl(RAW_ROOT / "extracted" / "headings.jsonl", heading_records)
-    write_jsonl(RAW_ROOT / "extracted" / "topic_candidates.jsonl", topic_records)
-    write_jsonl(RAW_ROOT / "extracted" / "known_error_candidates.jsonl", KNOWN_ERRORS)
-    write_jsonl(RAW_ROOT / "ocr" / "prompt_candidates.jsonl", prompt_records)
-    write_jsonl(RAW_ROOT / "reviewed" / "approved_patterns.jsonl", approved_patterns)
-    write_jsonl(RAW_ROOT / "reviewed" / "approved_vocabulary.jsonl", approved_vocabulary)
-    write_json(
-        RAW_ROOT / "print_asset_registry.json",
+    outputs[RAW_ROOT / "extracted" / "english_candidates.jsonl"] = jsonl_bytes(english_records)
+    outputs[RAW_ROOT / "extracted" / "headings.jsonl"] = jsonl_bytes(heading_records)
+    outputs[RAW_ROOT / "extracted" / "topic_candidates.jsonl"] = jsonl_bytes(topic_records)
+    outputs[RAW_ROOT / "extracted" / "known_error_candidates.jsonl"] = jsonl_bytes(KNOWN_ERRORS)
+    outputs[RAW_ROOT / "ocr" / "prompt_candidates.jsonl"] = jsonl_bytes(prompt_records)
+    outputs[RAW_ROOT / "reviewed" / "approved_patterns.jsonl"] = jsonl_bytes(approved_patterns)
+    outputs[RAW_ROOT / "reviewed" / "approved_vocabulary.jsonl"] = jsonl_bytes(approved_vocabulary)
+    outputs[RAW_ROOT / "print_asset_registry.json"] = json_bytes(
         {
             "schema": "writing_print_asset_registry_v1",
             "source_id": PRINT_SOURCE.source_id,
@@ -1643,8 +1646,11 @@ def build(args: argparse.Namespace) -> dict[str, object]:
 
     protected_after = protected_file_snapshot()
     protected_unchanged = protected_before == protected_after
-    candidate_after = relative_file_snapshot(UNREVIEWED_CANDIDATE_PATHS)
-    candidate_layer_unchanged = not candidate_before or candidate_before == candidate_after
+    # Check the exact bytes we plan to publish while the previous files are still intact.
+    candidate_hashes = {
+        name: hashlib.sha256(outputs[ROOT / name]).hexdigest() for name in UNREVIEWED_CANDIDATE_PATHS
+    }
+    candidate_layer_unchanged = not candidate_before or candidate_before == candidate_hashes
     checks = checks_for_build(
         manifest,
         core_pages,
@@ -1658,7 +1664,7 @@ def build(args: argparse.Namespace) -> dict[str, object]:
         protected_unchanged,
         len(protected_before),
         candidate_layer_unchanged,
-        len(candidate_after),
+        len(candidate_hashes),
     )
     markdown_files = build_markdown(
         build_date,
@@ -1671,8 +1677,10 @@ def build(args: argparse.Namespace) -> dict[str, object]:
         approved_vocabulary,
         checks,
     )
+    if not checks or any(check["status"] != "PASS" for check in checks):
+        raise RuntimeError(json.dumps(checks, ensure_ascii=False, indent=2))
     for path, content in markdown_files.items():
-        write_text(path, content)
+        outputs[path] = text_bytes(content)
 
     receipt = {
         "schema": "writing_reference_build_receipt_v1",
@@ -1688,13 +1696,22 @@ def build(args: argparse.Namespace) -> dict[str, object]:
         "approved_pattern_count": len(approved_patterns),
         "approved_vocabulary_count": len(approved_vocabulary),
         "unreviewed_candidate_layer_unchanged_during_build": candidate_layer_unchanged,
-        "unreviewed_candidate_hashes": candidate_after,
+        "unreviewed_candidate_hashes": candidate_hashes,
         "formal_data_paths_excluded": list(FORMAL_DATA_PATHS),
         "protected_files_unchanged_during_build": protected_unchanged,
         "protected_file_hashes": protected_after,
         "checks": checks,
     }
-    write_json(RAW_ROOT / "build_receipt.json", receipt)
+    receipt_data = json_bytes(receipt)
+    if (protected_file_snapshot() != protected_before
+            or relative_file_snapshot(UNREVIEWED_CANDIDATE_PATHS) != candidate_before):
+        raise RuntimeError("Writing reference inputs changed during preparation")
+    for path, data in outputs.items():
+        write_output(path, data)
+    if (protected_file_snapshot() != protected_before
+            or relative_file_snapshot(UNREVIEWED_CANDIDATE_PATHS) != candidate_hashes):
+        raise RuntimeError("Writing reference publication did not match the checked files")
+    write_output(RAW_ROOT / "build_receipt.json", receipt_data)
     return receipt
 
 
