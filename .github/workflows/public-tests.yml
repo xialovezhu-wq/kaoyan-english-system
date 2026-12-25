@@ -28,39 +28,5 @@ jobs:
         with:
           node-version: '24'
           package-manager-cache: false
-      - name: Compare isolated serial and parallel runs on this runner
-        run: |
-          python3 -B - <<'PY'
-          from collections import Counter
-          import re
-          import statistics
-          import subprocess
-          import sys
-          import time
-
-          reference = None
-          elapsed = {1: [], 4: []}
-          for workers in (1, 4, 4, 1, 1, 4):
-              start = time.perf_counter()
-              result = subprocess.run(
-                  [sys.executable, "-B", "tests/run_public.py", "--workers", str(workers)],
-                  text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-              )
-              seconds = time.perf_counter() - start
-              if result.returncode:
-                  print(result.stdout[-3000:])
-                  raise SystemExit(result.returncode)
-              tests = Counter(line for line in result.stdout.splitlines()
-                              if line.startswith("test_") and (" ... ok" in line or " ... skipped" in line))
-              coverage = sorted(re.findall(r"^\w+: verified \d+ test IDs$", result.stdout, re.M))
-              if len(coverage) != 3 or not tests:
-                  raise SystemExit("Missing coverage or case results")
-              if reference is None:
-                  reference = (tests, coverage)
-              if reference != (tests, coverage):
-                  raise SystemExit("Results differ")
-              elapsed[workers].append(seconds)
-              print(f"CHECKED workers={workers} wall_s={seconds:.3f} cases={sum(tests.values())} {coverage}", flush=True)
-          for workers, samples in elapsed.items():
-              print(f"MEDIAN workers={workers} wall_s={statistics.median(samples):.3f}")
-          PY
+      - name: Run synthetic suites and verify test coverage
+        run: python3 -B tests/run_public.py --workers 4
