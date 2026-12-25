@@ -383,18 +383,14 @@ def parse_questions(raw: str, expected: Iterable[int], year: int) -> list[dict[s
             if not line:
                 continue
             marker = OPTION_MARKED_RE.match(line)
-            plain_marker = OPTION_PLAIN_2023_RE.match(line) if not marker and year == 2023 else None
-            if marker or plain_marker:
-                if marker:
-                    letter = (marker.group(1) or marker.group(2)).upper()
-                    content = marker.group(3)
-                else:
-                    letter = plain_marker.group(1).upper()
-                    content = plain_marker.group(2)
-                if letter == "Q":
-                    letter = "C"
-                active_option = letter
-                options[letter] = content.strip()
+            if not marker and year == 2023:
+                marker = OPTION_PLAIN_2023_RE.match(line)
+            if marker:
+                # Both formats put the option text after the alternative letter captures.
+                *labels, content = marker.groups()
+                letter = next(label for label in labels if label).upper()
+                active_option = "C" if letter == "Q" else letter
+                options[active_option] = content.strip()
             elif active_option:
                 options[active_option] = append_joined(options[active_option], line)
             else:
@@ -510,19 +506,25 @@ def markdown_article(record: dict[str, object], ingest_date: date) -> str:
         out.extend([f"### {question['number']}.", "", str(question["prompt"]), ""])
         for letter in "ABCD":
             out.extend([f"[{letter}] {question['options'][letter]}", ""])
-    out.extend(
-        [
-            "## 用户作答记录",
-            "",
-            "| 题号 | 用户选择 | 用户把握度 | 备注 | 状态 |",
-            "|---|---|---|---|---|",
-        ]
+
+    def blank_question_table(title: str, *columns: tuple[str, str]) -> None:
+        headers, defaults = zip(*columns)
+        out.extend([f"## {title}", ""])
+        out.append("| 题号 | " + " | ".join(headers) + " | 状态 |")
+        out.append("|" + "---|" * (len(columns) + 2))
+        cells = " | ".join(defaults)
+        for question in questions:
+            out.append(f"| {question['number']} | {cells} | pending |")
+        out.append("")
+
+    blank_question_table(
+        "用户作答记录",
+        ("用户选择", "未提交"),
+        ("用户把握度", "未记录"),
+        ("备注", "待用户作答"),
     )
-    for question in questions:
-        out.append(f"| {question['number']} | 未提交 | 未记录 | 待用户作答 | pending |")
     out.extend(
         [
-            "",
             "## 句子编号 / 逐句精读区",
             "",
             "> 后续逐句精读调用 `kaoyan-english-intensive-reading`。当前只建立原句索引。",
@@ -534,31 +536,22 @@ def markdown_article(record: dict[str, object], ingest_date: date) -> str:
     for idx, (paragraph_no, sentence) in enumerate(sentences, start=1):
         safe_sentence = sentence.replace("|", "\\|")
         out.append(f"| S{idx:02d} | P{paragraph_no} | {safe_sentence} | pending | 待补充 |")
-    out.extend(
-        [
-            "",
-            "## 题目逻辑区",
-            "",
-            "| 题号 | 用户当前问题 | 用户定位 | 用户排除过程 | 状态 |",
-            "|---|---|---|---|---|",
-        ]
+    out.append("")
+    blank_question_table(
+        "题目逻辑区",
+        ("用户当前问题", "未记录"),
+        ("用户定位", "未记录"),
+        ("用户排除过程", "未记录"),
     )
-    for question in questions:
-        out.append(f"| {question['number']} | 未记录 | 未记录 | 未记录 | pending |")
-    out.extend(
-        [
-            "",
-            "## Question Error Records",
-            "",
-            "| 题号 | 我的误选 / 倾向 | 主错因 | 关键证据句 | 复盘提醒 | 状态 |",
-            "|---|---|---|---|---|---|",
-        ]
+    blank_question_table(
+        "Question Error Records",
+        ("我的误选 / 倾向", "未明确"),
+        ("主错因", "待用户作答后记录"),
+        ("关键证据句", "待补充"),
+        ("复盘提醒", "待补充"),
     )
-    for question in questions:
-        out.append(f"| {question['number']} | 未明确 | 待用户作答后记录 | 待补充 | 待补充 | pending |")
     out.extend(
         [
-            "",
             "## 词句候选区",
             "",
             "### 本文词汇 / 词组候选",
@@ -652,7 +645,8 @@ def build(args: argparse.Namespace) -> dict[str, object]:
                     f"({final_token_count}/{source_token_count})"
                 )
             page_range, anchor_status = ANALYSIS_RANGES[year][text_no]
-            raw_rel = f"raw/articles/exam-reading-corpus/{year}/text-{text_no}.json"
+            raw_output = raw_json_path(year, text_no)
+            protected_path = protected_analysis_path(year, text_no)
             record: dict[str, object] = {
                 "schema": "exam_reading_practice_safe_v1",
                 "reference_id": f"EXAM-READING-{year}-T{text_no}",
@@ -670,13 +664,13 @@ def build(args: argparse.Namespace) -> dict[str, object]:
                 "analysis_page_range": page_range,
                 "analysis_anchor_status": anchor_status,
                 "answer_visibility": "hidden_until_review",
-                "protected_analysis_path": protected_analysis_path(year, text_no),
+                "protected_analysis_path": protected_path,
                 "analysis_preprocess_status": (
                     "preprocessed_complete"
-                    if (ROOT / protected_analysis_path(year, text_no)).is_file()
+                    if (ROOT / protected_path).is_file()
                     else "not_built"
                 ),
-                "raw_path": raw_rel,
+                "raw_path": raw_output.relative_to(ROOT).as_posix(),
                 "article_path": article_path(year, text_no, ingest_date),
                 "passage_paragraphs": paragraphs,
                 "questions": questions,
@@ -693,7 +687,7 @@ def build(args: argparse.Namespace) -> dict[str, object]:
                     "visual_verification": "sampled_special_years" if year in {2019, 2021, 2024} else "pending_sample",
                 },
             }
-            write_json(raw_json_path(year, text_no), record)
+            write_json(raw_output, record)
             corpus.append(record)
 
             article_abs = ROOT / str(record["article_path"])
