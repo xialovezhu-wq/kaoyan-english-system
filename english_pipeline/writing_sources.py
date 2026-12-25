@@ -181,6 +181,11 @@ def t3(thread,native):
              original_attachments=originals))
     return Transcript("t3",thread,rows,"t3-authored-v2",gaps,native,streaming).checked()
 
+# Bound the extra basename strings retained during one export, including long Unicode paths.
+_MAX_CACHED_ZIP_MEMBERS = 16_384
+_MAX_CACHED_ZIP_NAME_CHARS = 1_048_576
+
+
 def external_export(path, session, shared=False):
     """Read the named conversation from an original ChatGPT JSON/ZIP export. Inactive branches stay in its original."""
     try:
@@ -188,8 +193,9 @@ def external_export(path, session, shared=False):
     except BadZipFile as exc:
         raise ValidationError("导出压缩包无法完整读取，请补原始导出") from exc
     try:
+        members=archive.namelist() if archive else []
         if archive:
-            paths=[n for n in archive.namelist() if re.fullmatch(r"(?:[^/]+/)?conversations(?:-\d+)?\.json",n)]
+            paths=[n for n in members if re.fullmatch(r"(?:[^/]+/)?conversations(?:-\d+)?\.json",n)]
             valid(paths,"导出包中未找到原始 conversations JSON")
             docs=[]
             for name in paths:
@@ -213,7 +219,8 @@ def external_export(path, session, shared=False):
             if entry.get("message"):chain.append((node,entry["message"]))
             node=entry.get("parent")
         rows=[];visible_originals={}
-        members=archive.namelist() if archive else []
+        cached_names = None
+        lookups = 0
         for node_id,original in reversed(chain):
             m=original if original.get("id") else {**original,"id":"export-position-"+object_sha256([session,node_id])}
             role=(m.get("author") or {}).get("role");meta=m.get("metadata") or {}
@@ -238,8 +245,17 @@ def external_export(path, session, shared=False):
                 elif not aid:gaps.append(m["id"]+":缺多媒体原件定位")
             for a in assets:
                 aid=str(a.get("id",""));clean=bool(re.fullmatch(r"[A-Za-z0-9_-]{4,160}",aid))
-                candidates=[n for n in members if clean and not n.endswith("/") and
-                    (Path(n).name==aid or Path(n).name.startswith((aid+".",aid+"-","file-"+aid+"-")))]
+                candidates = []
+                if archive and clean:
+                    lookups += 1
+                    names = cached_names
+                    if names is None:
+                        names = ("" if n.endswith("/") else Path(n).name for n in members)
+                        if (lookups == 2 and len(members) <= _MAX_CACHED_ZIP_MEMBERS
+                                and sum(map(len, members)) <= _MAX_CACHED_ZIP_NAME_CHARS):
+                            cached_names = names = list(names)
+                    prefixes = (aid + ".", aid + "-", "file-" + aid + "-")
+                    candidates = [n for n, name in zip(members, names) if name == aid or name.startswith(prefixes)]
                 blocks.append({"type":"host_attachment","id":aid,"name":a.get("name"),"bytes":a.get("size")})
                 data=archive.read(candidates[0]) if len(candidates)==1 else None
                 if data is None and clean and not archive:
