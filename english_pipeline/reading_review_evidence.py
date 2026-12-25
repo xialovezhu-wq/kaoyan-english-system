@@ -74,6 +74,7 @@ class _CardText(HTMLParser):
         super().__init__(convert_charrefs=False)
         self.text = text
         self.starts = [0] + [m.end() for m in re.finditer("\n", text)]
+        self._char_pos = self._byte_pos = 0
         self.depth = 0
         self.skip = 0
         self.fragments = []
@@ -90,6 +91,19 @@ class _CardText(HTMLParser):
         if tag in ("script", "style", "template", "noscript") and self.skip:
             self.skip -= 1
 
+    def _byte_offset(self, pos):
+        # Parser positions count characters. Count the original markup and skipped text too.
+        offset = None
+        if pos >= self._char_pos:
+            try:
+                offset = self._byte_pos + len(self.text[self._char_pos:pos].encode())
+            except UnicodeEncodeError:
+                pass  # Retry the full prefix below to preserve the original exception position.
+        if offset is None:
+            offset = len(self.text[:pos].encode())
+        self._char_pos, self._byte_pos = pos, offset
+        return offset
+
     def handle_data(self, data):
         if self.depth and not self.skip and data.strip():
             line, col = self.getpos()
@@ -98,8 +112,8 @@ class _CardText(HTMLParser):
                 (
                     f"card/text/{len(self.fragments)}",
                     data,
-                    len(self.text[:pos].encode()),
-                    len(self.text[: pos + len(data)].encode()),
+                    self._byte_offset(pos),
+                    self._byte_offset(pos + len(data)),
                 )
             )
 
