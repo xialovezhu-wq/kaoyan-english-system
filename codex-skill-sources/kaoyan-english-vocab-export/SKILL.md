@@ -27,9 +27,20 @@ Read these output contracts on first use; reuse unchanged references. The curren
 
 ## Workflow
 
-1. Resolve the requested article in the native catalog. Its canonical source_id and verified reference_id select the same version and package set. Use the canonical ID for a new handoff.
-2. For a formal-ready article, run `python3 scripts/english_vocab_handoff.py --source-id ID` after formal closure. Continue from the returned local snapshot in this same session. Do not override, merge or fall back between the official and OpenCode providers.
-3. Read the handoff's verified english_article_completion_receipt_v2 with exact package_ids/package_sha256s and its freshly read formal_version. An older explicit output-only export may still be produced through references/article-completion-contract.md, but it must not be called formal-ready.
+1. Resolve the article in the native catalog. Whichever ID was supplied, collect
+   local and pointer-verified archived packages under both the canonical `source_id`
+   and its verified `reference_id`. Count each `package_id` once. Stop for source
+   review if either ID overlaps another article or a matching package's `source_hash`
+   differs from the registered version, even when the canonical ID is unique.
+2. For a snapshot check, report its coverage and gaps, then stop. An explicitly requested
+   output-only export follows references/article-completion-contract.md. Its snapshot
+   proves package coverage only and grants no formal write authority.
+3. For a formal-ready export, a pending package under either ID blocks the whole
+   handoff. After all packages close, run `python3 scripts/english_vocab_handoff.py --source-id ID`
+   with the canonical ID. Verify the exact `package_ids` and `package_sha256s` in
+   `english_article_completion_receipt_v2` and the handoff's fresh `formal_version`.
+   Continue in this session without switching, merging or falling back between
+   the official and OpenCode providers.
 4. Reopen the article and the exact package snapshot, including packages reached by
    existing exact local archive pointers. Preserve their complete conversations and
    attachments. Missing archives remain explicit gaps; do not scan T9 or replace raw
@@ -39,10 +50,11 @@ Read these output contracts on first use; reuse unchanged references. The curren
    reactivation that supersedes older mastery. Support is a bounded locator/context
    aid, not an article-completeness authority. Personal teaching hints, guided
    revisions and words present in an earlier export do not set mastery or exclusion.
-6. Exclude currently mastered and review-excluded items using the effective ledger,
-   then compare master_bank and deduplicate. Keep historical mastery proof when a
-   later real failure reactivates an item. A same-sense bank match remains in this
-   article's output with its existing ID; bank presence alone is not an exclusion.
+6. Apply current mastery and review exclusions from the effective ledger first.
+   Preserve earlier proof when a later recorded failure reactivates an item.
+   Keep same-sense `master_bank` matches in the list. When deduplicating, show
+   the existing bank ID and retain each occurrence's source sentence and package
+   evidence. Separate a different sense only with exact article evidence.
 7. Produce the A/B/C list from source-backed words, phrases and structures. Compute
    final A/B/C at article completion rather than freezing it in sentence-support.
 8. Run any grounded-example or SP selector only for final selected A/B items, not in
