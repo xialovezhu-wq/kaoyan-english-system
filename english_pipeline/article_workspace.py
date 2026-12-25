@@ -82,9 +82,9 @@ def saved_section(db, state, uid):
     return body
 
 
-def verified(repo, root, state):
+def verified(repo, root, state, *, meta_only=False):
     try:
-        source = read_article(repo, root, state["entity_key"])
+        source = read_article(repo, root, state["entity_key"], version_only=meta_only)
     except (OSError, PipelineError, ValueError, KeyError) as exc:
         raise ValidationError("source_changed") from exc
     if source["source_version"] != state["source_version"]:
@@ -264,7 +264,7 @@ def project(repo, root, key, *, since=None, epoch=None, meta_only=False):
         state = head(db)
         if not state:
             raise ValidationError("article_unavailable")
-        article = verified(repo, root, state)
+        article = verified(repo, root, state, meta_only=meta_only)
         meta = metadata(state)
         if meta_only:
             return {**meta, "focus_anchors":state["originals"]}

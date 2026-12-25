@@ -1,14 +1,17 @@
 """Exact, practice-safe material for the local article projection."""
 from __future__ import annotations
 
+import io
+import json
 import re
+import weakref
 from pathlib import Path
 
 from . import reading_preparation as reading
 from .answer_safety import contains_answer_signal
 from .errors import ValidationError
 from .expression_comparison import _excerpt
-from .util import atomic_write_json, load_json, object_sha256, sentence_sha256, text_sha256
+from .util import atomic_write_json, bytes_sha256, load_json, object_sha256, sentence_sha256, text_sha256
 
 KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,159}")
 UNIT = re.compile(r"(?:S[0-9]{2,}|Q[1-9][0-9]*)")
@@ -36,17 +39,37 @@ def supplied_material(root, messages, session, reference):
     return key
 
 
-def read_article(repo: Path, root: Path, key: str):
+# One immutable entry per worker. No document, path, session or access state is retained.
+_last_temporary_version = None
+
+
+def read_article(repo: Path, root: Path, key: str, *, version_only=False):
+    global _last_temporary_version
     checked_key(key)
+    stamp = None
     if key.startswith("TEMP-"):
-        doc = load_json(root / "materials" / (key + ".json"))
+        path = root / "materials" / (key + ".json")
+        split = reading._sentences
+        if version_only:
+            # Reread every byte. File times and the document's own hash cannot attest to its contents.
+            raw = path.read_bytes()
+            stamp = (bytes_sha256(bytes(path.absolute())), bytes_sha256(raw))
+            cached = _last_temporary_version
+            if cached and cached[0]() is split and cached[1] == stamp:
+                return {"source_version": cached[2]}
+            with io.TextIOWrapper(io.BytesIO(raw), encoding="utf-8") as handle:
+                doc = json.load(handle)
+            if not isinstance(doc, dict):
+                raise ValueError(f"expected JSON object: {path}")
+        else:
+            doc = load_json(path)
         quote, origin = doc["original"], doc["origin"]
         if (doc["source_hash"] != text_sha256(quote) or doc["source_id"] != key or
                 key != "TEMP-" + object_sha256([origin["session"], origin["message_id"], text_sha256(quote)])[:32]):
             raise ValidationError("temporary_material_changed")
         units = []
         for n, paragraph in enumerate(re.split(r"\n\s*\n", quote.strip()), 1):
-            for sentence in reading._sentences(paragraph.strip()):
+            for sentence in split(paragraph.strip()):
                 units.append(dict(unit_id=f"S{len(units)+1:02d}", paragraph_id=f"P{n:02d}",
                                   kind="article", text=sentence, text_sha256=text_sha256(sentence)))
         rec = {**doc, "units": units, "questions": []}
@@ -66,7 +89,13 @@ def read_article(repo: Path, root: Path, key: str):
             u["unit_id"].split("-", 1)[1]: u["text"] for u in question["units"]}}
     if not sections or not all(UNIT.fullmatch(uid) for uid in sections):
         raise ValidationError("invalid_article_structure")
-    return dict(binding=binding, source_version=object_sha256(binding), sections=sections)
+    version = object_sha256(binding)
+    if stamp is not None:
+        # Publish only after all checks. Concurrent misses can replace, never mix, entries.
+        _last_temporary_version = (weakref.ref(split), stamp, version)
+    if version_only:
+        return {"source_version": version}
+    return dict(binding=binding, source_version=version, sections=sections)
 
 
 def originals(article, allowed, active):
