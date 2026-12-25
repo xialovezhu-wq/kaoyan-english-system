@@ -85,6 +85,23 @@ class PublicRunnerTests(unittest.TestCase):
         for owner, hook in ((Writing, "setUpClass"), (module, "tearDownModule")):
             with patch.object(owner, hook, create=True):
                 self.assertEqual([s for s in runner.partition(cases, 4) if s], [cases])
+                self.assertEqual([s for s in runner.partition(cases, 4, checked_cache=True,
+                                                              reader_startup=True) if s], [cases])
+
+        for size in (4, 20):
+            modules = [type("Example", (unittest.TestCase,), {"__module__": f"example_{i}"})()
+                       for i in range(size)]
+            for count in (1, 2, 4):
+                for cached in (False, True):
+                    with self.subTest(size=size, workers=count, cached=cached):
+                        plain = runner.partition(modules, count, checked_cache=cached)
+                        reserved = runner.partition(modules, count, checked_cache=cached, reader_startup=True)
+                        self.assertTrue(all(reserved))
+                        self.assertCountEqual([t for shard in reserved for t in shard], modules)
+                        if cached and count == 4 and size > count:
+                            self.assertLess(min(map(len, reserved)), min(map(len, plain)))
+                        else:
+                            self.assertEqual(reserved, plain)
 
     def test_worker_rejects_failures_unknown_skips_and_empty_discovery(self):
         def skipped():
