@@ -133,7 +133,12 @@ def _lookup(conn, item: str, *, scope="main", mode="lemma", exam_examples=0) -> 
     if (mode == "lemma" and not is_phrase and any(literal.values())
             and (not form_candidates or (normalized == requested and requested not in form_candidates))):
         effective_mode = "surface"
-    count = _phrase_counts(conn, normalized, effective_mode, scope) if is_phrase else _word_counts(conn, normalized, effective_mode, scope)
+    if normalized == requested and effective_mode == "surface":
+        count = literal.copy()
+    elif is_phrase:
+        count = _phrase_counts(conn, normalized, effective_mode, scope)
+    else:
+        count = _word_counts(conn, normalized, effective_mode, scope)
     forms = [] if is_phrase else [dict(r) for r in conn.execute(
         """SELECT o.surface,COUNT(*) AS n,SUM(p.series='I') AS I,SUM(p.series='II') AS II
         FROM occurrences o JOIN units u ON u.id=o.unit_id JOIN papers p ON p.id=u.paper_id
@@ -203,8 +208,12 @@ def _vocabulary_reference(conn, item: str, form: str, mode: str) -> dict:
     if reason:
         return {"status": "unavailable", "reason": reason, "counts": None, "translations": [], "senses": []}
     reference = _lookup(conn, item, mode=mode)
-    reference["source_form_counts"] = (_phrase_counts(conn, form, "surface", "main")
-                                       if " " in form else _word_counts(conn, form, "surface", "main"))
+    if form == reference["requested_item"]:
+        reference["source_form_counts"] = reference["exact_counts"].copy()
+    elif " " in form:
+        reference["source_form_counts"] = _phrase_counts(conn, form, "surface", "main")
+    else:
+        reference["source_form_counts"] = _word_counts(conn, form, "surface", "main")
     return reference
 
 
