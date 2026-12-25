@@ -398,6 +398,27 @@ def crop_page(
         crop.save(output, dpi=(dpi, dpi))
 
 
+def _run_tesseract(crop_path: Path, base: Path) -> None:
+    subprocess.run(
+        [
+            "tesseract",
+            str(crop_path),
+            str(base),
+            "-l",
+            "eng",
+            "--psm",
+            "6",
+            "-c",
+            "preserve_interword_spaces=1",
+            "txt",
+            "tsv",
+        ],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
 def ensure_ocr(
     pdf: Path,
     page: int,
@@ -419,24 +440,7 @@ def ensure_ocr(
     rendered = render_page(pdf, page, dpi, temp_dir)
     crop_path = temp_dir / f"page-{page:03d}-{dpi}dpi-{column}.png"
     crop_page(rendered, column, crop_path, dpi, ratios=crop_ratios)
-    subprocess.run(
-        [
-            "tesseract",
-            str(crop_path),
-            str(base),
-            "-l",
-            "eng",
-            "--psm",
-            "6",
-            "-c",
-            "preserve_interword_spaces=1",
-            "txt",
-            "tsv",
-        ],
-        check=True,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
+    _run_tesseract(crop_path, base)
     return txt, tsv
 
 
@@ -509,6 +513,10 @@ def crop_candidate_score(rows: Sequence[dict[str, object]], page: int) -> tuple[
     }
 
 
+def _right_crop_ratios(start: float) -> tuple[float, float, float, float]:
+    return (start, *CROP_RATIOS["right"][1:])
+
+
 def build_adaptive_right_ocr(
     pdf: Path, page: int, temp_dir: Path
 ) -> dict[str, object]:
@@ -522,30 +530,13 @@ def build_adaptive_right_ocr(
     for start in RIGHT_CROP_START_CANDIDATES:
         parsed: dict[int, list[OCRRow]] = {}
         raw_paths: dict[int, tuple[Path, Path]] = {}
-        ratio = (start, CROP_RATIOS["right"][1], CROP_RATIOS["right"][2], CROP_RATIOS["right"][3])
+        ratio = _right_crop_ratios(start)
         for dpi in (300, 150):
             token = f"{int(round(start * 1000)):03d}"
             crop_path = temp_dir / f"adaptive-p{page:03d}-{dpi}dpi-x{token}.png"
             crop_page(rendered[dpi], "right", crop_path, dpi, ratios=ratio)
             base = temp_dir / f"adaptive-p{page:03d}-{dpi}dpi-x{token}"
-            subprocess.run(
-                [
-                    "tesseract",
-                    str(crop_path),
-                    str(base),
-                    "-l",
-                    "eng",
-                    "--psm",
-                    "6",
-                    "-c",
-                    "preserve_interword_spaces=1",
-                    "txt",
-                    "tsv",
-                ],
-                check=True,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
+            _run_tesseract(crop_path, base)
             txt = base.with_suffix(".txt")
             tsv = base.with_suffix(".tsv")
             parsed[dpi], _rejected = parse_tsv(tsv, page, dpi, "right")
@@ -1349,6 +1340,16 @@ def load_strategic_review() -> list[dict[str, object]]:
     return rows
 
 
+_STRATEGIC_METADATA_FIELDS = (
+    "evidence",
+    "review_scope",
+    "reviewed_on",
+    "match_type",
+    "writing_form",
+    "notes",
+)
+
+
 def validate_strategic_review(
     entries: Sequence[dict[str, object]],
     overlay_rows: Sequence[dict[str, object]],
@@ -1422,14 +1423,7 @@ def validate_strategic_review(
         strategic_metadata = entry.get("strategic_review")
         if not isinstance(strategic_metadata, dict):
             raise RuntimeError(f"战略核验 overlay 缺词条元数据：{entry_id}")
-        for key in (
-            "evidence",
-            "review_scope",
-            "reviewed_on",
-            "match_type",
-            "writing_form",
-            "notes",
-        ):
+        for key in _STRATEGIC_METADATA_FIELDS:
             if key in review and strategic_metadata.get(key) != review.get(key):
                 raise RuntimeError(f"战略核验 overlay 元数据不一致：{entry_id} / {key}")
 
@@ -1483,16 +1477,7 @@ def apply_strategic_review(
             continue
         entry["verification_status"] = "verified_manual_visual"
         entry["strategic_review"] = {
-            key: review[key]
-            for key in (
-                "evidence",
-                "review_scope",
-                "reviewed_on",
-                "match_type",
-                "writing_form",
-                "notes",
-            )
-            if key in review
+            key: review[key] for key in _STRATEGIC_METADATA_FIELDS if key in review
         }
     return overlay_rows, validate_strategic_review(entries, overlay_rows)
 
@@ -1563,6 +1548,17 @@ def markdown_table_escape(value: object) -> str:
     return str(value).replace("|", "\\|").replace("\n", " ")
 
 
+def _sample_matches(audits: Sequence[dict[str, object]]) -> tuple[list[dict[str, object]], int]:
+    sample = [row for row in audits if row.get("sample_member")]
+    return sample, sum(row["pre_correction_result"] == "match" for row in sample)
+
+
+def _visual_coverage(entries: Sequence[dict[str, object]]) -> str:
+    expected = sum(sum(counts) for counts in PAGE_COLUMN_VISUAL_COUNTS.values())
+    actual = sum(int(row["pdf_page"]) in PAGE_COLUMN_VISUAL_COUNTS for row in entries)
+    return f"- 独立页栏覆盖抽样：15 页 × 2 栏，印刷 {expected} 条，产物 {actual} 条"
+
+
 def write_wiki(
     source_pdf: Path,
     generated_date: str,
@@ -1574,12 +1570,8 @@ def write_wiki(
     manual_audit_rows: Sequence[dict[str, object]],
     strategic_review_rows: Sequence[dict[str, object]],
 ) -> None:
-    sample_rows = [row for row in manual_audit_rows if row.get("sample_member")]
-    pre_matches = sum(row["pre_correction_result"] == "match" for row in sample_rows)
-    visual_expected = sum(sum(counts) for counts in PAGE_COLUMN_VISUAL_COUNTS.values())
-    visual_actual = sum(
-        int(row["pdf_page"]) in PAGE_COLUMN_VISUAL_COUNTS for row in entries
-    )
+    sample_rows, pre_matches = _sample_matches(manual_audit_rows)
+    visual_coverage = _visual_coverage(entries)
     lines = [
         "# 大纲词汇参考库",
         "",
@@ -1606,7 +1598,7 @@ def write_wiki(
         f"- 其中作文地基战略视觉核验 overlay：{len(strategic_review_rows)} 条；它们与原 35 条基线核验无重叠。",
         f"- 可检索候选层：{len(entries)} 条 occurrence；现场目视后可直接引用层：{status_counts.get('verified_manual_visual', 0)} 条；其余 {len(entries) - status_counts.get('verified_manual_visual', 0)} 条命中时执行 on-demand visual。",
         f"- 人工分层边界抽样：校正前 {pre_matches}/{len(sample_rows)}（{pre_matches / len(sample_rows):.1%}），校正层后 {len(sample_rows)}/{len(sample_rows)}；另有 {len(MANUAL_CORRECTION_CASES)} 项定向校正、{len(MANUAL_REJECT_CASES)} 项定向 reject。该抽样刻意覆盖难页，不外推为全库准确率。",
-        f"- 独立页栏覆盖抽样：15 页 × 2 栏，印刷 {visual_expected} 条，产物 {visual_actual} 条；逐栏计数见验证报告。",
+        f"{visual_coverage}；逐栏计数见验证报告。",
         f"- 待复核：{sum(count for status, count in status_counts.items() if 'pending_review' in status)} 条。",
         "- 完整差异、边界证据和疑似错误见 [[wiki/validation/大纲词汇参考库验证报告|验证报告]]。",
         "",
@@ -1669,14 +1661,8 @@ def write_report(
     strategic_review_rows: Sequence[dict[str, object]],
 ) -> None:
     pending = [entry for entry in entries if "pending_review" in str(entry["verification_status"])]
-    sample_rows = [row for row in manual_audit_rows if row.get("sample_member")]
-    manual_pre_matches = sum(
-        row["pre_correction_result"] == "match" for row in sample_rows
-    )
-    visual_expected = sum(sum(counts) for counts in PAGE_COLUMN_VISUAL_COUNTS.values())
-    visual_actual = sum(
-        int(row["pdf_page"]) in PAGE_COLUMN_VISUAL_COUNTS for row in entries
-    )
+    sample_rows, manual_pre_matches = _sample_matches(manual_audit_rows)
+    visual_coverage = _visual_coverage(entries)
     lines = [
         "# 大纲词汇参考库验证报告",
         "",
@@ -1693,7 +1679,7 @@ def write_report(
         f"- 未抽到词头的正文页：{', '.join(f'p{p}' for p in missing_pages) if missing_pages else '无'}。",
         "- 未为满足 5746 目标而补齐、复制或猜造任何词头。",
         f"- 人工分层边界抽样：校正前 {manual_pre_matches}/{len(sample_rows)}（{manual_pre_matches / len(sample_rows):.1%}）；校正层后 {len(sample_rows)}/{len(sample_rows)}。另有 {len(MANUAL_CORRECTION_CASES)} 项定向校正、{len(MANUAL_REJECT_CASES)} 项定向 reject。样本刻意覆盖 p71 / p88 边界，不可外推为全库随机准确率。",
-        f"- 独立页栏覆盖抽样：15 页 × 2 栏，印刷 {visual_expected} 条，产物 {visual_actual} 条。",
+        f"{visual_coverage}。",
         "",
         "## 来源证据",
         "",
@@ -1901,12 +1887,7 @@ def build(args: argparse.Namespace) -> dict[str, object]:
                     source_pdf, page, temp_dir
                 )
             selected_start = float(crop_selection_by_page[page]["selected_start_ratio"])
-            selected_right_ratio = (
-                selected_start,
-                CROP_RATIOS["right"][1],
-                CROP_RATIOS["right"][2],
-                CROP_RATIOS["right"][3],
-            )
+            selected_right_ratio = _right_crop_ratios(selected_start)
             for column in ("left", "right"):
                 rows_by_dpi: dict[int, list[OCRRow]] = {}
                 for dpi in (args.primary_dpi, args.secondary_dpi):
@@ -1928,9 +1909,9 @@ def build(args: argparse.Namespace) -> dict[str, object]:
                 fused = fuse_rows(
                     rows_by_dpi[args.primary_dpi], rows_by_dpi[args.secondary_dpi]
                 )
+                # fuse_rows marks matching single-character candidates as pending too.
                 needs_tertiary = any(
                     "pending_review" in str(row["verification_status"])
-                    or len(str(row["normalized"])) <= 1
                     for row in fused
                 )
                 if needs_tertiary:
@@ -2026,10 +2007,7 @@ def build(args: argparse.Namespace) -> dict[str, object]:
         audit["observed_after"] = entry["normalized"]
         audit["verification_status"] = entry["verification_status"]
     jsonl_write(MANUAL_REVIEW_PATH, manual_audit_rows)
-    sample_audit_rows = [audit for audit in manual_audit_rows if audit.get("sample_member")]
-    manual_pre_matches = sum(
-        audit["pre_correction_result"] == "match" for audit in sample_audit_rows
-    )
+    sample_audit_rows, manual_pre_matches = _sample_matches(manual_audit_rows)
     manual_post_matches = sum(
         audit["post_correction_result"] == "match" for audit in sample_audit_rows
     )
@@ -2461,9 +2439,7 @@ def verify_outputs(*, strict_count: bool) -> dict[str, object]:
         "no_forbidden_structured_fields": True,
         "no_padding_or_fabrication": True,
         "section_counts": dict(section_counts),
-        "verified_manual_visual": sum(
-            row.get("verification_status") == "verified_manual_visual" for row in entries
-        ),
+        "verified_manual_visual": actual_verified,
         "baseline_verified_manual_visual": BASELINE_MANUAL_VERIFIED_COUNT,
         "strategic_visual_review": len(strategic_review),
         "manual_sample_pre_correction": "26/30",

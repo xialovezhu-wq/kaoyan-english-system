@@ -15,7 +15,6 @@ import json
 import re
 import shutil
 import subprocess
-import sys
 from datetime import date
 from difflib import SequenceMatcher
 from pathlib import Path
@@ -157,10 +156,7 @@ def render_and_ocr_page(
     pdf_text = run(
         ["pdftotext", "-f", str(page), "-l", str(page), "-layout", str(source_pdf), "-"]
     ).stdout.strip()
-    try:
-        image_path.unlink()
-    except FileNotFoundError:
-        pass
+    image_path.unlink(missing_ok=True)
 
     payload = {
         "schema": PAGE_SCHEMA,
@@ -230,7 +226,9 @@ def find_question_anchor(
     preferred_pages: list[int] | None = None,
 ) -> tuple[int, float]:
     target = normalize_english(prompt)
-    target_tokens = set(target.split())
+    words = target.split()
+    target_tokens = set(words)
+    first_tokens = words[:3]
     preferred_page_set = set(preferred_pages or [])
     best_index = -1
     best_score = -1.0
@@ -244,7 +242,6 @@ def find_question_anchor(
             overlap = len(target_tokens & candidate_tokens) / max(1, len(target_tokens))
             sequence = SequenceMatcher(None, target, candidate[: max(len(target) * 2, 80)]).ratio()
             number_bonus = 0.12 if re.search(rf"(?:^|\s){question_number}(?:\.|\s)", window) else 0.0
-            first_tokens = target.split()[:3]
             first_bonus = 0.08 if first_tokens and all(token in candidate_tokens for token in first_tokens) else 0.0
             # Answer-key summaries near the front of a Text can repeat an exact
             # question prompt before the publisher's full question analysis.
@@ -282,6 +279,11 @@ def flatten_page_lines(page_payloads: list[dict[str, Any]]) -> list[dict[str, An
     return flattened
 
 
+def _is_heading(text: str, marker: str) -> bool:
+    pattern = rf"^(?:[>〉7]\s*)?{marker}(?=$|[^A-Za-z0-9])"
+    return re.match(pattern, str(text).strip(), re.IGNORECASE) is not None
+
+
 def is_next_part_heading(text: str) -> bool:
     """Return True for a short OCR heading that starts the following Part B.
 
@@ -289,25 +291,17 @@ def is_next_part_heading(text: str) -> bool:
     used for Text 4's final question and only when Part B begins the OCR line.
     """
 
-    normalized = str(text).strip()
-    return bool(
-        re.match(
-            r"^(?:[>〉7]\s*)?Part\s*B(?=$|[^A-Za-z0-9])",
-            normalized,
-            re.IGNORECASE,
-        )
-    )
+    return _is_heading(text, r"Part\s*B")
 
 
 def is_next_text_heading(text: str, text_no: int) -> bool:
-    normalized = str(text).strip()
-    return bool(
-        re.match(
-            rf"^(?:[>〉7]\s*)?Text\s*{text_no}(?=$|[^A-Za-z0-9])",
-            normalized,
-            re.IGNORECASE,
-        )
-    )
+    return _is_heading(text, rf"Text\s*{text_no}")
+
+
+def _starts_next_section(text: str, text_no: int) -> bool:
+    if text_no == 4:
+        return is_next_part_heading(text)
+    return is_next_text_heading(text, text_no + 1)
 
 
 def normalize_key_entry(
@@ -436,17 +430,10 @@ def build_text_record(
             end_index = ordered[position + 1][0]
         else:
             end_index = len(lines)
-            next_text = text_no + 1
-            if next_text <= 4:
-                for candidate in range(start_index + 1, len(lines)):
-                    if is_next_text_heading(str(lines[candidate]["text"]), next_text):
-                        end_index = candidate
-                        break
-            else:
-                for candidate in range(start_index + 1, len(lines)):
-                    if is_next_part_heading(str(lines[candidate]["text"])):
-                        end_index = candidate
-                        break
+            for candidate in range(start_index + 1, len(lines)):
+                if _starts_next_section(str(lines[candidate]["text"]), text_no):
+                    end_index = candidate
+                    break
         block = lines[start_index:end_index]
         block_text = "\n".join(str(item["text"]) for item in block).strip()
         block_pages = sorted({int(item["page"]) for item in block})
@@ -720,28 +707,22 @@ def verify() -> dict[str, Any]:
             if len(questions) != 5:
                 failures.append(f"{year} T{text_no}: question analysis count={len(questions)}")
             for item in questions:
-                qid = (year, int(item.get("question_number", -1)))
+                number = int(item.get("question_number", -1))
+                qid = (year, number)
                 if qid in answer_ids:
                     failures.append(f"duplicate question {qid}")
                 answer_ids.add(qid)
                 if len(str(item.get("analysis_text", "")).strip()) < 120:
                     failures.append(f"{year} T{text_no} Q{item.get('question_number')}: empty/short analysis")
-                if text_no == 4 and int(item.get("question_number", -1)) == 40:
-                    if any(is_next_part_heading(line) for line in str(item.get("analysis_text", "")).splitlines()):
-                        failures.append(f"{year} T{text_no} Q40: next Part B leaked into analysis block")
-                if text_no < 4 and int(item.get("question_number", -1)) == max(expected):
-                    if any(
-                        is_next_text_heading(line, text_no + 1)
-                        for line in str(item.get("analysis_text", "")).splitlines()
-                    ):
-                        failures.append(
-                            f"{year} T{text_no} Q{max(expected)}: next Text leaked into analysis block"
-                        )
+                if number == max(expected) and any(
+                    _starts_next_section(line, text_no) for line in str(item.get("analysis_text", "")).splitlines()
+                ):
+                    heading = "Part B" if text_no == 4 else "Text"
+                    failures.append(f"{year} T{text_no} Q{number}: next {heading} leaked into analysis block")
                 if item.get("correct_answer") != answer_key.get(str(item.get("question_number"))):
                     failures.append(f"{year} T{text_no} Q{item.get('question_number')}: answer mismatch within record")
                 if not item.get("analysis_source_pages") or not item.get("answer_evidence_page"):
                     failures.append(f"{year} T{text_no} Q{item.get('question_number')}: missing source page")
-                number = int(item.get("question_number", -1))
                 if item.get("answer_evidence_pages") != expected_pages.get(number):
                     failures.append(f"{year} T{text_no} Q{number}: evidence pages differ from verified audit")
                 preprocessed_pages = set(record.get("preprocessed_source_pages", []))
@@ -850,7 +831,7 @@ def main() -> None:
     ensure_tools()
     key_payload = json.loads(args.answer_keys.read_text(encoding="utf-8"))
     keys = key_payload.get("answer_keys", key_payload)
-    built = []
+    built_count = 0
     for year in range(args.start_year, args.end_year + 1):
         text_numbers = [args.text_no] if args.text_no else list(range(1, 5))
         for text_no in text_numbers:
@@ -862,23 +843,18 @@ def main() -> None:
                 dpi=args.dpi,
                 generated_date=args.date,
             )
-            built.append(
-                {
-                    "analysis_id": record["analysis_id"],
-                    "questions": len(record["questions"]),
-                    "source_pages": len(record["preprocessed_source_pages"]),
-                    "minimum_anchor_score": record["quality"]["minimum_anchor_score"],
-                }
-            )
-            print(
-                json.dumps(
-                    {"status": "built", **built[-1]}, ensure_ascii=False
-                ),
-                flush=True,
-            )
+            summary = {
+                "status": "built",
+                "analysis_id": record["analysis_id"],
+                "questions": len(record["questions"]),
+                "source_pages": len(record["preprocessed_source_pages"]),
+                "minimum_anchor_score": record["quality"]["minimum_anchor_score"],
+            }
+            print(json.dumps(summary, ensure_ascii=False), flush=True)
+            built_count += 1
     if args.build_index:
         build_index(args.date)
-    print(json.dumps({"built": len(built), "year_range": [args.start_year, args.end_year]}, ensure_ascii=False))
+    print(json.dumps({"built": built_count, "year_range": [args.start_year, args.end_year]}, ensure_ascii=False))
 
 
 if __name__ == "__main__":
