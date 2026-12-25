@@ -17,18 +17,25 @@ description: 英语科代表按提交范围正式入库。阅读按原话核词�
 
 **英语科代表 · 作文日终入库** 收到作文会话链接或“今天作文结束并入库”按[作文每日记忆](../kaoyan-english-intensive-reading/references/writing-daily-memory.md)的 receive --commit 补存并续至正式提交、个人摘要、索引与新读者验回。只下课先快存。大作文正式批沿同一 writer 将 theme_uses 对到本人原句、手稿、实际帮助与结果；逐条验回 theme_results、到期项目和仍待练写的讲义词或预测角度。含作文的批次逐包回看本人原话、首稿和实际改句。明确选定、改选、撤回、反复主动使用、提示后亲自采用各按原证据写入[个人作文习惯](../kaoyan-english-intensive-reading/references/writing-daily-memory.md#个人作文习惯)的 habit_choices，注明帮助及具体用法。单独的教师示范归备课资料。沿原 writer 回执更新 habits-current 和[个人模板取词库](../kaoyan-english-intensive-reading/references/large-essay-themes.md#按预测为个人模板取词)，从作文课前入口读回同一版本，并按本批场景核对实际变动。
 
-
-用户单独要求通查“开始英语正式入库”时，默认覆盖截至上海当日、缺少可信终态的包。指定会话、文章、日期、截止日、only-today 或包集合时按指定范围。单次真实作答回流按[学习回流](references/learning-backflow-contract.md)限定该事件。仅要求查看时用只读参数。快存与日终编纂各有触发条件。
+**先按用户指定的范围收件。** 指定会话、文章或包时只取对应包。通查“开始英语正式入库”时，日期是截止日（`--cutoff-date`，默认上海当日），覆盖该日及以前尚未收口的包。明确只办该日才加 `--only-today`。单次真实作答回流按[学习回流](references/learning-backflow-contract.md)限定该事件。快存与日终编纂各有触发条件。
 
 对 WRCOURSE- 来源沿[随课入库契约](../kaoyan-english-intensive-reading/references/writing-workspace.md)在本批 typed actions 中保留原稿、提示和真实修订。成功提交后按该契约 readback，原回执恢复未完成的后处理。
 
 ## 按原学习日编纂
 
-1. 在英语项目运行 `python3 scripts/english_learning_pipeline.py plan-local-intake`。按[清单合同](references/backlog-gate-contract.md)核对逐日范围、已有终态和待恢复组件。空清单返回 NOOP。旧事件处置也在该合同中。
-2. 每日按该清单的 local_review_id 和精确包 ID 运行 `freeze-nightly`。核读完整包、原始对话、附件与正式快照。以 `author-local-day` 编成逐包动作和句子支撑，作者判断与原始证据分别保留。[编纂与事务](references/nightly-curation-contract.md)给出 author、失败恢复和采用依据。[动作合同](references/typed-actions-contract.md)与[句子支撑](references/sentence-support-contract.md)适用于新提交。
-3. 在同一 manifest 上完成 dry-run 和支撑预检，再按 batch_id 授权唯一 writer。沿原 `formal.lock`、预哈希与幂等回执提交一次。遇到超时先查原事务和 journal，已提交只续未完成的后置步骤。需要重新判定的包留为未决，继续处理独立项。
+在英语项目运行 `python3 scripts/english_learning_pipeline.py plan-local-intake`。**只查看**时加 `--no-persist`，已有清单则用 `run-backlog --plan <清单路径>` 预览 `would_freeze` 和 `would_resume`，到此为止。核对[清单](references/backlog-gate-contract.md)的 `plan_id`、`plan_canonical_sha256` 和逐日包范围，获准执行该清单才给 `run-backlog` 加 `--apply --authorization <plan_id>`。
+
+暂存目录清空后，原提交仍可能缺句子支撑或记忆回执。清单核过这些欠项且范围内 `packages` 为空才报 `NOOP`。实际包数和旧事件审计中的 `user_removed` 数分开报告。按原 `study_date` 升序分日办理，逐包核对清单日期和指定范围，未决或损坏的包单列，继续处理独立项。
+
+1. **先核已有提交。** 中断先查原事务和 journal，`recovery_required` 只恢复该事务。用 `validate-formal-receipt --writer-receipt <原回执>` 核对 `receipt_id`、`batch_id` 和包哈希。已提交的包（含 `PARTIAL` 中完成的部分）只补 `pending_component`，不重编或重跑 apply。缺 `support_refresh` 时用原 manifest、预检绑定的提案和 writer 回执刷新[句子支撑](references/sentence-support-contract.md)，核过索引版本与支撑审计再展示、归档。
+2. **只冻结待编纂的包。** 用清单的 `local_review_id` 和该日 `pending` 包的精确 ID 运行 `freeze-nightly`。核读完整包、原始对话、附件与正式快照。用 `author-local-day` 依[动作合同](references/typed-actions-contract.md)编成逐包动作和句子支撑，作者判断与原始证据分别保留。
+3. **新提交按批次授权。** 依[编纂与事务](references/nightly-curation-contract.md)对同一 manifest 和动作完成 dry-run 和支撑预检，获准写入后给 `apply-nightly` 传 `--support-preflight <预检回执> --apply --authorization <batch_id>`。唯一 writer 沿原 `formal.lock`、预哈希与幂等回执提交一次。
 
 ## 完成与读回
+
+**先核整包的答案权限，再决定图片去向。** 受保护、权限不明或讲解包里的原题图也受保护。受保护的展示素材只放在 `raw/protected/conversation-assets`。仅答案安全且已绑定文章的练习素材可进入 `raw/articles/_display_assets`，其他仅归档。保持包内原件不变，页面只嵌入库内相对路径。核对展示回执和正式引用扫描，不能留下临时包或外盘绝对路径。
+
+按[收口条件](references/backlog-gate-contract.md)分别核对已完成、已消费、待本人、失败和待归档的包，每包只计一次。归档回执与精确定位读回后，按原流程核对清理意向、指针和最终清理回执。中断就从原回执续办，分别报告本次新提交次数及尚欠的步骤。
 
 **个人结论要能从同一篇、同一题步的本人原件读回。** 编纂时写清本人当时怎么理解或落笔、看过什么帮助、实际改了哪一点，以及下次要独立检查的动作。本人选择写法与评价教法分别取证。概览从现行摘要开始，遇到引句、稿次、冲突或后到的旧课再定点核原件。新回执按教学入口实际返回的观察、稿次与帮助条件验收。若中断，分别记下停在哪一步、哪个 writer 回执已提交、还有哪项读回待补。
 
