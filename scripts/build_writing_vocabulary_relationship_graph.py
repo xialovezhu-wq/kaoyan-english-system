@@ -20,6 +20,7 @@ import sys
 import tempfile
 import unicodedata
 from collections import Counter, defaultdict
+from itertools import zip_longest
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -253,17 +254,24 @@ def read_jsonl(path: Path) -> list[dict[str, Any]]:
 def read_csv_rows(path: Path, expected_fields: list[str]) -> list[dict[str, str]]:
     try:
         with path.open("r", encoding="utf-8-sig", newline="") as handle:
-            reader = csv.DictReader(handle)
-            if reader.fieldnames != expected_fields:
+            reader = csv.reader(handle)
+            header = next(reader, None)
+            if header != expected_fields:
                 raise GraphError(
                     f"CSV header mismatch in {relpath(path)}: "
-                    f"expected {expected_fields}, got {reader.fieldnames}"
+                    f"expected {expected_fields}, got {header}"
                 )
             rows: list[dict[str, str]] = []
-            for line_no, row in enumerate(reader, start=2):
-                if None in row:
+            while True:
+                line_no = reader.line_num + 1
+                values = next(reader, None)
+                if values is None:
+                    break
+                if not values:
+                    continue
+                if len(values) > len(header):
                     raise GraphError(f"extra CSV fields at {relpath(path)}:{line_no}")
-                clean = {key: str(value or "") for key, value in row.items()}
+                clean = dict(zip_longest(header, values, fillvalue=""))
                 clean["_line_no"] = str(line_no)
                 rows.append(clean)
             return rows
@@ -870,9 +878,11 @@ def build_graph() -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str,
                 assertion_boundary="tag_is_recorded_but_user_unknown_is_not_asserted",
             )
 
-    for row in mastered_rows:
+    for record_no, row in enumerate(mastered_rows, start=2):
         source_ref = f"{relpath(MASTERED_ITEMS)}#L{row['_line_no']}"
-        evidence_node_id = f"REL-MASTERED-{stable_hash(source_ref + '|' + row.get('item', ''), 16)}"
+        # Existing IDs encode the logical record number, even when the locator spans more lines.
+        legacy_ref = f"{relpath(MASTERED_ITEMS)}#L{record_no}"
+        evidence_node_id = f"REL-MASTERED-{stable_hash(legacy_ref + '|' + row.get('item', ''), 16)}"
         add_node(
             nodes,
             {
