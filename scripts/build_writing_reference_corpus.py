@@ -575,6 +575,16 @@ APPROVED_VOCABULARY_SPECS: tuple[ApprovedVocabularySpec, ...] = (
     ApprovedVocabularySpec("WRITING-APPROVED-VOCAB-049", "WRITING-TOPIC-0452", "sustained and rapid development", "通用搭配", "noun_phrase", NOUN_PHRASE_CONSTRAINTS),
 )
 
+FORBIDDEN_APPROVED_FRAGMENTS = (
+    "if there had been no your",
+    "riddle with challenges",
+    "attend in",
+    "times more than",
+    "push the social progress",
+    "referring to the statistics provided",
+    "which overshadows all other components",
+)
+
 HEADER_MARKERS = (
     "全套课程上传",
     "全套视频课程上传",
@@ -666,11 +676,8 @@ def write_jsonl(path: Path, records: Iterable[dict[str, object]]) -> None:
 
 
 def protected_file_snapshot() -> dict[str, str]:
-    return {
-        relative: sha256(ROOT / relative)
-        for relative in FORMAL_DATA_PATHS
-        if (ROOT / relative).is_file()
-    }
+    """Read protected files only as bytes for the before/after integrity check."""
+    return relative_file_snapshot(FORMAL_DATA_PATHS)
 
 
 def relative_file_snapshot(paths: Iterable[str]) -> dict[str, str]:
@@ -864,55 +871,57 @@ ENGLISH_SPAN_RE = re.compile(
 )
 
 
-def english_line_candidates(source: Source, pages: dict[int, str]) -> list[dict[str, object]]:
-    records: list[dict[str, object]] = []
-    serial = 0
-    seen: set[tuple[int, str]] = set()
+def _content_lines(pages: dict[int, str]) -> Iterable[tuple[int, int, str]]:
     for page, text in pages.items():
         for line_no, line in enumerate(text.splitlines(), start=1):
-            if is_header_or_footer(line):
+            if not is_header_or_footer(line):
+                yield page, line_no, line
+
+
+def english_line_candidates(source: Source, pages: dict[int, str]) -> list[dict[str, object]]:
+    records: list[dict[str, object]] = []
+    seen: set[tuple[int, str]] = set()
+    for page, line_no, line in _content_lines(pages):
+        for match in ENGLISH_SPAN_RE.finditer(line):
+            verbatim = match.group(0).strip()
+            normalized = normalize_same_source(verbatim).strip(" -–—")
+            letters = sum(character.isascii() and character.isalpha() for character in normalized)
+            words = re.findall(r"[A-Za-z]+(?:[’'][A-Za-z]+)?", normalized)
+            if letters < 8 or len(words) < 2:
                 continue
-            for match in ENGLISH_SPAN_RE.finditer(line):
-                verbatim = match.group(0).strip()
-                normalized = normalize_same_source(verbatim).strip(" -–—")
-                letters = sum(character.isascii() and character.isalpha() for character in normalized)
-                words = re.findall(r"[A-Za-z]+(?:[’'][A-Za-z]+)?", normalized)
-                if letters < 8 or len(words) < 2:
-                    continue
-                if normalized.lower() in {"ai", "ai return"}:
-                    continue
-                key = (page, normalized)
-                if key in seen:
-                    continue
-                seen.add(key)
-                serial += 1
-                review_status = "candidate"
-                known_error_id = None
-                lowered = normalized.lower()
-                if "if there had been no your timely help" in lowered:
-                    review_status = "rejected"
-                    known_error_id = "WRITING-ERR-002"
-                if "riddle with challenges" in lowered:
-                    review_status = "rejected"
-                    known_error_id = "WRITING-ERR-003"
-                kind = "sentence" if len(words) >= 7 or re.search(r"[.!?]$", normalized) else "phrase"
-                record: dict[str, object] = {
-                    "candidate_id": f"WRITING-ENG-{source.slug.upper()}-{serial:05d}",
-                    "source_id": source.source_id,
-                    "source_page": page,
-                    "source_line": line_no,
-                    "candidate_kind": kind,
-                    "verbatim": verbatim,
-                    "normalized": normalized,
-                    "normalization_scope": "same_source_unicode_and_whitespace_only",
-                    "extraction_method": "pdftotext_layout_line_span",
-                    "language_status": "unreviewed",
-                    "review_status": review_status,
-                    "promotion_status": "not_promoted",
-                }
-                if known_error_id:
-                    record["known_error_id"] = known_error_id
-                records.append(record)
+            if normalized.lower() in {"ai", "ai return"}:
+                continue
+            key = (page, normalized)
+            if key in seen:
+                continue
+            seen.add(key)
+            review_status = "candidate"
+            known_error_id = None
+            lowered = normalized.lower()
+            if "if there had been no your timely help" in lowered:
+                review_status = "rejected"
+                known_error_id = "WRITING-ERR-002"
+            if "riddle with challenges" in lowered:
+                review_status = "rejected"
+                known_error_id = "WRITING-ERR-003"
+            kind = "sentence" if len(words) >= 7 or re.search(r"[.!?]$", normalized) else "phrase"
+            record: dict[str, object] = {
+                "candidate_id": f"WRITING-ENG-{source.slug.upper()}-{len(records) + 1:05d}",
+                "source_id": source.source_id,
+                "source_page": page,
+                "source_line": line_no,
+                "candidate_kind": kind,
+                "verbatim": verbatim,
+                "normalized": normalized,
+                "normalization_scope": "same_source_unicode_and_whitespace_only",
+                "extraction_method": "pdftotext_layout_line_span",
+                "language_status": "unreviewed",
+                "review_status": review_status,
+                "promotion_status": "not_promoted",
+            }
+            if known_error_id:
+                record["known_error_id"] = known_error_id
+            records.append(record)
     return records
 
 
@@ -923,89 +932,79 @@ NUMBERED_HEADING_RE = re.compile(
 
 def heading_candidates(source: Source, pages: dict[int, str]) -> list[dict[str, object]]:
     records: list[dict[str, object]] = []
-    serial = 0
     seen: set[tuple[int, str, str]] = set()
-    for page, text in pages.items():
-        for line_no, line in enumerate(text.splitlines(), start=1):
-            if is_header_or_footer(line):
-                continue
-            match = NUMBERED_HEADING_RE.match(line)
-            if not match:
-                continue
-            number = match.group("number").rstrip(".")
-            title = normalize_same_source(match.group("title"))
-            if len(re.findall(r"[\u3400-\u9fff]", title)) < 2:
-                continue
-            if "年" in title and re.search(r"20\d{2}", title):
-                continue
-            key = (page, number, title)
-            if key in seen:
-                continue
-            seen.add(key)
-            serial += 1
-            level = number.count(".") + 1 if number[0].isdigit() else 1
-            records.append(
-                {
-                    "heading_id": f"WRITING-HEAD-{source.slug.upper()}-{serial:04d}",
-                    "source_id": source.source_id,
-                    "source_page": page,
-                    "source_line": line_no,
-                    "numbering": number,
-                    "heading_level_candidate": level,
-                    "verbatim": line.strip(),
-                    "normalized": f"{number} {title}",
-                    "normalization_scope": "same_source_unicode_and_whitespace_only",
-                    "language_status": "unreviewed",
-                    "review_status": "candidate",
-                }
-            )
+    for page, line_no, line in _content_lines(pages):
+        match = NUMBERED_HEADING_RE.match(line)
+        if not match:
+            continue
+        number = match.group("number").rstrip(".")
+        title = normalize_same_source(match.group("title"))
+        if len(re.findall(r"[\u3400-\u9fff]", title)) < 2:
+            continue
+        if "年" in title and re.search(r"20\d{2}", title):
+            continue
+        key = (page, number, title)
+        if key in seen:
+            continue
+        seen.add(key)
+        level = number.count(".") + 1 if number[0].isdigit() else 1
+        records.append(
+            {
+                "heading_id": f"WRITING-HEAD-{source.slug.upper()}-{len(records) + 1:04d}",
+                "source_id": source.source_id,
+                "source_page": page,
+                "source_line": line_no,
+                "numbering": number,
+                "heading_level_candidate": level,
+                "verbatim": line.strip(),
+                "normalized": f"{number} {title}",
+                "normalization_scope": "same_source_unicode_and_whitespace_only",
+                "language_status": "unreviewed",
+                "review_status": "candidate",
+            }
+        )
     return records
 
 
 def topic_candidates(source: Source, pages: dict[int, str]) -> list[dict[str, object]]:
     records: list[dict[str, object]] = []
-    serial = 0
     seen: set[tuple[int, str, str]] = set()
-    for page, text in pages.items():
-        for line_no, line in enumerate(text.splitlines(), start=1):
-            if is_header_or_footer(line):
-                continue
-            first_ascii = re.search(r"[A-Za-z]", line)
-            if not first_ascii:
-                continue
-            chinese_part = normalize_same_source(line[: first_ascii.start()])
-            english_part = normalize_same_source(line[first_ascii.start() :])
-            chinese_part = re.sub(r"^(?:主题|相关词汇/短语|名词|动词|形容词|其他)\s*", "", chinese_part)
-            chinese_count = len(re.findall(r"[\u3400-\u9fff]", chinese_part))
-            english_letters = sum(character.isascii() and character.isalpha() for character in english_part)
-            if chinese_count < 1 or english_letters < 2:
-                continue
-            if any(marker in english_part for marker in HEADER_MARKERS) or english_part.startswith("AI "):
-                continue
-            english_part = english_part.strip(" -–—")
-            key = (page, chinese_part, english_part)
-            if key in seen:
-                continue
-            seen.add(key)
-            serial += 1
-            status = "rejected" if "riddle with challenges" in english_part.lower() else "candidate"
-            record: dict[str, object] = {
-                "topic_candidate_id": f"WRITING-TOPIC-{serial:04d}",
-                "source_id": source.source_id,
-                "source_page": page,
-                "source_line": line_no,
-                "verbatim": line.strip(),
-                "normalized": normalize_same_source(line),
-                "normalization_scope": "same_source_unicode_and_whitespace_only",
-                "chinese_candidate": chinese_part,
-                "english_candidate": english_part,
-                "language_status": "unreviewed",
-                "review_status": status,
-                "promotion_status": "not_promoted",
-            }
-            if status == "rejected":
-                record["known_error_id"] = "WRITING-ERR-003"
-            records.append(record)
+    for page, line_no, line in _content_lines(pages):
+        first_ascii = re.search(r"[A-Za-z]", line)
+        if not first_ascii:
+            continue
+        chinese_part = normalize_same_source(line[: first_ascii.start()])
+        english_part = normalize_same_source(line[first_ascii.start() :])
+        chinese_part = re.sub(r"^(?:主题|相关词汇/短语|名词|动词|形容词|其他)\s*", "", chinese_part)
+        chinese_count = len(re.findall(r"[\u3400-\u9fff]", chinese_part))
+        english_letters = sum(character.isascii() and character.isalpha() for character in english_part)
+        if chinese_count < 1 or english_letters < 2:
+            continue
+        if any(marker in english_part for marker in HEADER_MARKERS) or english_part.startswith("AI "):
+            continue
+        english_part = english_part.strip(" -–—")
+        key = (page, chinese_part, english_part)
+        if key in seen:
+            continue
+        seen.add(key)
+        status = "rejected" if "riddle with challenges" in english_part.lower() else "candidate"
+        record: dict[str, object] = {
+            "topic_candidate_id": f"WRITING-TOPIC-{len(records) + 1:04d}",
+            "source_id": source.source_id,
+            "source_page": page,
+            "source_line": line_no,
+            "verbatim": line.strip(),
+            "normalized": normalize_same_source(line),
+            "normalization_scope": "same_source_unicode_and_whitespace_only",
+            "chinese_candidate": chinese_part,
+            "english_candidate": english_part,
+            "language_status": "unreviewed",
+            "review_status": status,
+            "promotion_status": "not_promoted",
+        }
+        if status == "rejected":
+            record["known_error_id"] = "WRITING-ERR-003"
+        records.append(record)
     return records
 
 
@@ -1030,26 +1029,21 @@ def infer_big_type(text: str) -> str:
 
 def infer_small_type(text: str) -> str:
     lowered = text.lower()
-    if "notice" in lowered:
-        return "通知/告示（OCR 候选）"
-    if "reply" in lowered or "answer the inquiry" in lowered:
-        return "回复信/邮件（OCR 候选）"
-    if "invite" in lowered:
-        return "邀请信/邮件（OCR 候选）"
-    if "recommend" in lowered:
-        return "推荐信/邮件（OCR 候选）"
-    if "apolog" in lowered or "apology" in lowered:
-        return "道歉信（OCR 候选）"
-    if "suggest" in lowered or "advice" in lowered or "suggestion" in lowered:
-        return "建议信/邮件（OCR 候选）"
-    if "thank" in lowered or "gratitude" in lowered:
-        return "感谢信/邮件（OCR 候选）"
-    if "resign" in lowered or "quit" in lowered:
-        return "辞职信（OCR 候选）"
-    if "complain" in lowered:
-        return "投诉信（OCR 候选）"
-    if "letter" in lowered or "email" in lowered or "e-mail" in lowered:
-        return "书信/邮件（功能待细分）"
+    # The first matching group wins even when its keyword appears later in the prompt.
+    for keywords, label in (
+        (("notice",), "通知/告示（OCR 候选）"),
+        (("reply", "answer the inquiry"), "回复信/邮件（OCR 候选）"),
+        (("invite",), "邀请信/邮件（OCR 候选）"),
+        (("recommend",), "推荐信/邮件（OCR 候选）"),
+        (("apolog",), "道歉信（OCR 候选）"),
+        (("suggest", "advice"), "建议信/邮件（OCR 候选）"),
+        (("thank", "gratitude"), "感谢信/邮件（OCR 候选）"),
+        (("resign", "quit"), "辞职信（OCR 候选）"),
+        (("complain",), "投诉信（OCR 候选）"),
+        (("letter", "email", "e-mail"), "书信/邮件（功能待细分）"),
+    ):
+        if any(keyword in lowered for keyword in keywords):
+            return label
     return "小作文应用文（题型待核验）"
 
 
@@ -1059,7 +1053,6 @@ def prompt_candidates(
     mapping: dict[int, tuple[tuple[str, int], ...]],
 ) -> list[dict[str, object]]:
     records: list[dict[str, object]] = []
-    serial = 0
     section_code = "BIG" if source is OCR_SOURCES[0] else "SMALL"
     for page, entries in mapping.items():
         text = pages[page]
@@ -1080,11 +1073,10 @@ def prompt_candidates(
                 end = next_positions[0] if next_positions else len(lines)
                 segment = "\n".join(lines[position:end]).strip()
                 extraction_status = "year_segment_extracted"
-            serial += 1
             task_type = infer_big_type(segment) if source is OCR_SOURCES[0] else infer_small_type(segment)
             records.append(
                 {
-                    "prompt_candidate_id": f"WRITING-PROMPT-{section_code}-{serial:04d}",
+                    "prompt_candidate_id": f"WRITING-PROMPT-{section_code}-{len(records) + 1:04d}",
                     "source_id": source.source_id,
                     "source_page": page,
                     "paper": paper,
@@ -1189,12 +1181,7 @@ def approved_whitelist_markdown(
             "",
         ]
     )
-    themes: list[str] = []
-    for record in vocabulary:
-        theme = str(record["theme"])
-        if theme not in themes:
-            themes.append(theme)
-    for theme in themes:
+    for theme in dict.fromkeys(str(record["theme"]) for record in vocabulary):
         theme_records = [record for record in vocabulary if record["theme"] == theme]
         lines.extend(
             [
@@ -1311,49 +1298,46 @@ def build_markdown(
         ]
     )
 
-    big_english = [record for record in english_records if record["source_id"] == "WRITING-SRC-BIG-TEMPLATE"]
-    big_prompts = [record for record in prompt_records if record["writing_section"] == "大作文"]
-    big_lines = [
-        "# 大作文候选索引",
-        "",
-        f"生成日期：{build_date.isoformat()}",
-        "",
-        f"- 核心模板英文句/短语候选：{len(big_english)} 条。",
-        f"- 历年大作文 OCR 题面候选：{len(big_prompts)} 条（英语一 25 条；英语二 16 条）。",
-        "- 候选正文见 [english_candidates.jsonl](../../raw/writing_reference/extracted/english_candidates.jsonl)，按 `source_id=WRITING-SRC-BIG-TEMPLATE` 查询。",
-        "- 历年题面见 [历年题目索引](历年题目索引.md)。",
-        "",
-        "## 标题层级候选",
-        "",
-        *heading_section(heading_records, "WRITING-SRC-BIG-TEMPLATE"),
-        "## 审核边界",
-        "",
-        "- 自动抽取按物理行保留，跨行句子可能被拆分；引用前必须回看对应页原始文本。",
-        "- 图画/图表题面中的视觉信息未由英文 OCR 完整恢复，中文图注仍为 `待核验`。",
-        "",
-    ]
+    def template_index(
+        section: str, source_id: str, first_paper_count: int, note: str, warnings: tuple[str, str]
+    ) -> list[str]:
+        english_count = sum(record["source_id"] == source_id for record in english_records)
+        prompt_count = sum(record["writing_section"] == section for record in prompt_records)
+        return [
+            f"# {section}候选索引",
+            "",
+            f"生成日期：{build_date.isoformat()}",
+            "",
+            f"- 核心模板英文句/短语候选：{english_count} 条。",
+            f"- 历年{section} OCR 题面候选：{prompt_count} 条（英语一 {first_paper_count} 条；英语二 16 条）。",
+            f"- 候选正文见 [english_candidates.jsonl](../../raw/writing_reference/extracted/english_candidates.jsonl)，按 `source_id={source_id}` 查询。",
+            note,
+            "",
+            "## 标题层级候选",
+            "",
+            *heading_section(heading_records, source_id),
+            "## 审核边界",
+            "",
+            *warnings,
+            "",
+        ]
 
-    small_english = [record for record in english_records if record["source_id"] == "WRITING-SRC-SMALL-TEMPLATE"]
-    small_prompts = [record for record in prompt_records if record["writing_section"] == "小作文"]
-    small_lines = [
-        "# 小作文候选索引",
-        "",
-        f"生成日期：{build_date.isoformat()}",
-        "",
-        f"- 核心模板英文句/短语候选：{len(small_english)} 条。",
-        f"- 历年小作文 OCR 题面候选：{len(small_prompts)} 条（英语一 21 条；英语二 16 条）。",
-        "- 候选正文见 [english_candidates.jsonl](../../raw/writing_reference/extracted/english_candidates.jsonl)，按 `source_id=WRITING-SRC-SMALL-TEMPLATE` 查询。",
+    big_lines = template_index(
+        "大作文", "WRITING-SRC-BIG-TEMPLATE", 25,
+        "- 历年题面见 [历年题目索引](历年题目索引.md)。",
+        (
+            "- 自动抽取按物理行保留，跨行句子可能被拆分；引用前必须回看对应页原始文本。",
+            "- 图画/图表题面中的视觉信息未由英文 OCR 完整恢复，中文图注仍为 `待核验`。",
+        ),
+    )
+    small_lines = template_index(
+        "小作文", "WRITING-SRC-SMALL-TEMPLATE", 21,
         "- 已知错误 `WRITING-ERR-001/002` 已隔离为 rejected；不得复用原句。",
-        "",
-        "## 标题层级候选",
-        "",
-        *heading_section(heading_records, "WRITING-SRC-SMALL-TEMPLATE"),
-        "## 审核边界",
-        "",
-        "- 书信/通知等功能标签来自 OCR 关键词，仅是候选，不等于人工确认。",
-        "- 自动抽取按物理行保留；引用前须回看对应页文本与错误登记。",
-        "",
-    ]
+        (
+            "- 书信/通知等功能标签来自 OCR 关键词，仅是候选，不等于人工确认。",
+            "- 自动抽取按物理行保留；引用前须回看对应页文本与错误登记。",
+        ),
+    )
 
     topic_lines = [
         "# 主题词候选索引",
@@ -1515,18 +1499,9 @@ def checks_for_build(
         str(record.get("template", "")) + "\n" + str(record.get("normalized", ""))
         for record in approved_patterns + approved_vocabulary
     ).lower()
-    forbidden = (
-        "if there had been no your",
-        "riddle with challenges",
-        "attend in",
-        "times more than",
-        "push the social progress",
-        "referring to the statistics provided",
-        "which overshadows all other components",
-    )
     add(
         "批准文本排除已知病句与高风险片段",
-        not any(item in direct_text for item in forbidden),
+        not any(item in direct_text for item in FORBIDDEN_APPROVED_FRAGMENTS),
         "forbidden_fragments=0",
     )
     add(
@@ -1805,15 +1780,6 @@ def verify_existing() -> dict[str, object]:
         str(record.get("normalized", "")) + "\n" + str(record.get("template", ""))
         for record in approved_patterns + approved_vocabulary
     ).lower()
-    forbidden = (
-        "if there had been no your",
-        "riddle with challenges",
-        "attend in",
-        "times more than",
-        "push the social progress",
-        "referring to the statistics provided",
-        "which overshadows all other components",
-    )
     assertions = {
         "six_sources": len(sources) == 6,
         "all_source_sha_current": validation["source_sha_current_match"] == 6,
@@ -1851,7 +1817,7 @@ def verify_existing() -> dict[str, object]:
         "approved_pattern_source_mapping": pattern_source_mapping,
         "approved_vocabulary_source_mapping": vocabulary_source_mapping,
         "known_errors_corrected_only": corrected_only,
-        "approved_no_forbidden_fragments": not any(fragment in approved_text for fragment in forbidden),
+        "approved_no_forbidden_fragments": not any(fragment in approved_text for fragment in FORBIDDEN_APPROVED_FRAGMENTS),
         "approved_templates_no_ellipsis": all(
             "..." not in str(record["template"]) and "…" not in str(record["template"])
             for record in approved_patterns
