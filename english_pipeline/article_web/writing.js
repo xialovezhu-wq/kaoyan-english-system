@@ -373,29 +373,86 @@ window.addEventListener("message", event => {
   const frame = [...el("cards").querySelectorAll("iframe")].find(f=>f.contentWindow===event.source);
   if (frame) frame.style.height = msg.height + "px";
 });
+// Only park an identified course or standby page. Editors and draft mirrors keep their own lifecycle.
+let parked = null;
+const loadingStatus = el("status").textContent;
+function followCourseVisibility() {
+  if (!live) return;
+  if (document.hidden) {
+    if (!parked) {
+      if (!active || active.micro || active.reference || !["course","standby"].includes(active.stage)) return;
+      parked = {previous:active, waiting:false};
+      active = null; // A parked iframe must not retain lookup or action authority.
+      el("lesson").style.visibility = "hidden";
+      el("lesson").inert = true;
+      el("status").textContent = loadingStatus;
+      for (const key of Object.keys(data)) delete data[key];
+      if (sidebarView) document.title = originalPageTitle;
+    }
+    if (parked.waiting) return;
+    parked.waiting = true;
+    generation++;
+    clearTimeout(timer);
+  } else if (parked?.waiting) {
+    parked.waiting = false;
+    refresh();
+  }
+}
+function finishCoursePause() {
+  if (!parked) return;
+  parked = null;
+  el("lesson").style.visibility = "";
+  el("lesson").inert = false;
+}
 async function refresh() {
+  if (parked?.waiting) return;
   const g = generation;
+  let resumed = false;
   try {
     const r = await read("revision");
     if (generation !== g) return;
     if (!active || r.content_hash !== active.content_hash) {
       if (active && r.access_epoch !== active.access_epoch) clearLesson();
-      const s = await read("projection");
+      let s = await read("projection");
       if (generation !== g) return;
+      if (parked) {
+        if (document.hidden) return followCourseVisibility();
+        const scope = ["entity_key","source_version","attempt_id","access_epoch"];
+        if (s.entity_key !== base.split("/").at(-1) || !Number.isSafeInteger(s.revision) || s.revision < 1 ||
+            s.revision !== r.revision || [...scope,"content_hash"].some(k =>
+              typeof s[k] !== "string" || !s[k] || s[k] !== r[k])) throw Error("unverified course");
+        // Reuse pins and scroll position only within the verified non-editing scope.
+        if (!s.micro && !s.reference && scope.every(k => s[k] === parked.previous?.[k])) {
+          active = parked.previous;
+          // Preserve the identity checked by pending help receipts only for an identical lesson.
+          resumed = s.content_hash === active.content_hash && JSON.stringify(s) === JSON.stringify(active);
+          if (resumed) s = active;
+        }
+      }
       draw(s);
+      if (resumed && parked.help) el("delivery").textContent = parked.help;
+      finishCoursePause();
+      if (document.hidden) followCourseVisibility();
+      if (parked) return;
     }
     if (active.micro || active.reference || active.stage === "standby") { failures = 0; return; }
     const a = await read("actions");
     if (generation !== g || !active || a.access_epoch !== active.access_epoch || a.payload_revision !== active.revision) return;
     const last = a.actions.at(-1);
-    el("delivery").textContent = last ? (last.status==="coach_read" ? "教练已读" : "已发送，待教练读取") : "";
+    if (last || !resumed) el("delivery").textContent = last ? (last.status==="coach_read" ? "教练已读" : "已发送，待教练读取") : "";
     if (failures) el("status").textContent = active.stage_label + " · 资料版本 " + active.revision;
     failures = 0;
   } catch (_) {
+    if (generation !== g) return;
+    if (parked) parked.previous = null;
     failures++; clearLesson(); el("status").textContent = "资料暂不可用，正在重新连接";
   } finally {
-    if (live && generation === g) timer = setTimeout(refresh, failures ? 2500 : 800);
+    if (live && generation === g) timer = setTimeout(() => { if (generation === g) refresh(); }, failures ? 2500 : 800);
   }
+}
+function showHelpReceipt(s, message) {
+  if (active === s) el("delivery").textContent = message;
+  else if (parked?.previous === s) parked.help = message;
 }
 el("help").onclick = async () => {
   const s = active; if (!s) return;
@@ -403,11 +460,16 @@ el("help").onclick = async () => {
     action_id:crypto.randomUUID(),kind:"request_explanation"};
   try {
     const r = await read("actions",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(action)});
-    if (active === s) el("delivery").textContent = r.status === "coach_read" ? "教练已读" : "已发送，待教练读取";
-  } catch (_) { if (active === s) el("delivery").textContent="本节已更新，请重试"; }
+    showHelpReceipt(s, r.status === "coach_read" ? "教练已读" : "已发送，待教练读取");
+  } catch (_) { showHelpReceipt(s, "本节已更新，请重试"); }
 };
 for (const [id, step] of [["smaller",-0.1],["larger",0.1]]) el(id).onclick = () => {
   scale = Math.min(1.65,Math.max(.85,scale+step)); document.documentElement.style.setProperty("--scale",scale);
 };
-window.addEventListener("pagehide",() => {live=false;generation++;clearTimeout(timer);clearLesson();});
-window.addEventListener("pageshow",() => {live=true;generation++;clearTimeout(timer);refresh();});
+window.addEventListener("pagehide",() => {live=false;generation++;clearTimeout(timer);clearLesson();finishCoursePause();});
+window.addEventListener("pageshow",() => {
+  live=true;
+  if (parked) return followCourseVisibility();
+  generation++;clearTimeout(timer);refresh();
+});
+document.addEventListener("visibilitychange", followCourseVisibility);
