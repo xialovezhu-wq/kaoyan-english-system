@@ -159,7 +159,9 @@ def inventory(repo, state, manifest):
             x["occurrences"][0]["message"],
         ),
     )
+    by_source = {}
     for row in turns:
+        by_source.setdefault(row["source_id"], []).append(row)
         loc = row["occurrences"][0]
         pid = loc["package_id"]
         i = loc["message"]
@@ -168,8 +170,8 @@ def inventory(repo, state, manifest):
         row["teaching_messages"] = [
             j
             for j, n in enumerate(evidence.conversations[pid])
-            if tid and n["role"] == "assistant" and n.get("metadata", {}).get("turn_id") == tid
-        ]
+            if n["role"] == "assistant" and n.get("metadata", {}).get("turn_id") == tid
+        ] if tid else []
         questions = list(dict.fromkeys(k.split("-")[0] for k in evidence.units[pid] if k.startswith("Q")))
         row["sections"] = {}
         text = msg["content"]
@@ -181,12 +183,20 @@ def inventory(repo, state, manifest):
                     for a, b in ranges
                 ]
     for when, sid, unit, form, quote, meaning, pid, j, i, related in teachings:
+        source_turns = by_source.get(sid, ())
+        # An extreme UTC offset can overflow on the first cross-package comparison.
+        # Keep the original error order in that case, including local-only matches.
+        if len(source_turns) != len(turns):
+            try:
+                _time(when)
+            except OverflowError:
+                source_turns = turns
         # A label in teacher HTML alone is not evidence of the learner's earlier reading.
         if not any(
             _earlier(r["occurrences"], r["created_at"], pid, i, when)
             and r["source_id"] == sid
             and any(quote in t for t in r["spans"])
-            for r in turns
+            for r in source_turns
         ):
             continue
         cid = object_sha256([sid, unit, form, quote, meaning])[:20]
@@ -196,7 +206,7 @@ def inventory(repo, state, manifest):
             *related,
             *[s for s in re.split("[，。；、（(）)/＝或]", meaning) if len(s) <= 20],
         ]
-        for row in turns:
+        for row in source_turns:
             if row["source_id"] != sid or not any(
                 _earlier(
                     [{"package_id": pid, "message": i}],
