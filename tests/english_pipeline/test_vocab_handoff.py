@@ -71,6 +71,20 @@ class VocabHandoffTests(unittest.TestCase):
             self.state, self.repo, cutoff_date="2026-09-13", include_legacy_audit=False
         )
 
+    def _apply_plan(self, *, archive_contract=None, archive=True):
+        plan_path, plan = self._plan()
+        kwargs = {
+            "plan_path": plan_path,
+            "actions_provider": self.fixture._actions_provider(set()),
+            "apply": True,
+            "authorization": plan["plan_id"],
+        }
+        if archive_contract is not None:
+            kwargs["archive_contract"] = archive_contract
+        if not archive:
+            kwargs["archive"] = False
+        return execute_backlog_plan(self.state, self.repo, **kwargs)
+
     def _corpus_article(self):
         self.article_path = "articles/sample-reading.md"
         self.source_id = "RAW-ARTICLE-SAMPLE"
@@ -89,13 +103,8 @@ class VocabHandoffTests(unittest.TestCase):
     def test_old_and_canonical_ids_gate_and_export_the_same_packages(self):
         alias = self._corpus_article()
         contract = self.fixture._volume_contract()
-        def close_pending():
-            plan_path, plan = self._plan()
-            execute_backlog_plan(self.state, self.repo, plan_path=plan_path,
-                                 actions_provider=self.fixture._actions_provider(set()), archive_contract=contract,
-                                 apply=True, authorization=plan["plan_id"])
         old = self._web_package("older", "local", source_id=alias)
-        close_pending()
+        self._apply_plan(archive_contract=contract)
         new = self._web_package("newer", "local")
         expected = {old["package_id"], new["package_id"]}
         for name in (self.source_id, alias):
@@ -105,7 +114,7 @@ class VocabHandoffTests(unittest.TestCase):
                                             idempotency_key="output-only", archive_contract=contract)
             self.assertEqual(set(raw["package_ids"]), expected)
             self.assertEqual(raw["source_id"], self.source_id)
-        close_pending()
+        self._apply_plan(archive_contract=contract)
         first = create_vocab_handoff(self.repo, self.state, source_id=alias, archive_contract=contract)
         replay = create_vocab_handoff(self.repo, self.state, source_id=self.source_id, archive_contract=contract)
         self.assertEqual(first["handoff_id"], replay["handoff_id"])
@@ -164,12 +173,7 @@ class VocabHandoffTests(unittest.TestCase):
     def test_formal_or_support_only_is_still_rejected(self) -> None:
         self._web_package("formal-only")
         with patch("english_pipeline.web_review_gate.managed_package", return_value=False):
-            plan_path, plan = self._plan()
-            execute_backlog_plan(
-                self.state, self.repo, plan_path=plan_path,
-                actions_provider=self.fixture._actions_provider(set()),
-                apply=True, authorization=plan["plan_id"], archive=False,
-            )
+            self._apply_plan(archive=False)
         with self.assertRaisesRegex(ValidationError, "archive_pending"):
             create_vocab_handoff(self.repo, self.state, source_id=self.source_id)
 
@@ -179,12 +183,7 @@ class VocabHandoffTests(unittest.TestCase):
         with (patch("english_pipeline.web_review_gate.managed_package", return_value=False),
               patch("english_pipeline.backlog.refresh_sentence_support",
                     side_effect=OSError("support unavailable"))):
-            plan_path, plan = self._plan()
-            execute_backlog_plan(
-                self.state, self.repo, plan_path=plan_path,
-                actions_provider=self.fixture._actions_provider(set()),
-                archive_contract=contract, apply=True, authorization=plan["plan_id"],
-            )
+            self._apply_plan(archive_contract=contract)
         with self.assertRaisesRegex(ValidationError, "support_refresh"):
             create_vocab_handoff(self.repo, self.state, source_id=self.source_id,
                                  archive_contract=contract)
@@ -193,12 +192,7 @@ class VocabHandoffTests(unittest.TestCase):
         self._web_package("closed-local", route="local")
         contract = self.fixture._volume_contract()
         with patch("english_pipeline.web_review_gate.managed_package", return_value=False):
-            plan_path, plan = self._plan()
-            execute_backlog_plan(
-                self.state, self.repo, plan_path=plan_path,
-                actions_provider=self.fixture._actions_provider(set()),
-                archive_contract=contract, apply=True, authorization=plan["plan_id"],
-            )
+            self._apply_plan(archive_contract=contract)
         with (self.repo / "bank/master_bank.csv").open("w", encoding="utf-8", newline="") as handle:
             writer = csv.DictWriter(handle, fieldnames=MASTER_HEADER, lineterminator="\n")
             writer.writeheader()
