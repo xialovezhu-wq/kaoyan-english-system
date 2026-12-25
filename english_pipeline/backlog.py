@@ -343,16 +343,7 @@ def preview_legacy_event_retirement(
     event_ids: list[str],
 ) -> dict[str, Any]:
     """Derive an exact retirement identity without writing any state."""
-
-    target, document, already_applied = _prepare_legacy_event_retirement(
-        state_dir, event_ids
-    )
-    return _legacy_retirement_result(
-        document,
-        target,
-        mode="preview",
-        idempotent=already_applied,
-    )
+    return retire_legacy_capture_events(state_dir, event_ids, apply=False)
 
 
 def retire_legacy_capture_events(

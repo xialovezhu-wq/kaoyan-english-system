@@ -186,27 +186,7 @@ def validate_luna_candidate(
     }
     if set(candidate) - top_allowed:
         raise ValidationError(f"Luna candidate has unsupported fields: {sorted(set(candidate) - top_allowed)}")
-    _required(
-        candidate,
-        {
-            "schema_version",
-            "candidate_id",
-            "study_date",
-            "article_id",
-            "source_id",
-            "article_source_hash",
-            "created_at",
-            "producer",
-            "runtime_identity",
-            "capture_event_ids",
-            "capture_event_sha256",
-            "formal_write_count",
-            "formal_writeback",
-            "validation",
-            "items",
-        },
-        "Luna candidate",
-    )
+    _required(candidate, top_allowed, "Luna candidate")
     if candidate["schema_version"] != "english_luna_candidate_v1":
         raise ValidationError("Luna candidate schema_version mismatch")
     if candidate["formal_write_count"] != 0 or candidate["formal_writeback"] != "none":
@@ -282,39 +262,15 @@ def validate_luna_candidate(
         context = f"candidate item {index}"
         if not isinstance(item, dict):
             raise ValidationError(f"{context} must be an object")
-        item_allowed = {
+        item_required = {
             "item_id", "sequence", "item", "candidate_type", "candidate_status", "tier", "source_event_id",
             "source_article", "source_kind", "source_sentence", "article_source_hash", "sentence_hash",
-            "evidence_states", "evidence_origin", "user_evidence", "bank_status", "bank_match_ids",
-            "mastered_status", "mastery_proposal", "grounding", "card",
+            "evidence_states", "evidence_origin", "user_evidence", "bank_status", "mastered_status", "grounding", "card",
         }
+        item_allowed = item_required | {"bank_match_ids", "mastery_proposal"}
         if set(item) - item_allowed:
             raise ValidationError(f"{context} has unsupported fields: {sorted(set(item) - item_allowed)}")
-        _required(
-            item,
-            {
-                "item_id",
-                "sequence",
-                "item",
-                "candidate_type",
-                "candidate_status",
-                "tier",
-                "source_event_id",
-                "source_article",
-                "source_sentence",
-                "source_kind",
-                "article_source_hash",
-                "sentence_hash",
-                "evidence_states",
-                "evidence_origin",
-                "user_evidence",
-                "bank_status",
-                "mastered_status",
-                "grounding",
-                "card",
-            },
-            context,
-        )
+        _required(item, item_required, context)
         if item["item_id"] in seen_item_ids:
             raise ValidationError(f"duplicate candidate item_id: {item['item_id']}")
         seen_item_ids.add(item["item_id"])
@@ -364,19 +320,25 @@ def validate_luna_candidate(
         grounding = item["grounding"]
         if not isinstance(grounding, dict):
             raise ValidationError(f"{context} grounding must be object")
-        _required(grounding, {"status", "user_evidence_ref", "writing_pattern", "writing_vocabulary", "syllabus_occurrence", "sentence_pattern", "old_word_sources", "naturalness_check"}, f"{context} grounding")
-        grounding_allowed = {"status", "user_evidence_ref", "writing_pattern", "writing_vocabulary", "syllabus_occurrence", "sentence_pattern", "old_word_sources", "naturalness_check"}
-        if set(grounding) != grounding_allowed:
+        grounding_fields = {
+            "status", "user_evidence_ref", "writing_pattern", "writing_vocabulary",
+            "syllabus_occurrence", "sentence_pattern", "old_word_sources", "naturalness_check",
+        }
+        _required(grounding, grounding_fields, f"{context} grounding")
+        if set(grounding) != grounding_fields:
             raise ValidationError(f"{context} grounding fields do not match schema")
         if grounding["status"] not in GROUNDING_STATUSES:
             raise ValidationError(f"{context} grounding status is invalid")
         card = item["card"]
         if not isinstance(card, dict):
             raise ValidationError(f"{context} card must be object")
-        card_allowed = {"meaning", "source_translation", "usage", "review_note", "adopted_pattern", "old_word_example", "example_translation", "structure_breakdown", "review_old_words"}
+        card_required = {"meaning", "source_translation", "usage", "review_note"}
+        card_allowed = card_required | {
+            "adopted_pattern", "old_word_example", "example_translation", "structure_breakdown", "review_old_words",
+        }
         if set(card) - card_allowed:
             raise ValidationError(f"{context} card has unsupported fields")
-        _required(card, {"meaning", "source_translation", "usage", "review_note"}, f"{context} card")
+        _required(card, card_required, f"{context} card")
         if card.get("old_word_example"):
             if grounding["status"] != "passed":
                 raise ValidationError(f"{context} generated example requires passed four-layer grounding")
@@ -538,5 +500,3 @@ def render_luna_candidate_file(path: Path, output: Path | None = None) -> tuple[
     if output is not None:
         atomic_write_text(output, text)
     return output, text
-    if candidate["article_id"] != candidate["source_id"]:
-        raise ValidationError("Luna candidate article_id alias must equal canonical source_id")
