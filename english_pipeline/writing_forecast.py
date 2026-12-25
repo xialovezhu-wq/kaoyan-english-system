@@ -1,5 +1,6 @@
 """The current forecast is lesson material. Earlier screenshot IDs keep their original meanings."""
 from contextlib import closing
+from copy import deepcopy
 from datetime import date
 
 from .exam_lexicon import LEXICON_DB, connect, key
@@ -31,11 +32,60 @@ def vocabulary(catalog):
 
 
 def selection(repo, catalog, ident, observed=None):
-    angle = catalog["directions"][ident]
-    rows = [catalog["terms"][tid] for tid in angle["term_ids"]]
-    words = [key(form) for row in rows for form in row.get("production_forms", [row["en"]])]
-    with closing(connect(repo / LEXICON_DB)) as corpus:
-        frequencies = reading_counts(corpus, words, exact=True, by_year=True)
+    return selections(repo, catalog, [ident], observed)[0]
+
+
+def selections(repo, catalog, ids, observed=None):
+    """Share one read across the requested angles while the corpus is unchanged."""
+    requests = []
+    try:
+        for ident in ids:
+            angle = catalog["directions"][ident]
+            rows = [catalog["terms"][tid] for tid in angle["term_ids"]]
+            words = {key(form) for row in rows for form in row.get("production_forms", [row["en"]])}
+            requests.append((angle, rows, words))
+    except (KeyError, TypeError, ValueError, AttributeError):
+        # A malformed later angle must not mask an earlier corpus or projection error.
+        if requests:
+            _read_angles(repo, catalog, requests, observed)
+        raise
+    return _read_angles(repo, catalog, requests, observed)
+
+
+def _corpus_stamp(path):
+    try:
+        stat = path.stat()
+    except OSError:
+        return None  # Let connect report missing or inaccessible indexes as usual.
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
+def _counts(path, words):
+    with closing(connect(path)) as corpus:
+        return reading_counts(corpus, words, exact=True, by_year=True)
+
+
+def _read_angles(repo, catalog, requests, observed):
+    if not requests:
+        return []
+    path = repo / LEXICON_DB
+    stamp = _corpus_stamp(path) if len(requests) > 1 else None
+    counts = _counts(path, {word for _, _, words in requests for word in words})
+    results = []
+    for angle, rows, words in requests:
+        if results and (stamp is None or _corpus_stamp(path) != stamp):
+            # A replacement between angles must pass the normal schema and coverage checks.
+            frequencies = _counts(path, words)
+        elif len(requests) == 1:
+            frequencies = counts
+        else:
+            # Aliases share evidence within an angle only, including years and examples.
+            frequencies = deepcopy({word: counts[word] for word in words})
+        results.append(_project(catalog, angle, rows, frequencies, observed))
+    return results
+
+
+def _project(catalog, angle, rows, frequencies, observed):
     terms = []
     for row in rows:
         forms = row.get("production_forms", [row["en"]])
