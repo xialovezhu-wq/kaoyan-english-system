@@ -122,11 +122,16 @@ class WebReviewTests(unittest.TestCase):
         result=bundle_parts(self.repo,self.state,snapshot=self.snapshot,max_packages=2)
         self.assertEqual(result["part_count"],3)
         actual=[]
+        prompts=[]
         from scripts.build_english_web_return import build
         for part in result["parts"]:
             manifest,files=checked_zip(Path(part["zip_path"]))
             actual+=part["package_ids"]
             self.assertEqual(files["PART_PROMPT.txt"],Path(part["prompt_path"]).read_bytes())
+            prompt=files["PART_PROMPT.txt"].decode("utf-8")
+            prompts.append(prompt)
+            self.assertIn(f"第 {part['part']}/{result['part_count']} 部分",prompt)
+            self.assertIn(f"advice-part-{part['part']:03d}.zip",prompt)
             self.assertEqual(manifest["snapshot"],self.snapshot)
             self.assertEqual(len({r["source_id"] for r in manifest["packages"]}),1)
             advice=json.loads(files["advice.template.json"])
@@ -135,6 +140,7 @@ class WebReviewTests(unittest.TestCase):
             self.assertEqual(prepare_return(self.repo,self.state,output)["bundle_id"],part["bundle_id"])
         self.assertCountEqual(actual,expected)
         self.assertEqual(len(actual),len(set(actual)))
+        self.assertEqual(len(set(prompts)),result["part_count"])
         self.assertEqual(result,bundle_parts(self.repo,self.state,snapshot=self.snapshot,max_packages=2))
 
     def test_parts_honor_text_budget_and_do_not_truncate_oversized_capture(self):
@@ -654,11 +660,26 @@ class WebReviewTests(unittest.TestCase):
         _,review_path=self.returned()
         original=self.root/"advice.zip"
         manifest,files=checked_zip(original)
-        manifest["subject"]="math"
-        files["manifest.json"]=canonical_bytes(manifest)
-        original.write_bytes(zipped(files))
+        wrong_subject=self.root/"wrong-subject.zip"
+        wrong_files=dict(files)
+        wrong_manifest={**manifest,"subject":"math"}
+        wrong_files["manifest.json"]=canonical_bytes(wrong_manifest)
+        wrong_subject.write_bytes(zipped(wrong_files))
         with self.assertRaisesRegex(ValidationError,"not an English"):
-            prepare_return(self.repo,self.state,original)
+            prepare_return(self.repo,self.state,wrong_subject)
+        returns_root=self.state/"web-review/returns"
+        before_returns=sorted(p.relative_to(returns_root).as_posix() for p in returns_root.rglob("*") if p.is_dir())
+        before_formal=object_sha256(formal_versions(self.repo))
+        tampered=self.root/"tampered-input-hash.zip"
+        tampered_files=dict(files)
+        tampered_manifest={**manifest,"input_zip_sha256":"0"*64}
+        tampered_files["manifest.json"]=canonical_bytes(tampered_manifest)
+        tampered.write_bytes(zipped(tampered_files))
+        with self.assertRaisesRegex(ValidationError,"does not bind the original study ZIP bytes"):
+            prepare_return(self.repo,self.state,tampered)
+        after_returns=sorted(p.relative_to(returns_root).as_posix() for p in returns_root.rglob("*") if p.is_dir())
+        self.assertEqual(after_returns,before_returns)
+        self.assertEqual(object_sha256(formal_versions(self.repo)),before_formal)
 
     def test_complete_web_fields_reach_native_bank_with_original_date(self):
         _, review_path = self.returned()
@@ -711,13 +732,30 @@ class WebReviewTests(unittest.TestCase):
         newer=self.capture("newer",date="2026-08-27",source="SOURCE-2")
         _,review_path=self.returned(captured=newer,package_ids=[older[1]["package_id"],newer[1]["package_id"]])
         approved=approve_return(self.repo,self.state,review_path);rid=approved["review_id"]
+        original_ids={older[1]["package_id"],newer[1]["package_id"]}
+        original_package_dates={
+            row["package_id"]:row["study_date"]
+            for row in approved["packages"]
+            if row["package_id"] in original_ids
+        }
+        self.assertEqual(sorted(original_package_dates.values()),approved["daily_dates"])
         with self.assertRaisesRegex(ValidationError,"dates in order"):
             prepare_day(self.repo,self.state,rid,"2026-08-27")
         volume=self.volume()
         for date in approved["daily_dates"]:
             result=run_day(self.repo,self.state,rid,date,apply=True,authorization=rid,archive_contract=volume)
             self.assertEqual(result["status"],"COMPLETE",result)
-        self.assertEqual(len(load_learning_events(self.repo/"bank/learning_events.jsonl")),2)
+            self.assertEqual(result["study_date"],date)
+            expected={row["package_id"] for row in approved["packages"] if row["study_date"]==date}
+            self.assertEqual(set(result["package_ids"]),expected)
+        events=load_learning_events(self.repo/"bank/learning_events.jsonl")
+        self.assertEqual(len(events),2)
+        event_original_ids=[
+            {ref["package_id"] for ref in row["evidence_refs"] if ref["package_id"] in original_ids}
+            for row in events
+        ]
+        self.assertEqual(event_original_ids,[{older[1]["package_id"]},{newer[1]["package_id"]}])
+        self.assertEqual([original_package_dates[next(iter(ids))] for ids in event_original_ids],approved["daily_dates"])
 
     def test_portable_web_return_builder_produces_accepted_artifact(self):
         from scripts.build_english_web_return import build
