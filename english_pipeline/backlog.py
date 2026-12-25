@@ -1467,7 +1467,13 @@ def _all_local_package_rows(
 ) -> list[dict[str, Any]]:
     open_transactions = _open_transactions_by_package(state_dir)
     rows: list[dict[str, Any]] = []
-    for root in sorted((state_dir / "packages").glob("*/*")):
+    roots = sorted((state_dir / "packages").glob("*/*"))
+    if preview:
+        # The final digest pass costs one full scan. Saving reads needs at least two later lookups.
+        minimum = preview.INDEX_ON_LOOKUP + 2
+        if len(roots) < minimum or (wanted and len(wanted) < minimum):
+            preview = None
+    for root in roots:
         if wanted and root.name not in wanted:
             continue
         if not root.is_dir() or not root.name.startswith(_PACKAGE_ID_PREFIX):

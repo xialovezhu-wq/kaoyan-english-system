@@ -254,8 +254,8 @@ class BacklogGateTests(unittest.TestCase):
             }
         )
 
-    def _preview_fixture(self):
-        docs = sorted((self._package(f"preview-{i}", "2026-08-25") for i in range(8)),
+    def _preview_fixture(self, count=8):
+        docs = sorted((self._package(f"preview-{i}", "2026-08-25") for i in range(count)),
                       key=lambda item: item["package_id"])
         folder = self.state / "receipts/nightly/2026-08-25"
         for number in range(10):
@@ -304,6 +304,18 @@ class BacklogGateTests(unittest.TestCase):
             self._plan_cli(command="plan-backlog")
             build_backlog_plan(self.state, self.repo, persist=False, local_authoring=True)
             self._plan_cli("--local-review-id", "invalid", error=True)
+
+    def test_preview_skips_index_when_a_full_recheck_cannot_save_reads(self):
+        docs, _ = self._preview_fixture(count=5)
+        with patch.object(backlog._ReceiptPreview, "documents", side_effect=AssertionError("use full scan")):
+            self.assertEqual(self._plan_cli(), self._plan_cli(command="plan-backlog"))
+            self._package("sixth", "2026-08-25")
+            flags = [arg for doc in docs for arg in ("--package-id", doc["package_id"])]
+            self.assertEqual(self._plan_cli(*flags), self._plan_cli(*flags, command="plan-backlog"))
+        native, original_reads = self._plan_cli(command="plan-backlog")
+        preview, reads = self._plan_cli()
+        self.assertEqual(preview, native)
+        self.assertLess(len(reads), len(original_reads))
 
     def test_preview_does_not_open_receipts_for_damaged_or_recovering_packages(self):
         docs, _ = self._preview_fixture()
