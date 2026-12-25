@@ -199,15 +199,54 @@ def open_generation(state: Path, manifest: dict[str, Any]) -> sqlite3.Connection
 def read_guard(state: Path) -> tuple[Any, ...]:
     from .memory_query import _state_identity
 
-    pointer = current_path(state)
-    return (_stat(pointer) if pointer.is_file() else None,
-            sentence_support.current_index_sha256(state), _state_identity(state))
+    paths = (current_path(state), sentence_support.current_index_path(state), state / "memory/lifecycle.json")
+
+    def identity(path):
+        try:
+            return _stat(path)
+        except FileNotFoundError:
+            return None
+
+    # An open index descriptor can outlive its path or the teaching pointer.
+    before = tuple(map(identity, paths))
+    digest = sentence_support.current_index_sha256(state)
+    memory = _state_identity(state)
+    if tuple(map(identity, paths)) != before:
+        raise ValidationError("sentence inputs changed during support index verification")
+    return before[0], digest, memory, before[1:]
+
+
+def _lifecycle_revision(path: Path) -> tuple[list[int], str] | None:
+    # A same-size rewrite can retain both the inode and the modification time.
+    if not path.is_file():
+        return None
+    snapshot = _stat(path)
+    digest = file_sha256(path)
+    # An atomic replacement leaves an open descriptor reading the old bytes.
+    if _stat(path) != snapshot:
+        raise ValidationError("lifecycle changed during verification")
+    return snapshot, digest
+
+
+def _candidate_withdrawals(state: Path, checked: dict) -> set[str] | None:
+    """Share a successful read for this request only. None means globally pending."""
+    if "withdrawn_packages" not in checked:
+        path = state / "memory/lifecycle.json"
+        revision = _lifecycle_revision(path)
+        lifecycle = read_lifecycle(state)
+        checked["withdrawn_packages"] = None if lifecycle.get("global_pending") else withdrawn_packages(lifecycle)
+        checked["lifecycle_revision"] = (path, revision)
+    return checked["withdrawn_packages"]
 
 
 def watched_inputs(checked: dict) -> bool:
     try:
+        if "lifecycle_revision" in checked:
+            path, revision = checked["lifecycle_revision"]
+            if _lifecycle_revision(path) != revision:
+                return False
         return all(_stat(path) == snapshot for path, snapshot in checked.get("watched", {}).items())
-    except OSError:
+    except (OSError, ValidationError):
         return False
 
 
@@ -341,10 +380,10 @@ def _read_entry(state: Path, sid: str, unit: str) -> tuple[dict, dict]:
 
 def candidate_freshness(repo: Path, state: Path, row: dict[str, Any], *, checked: dict) -> dict[str, str]:
     try:
-        lifecycle = checked.setdefault("lifecycle", read_lifecycle(state))
-        if lifecycle.get("global_pending"):
+        withdrawn = _candidate_withdrawals(state, checked)
+        if withdrawn is None:
             return {"freshness": "unresolved", "reason": "memory_update_pending"}
-        if set(row["package_ids"]) & withdrawn_packages(lifecycle):
+        if set(row["package_ids"]) & withdrawn:
             return {"freshness": "stale", "reason": "withdrawn_evidence"}
         entry, record = _read_entry(state, row["source_id"], row["sentence_id"])
         if entry["record_sha256"] != row["support_record_sha256"]:
@@ -689,16 +728,18 @@ def query_sentence(repo: Path, state: Path, sid: str, unit: str, *,
                 or sentence_hash and identity["sentence_sha256"] != sentence_hash):
             return {**base, "status": "pending", "freshness": "stale", "reason": "requested_source_mismatch"}
         checked = {}
-        if read_lifecycle(state).get("global_pending"):
+        withdrawn = _candidate_withdrawals(state, checked)
+        if withdrawn is None:
             return {**base, "status": "pending", "freshness": "unresolved", "reason": "memory_update_pending"}
         latest, _deps = _support_binding(state, record, checked)
-        if latest["package_id"] in withdrawn_packages(read_lifecycle(state)):
+        if latest["package_id"] in withdrawn:
             return {**base, "status": "pending", "freshness": "stale", "reason": "withdrawn_evidence"}
         locator, _deps, source_refs = _source(repo, state, record, checked)
-        base |= {k: identity[k] for k in ("source_hash", "sentence_sha256")}
-        base |= {"support_record_sha256": entry["record_sha256"], "source_locator": locator,
-                 "original_sentence": identity["source_sentence"]}
-        result = {**base, "status": "text_fallback", "freshness": "unresolved", "reason": "no_reviewed_structure"}
+        # Keep source material out of the error response until all guards pass.
+        result = {**base, "source_hash": identity["source_hash"], "sentence_sha256": identity["sentence_sha256"],
+                  "support_record_sha256": entry["record_sha256"], "source_locator": locator,
+                  "original_sentence": identity["source_sentence"], "status": "text_fallback",
+                  "freshness": "unresolved", "reason": "no_reviewed_structure"}
         try:
             manifest = load_current(state)
             if manifest is not None:
@@ -709,18 +750,19 @@ def query_sentence(repo: Path, state: Path, sid: str, unit: str, *,
                     proof = candidate_freshness(repo, state, row, checked=checked)
                     if proof["freshness"] == "current":
                         proof = review_freshness(state, row, checked)
+                    if proof["freshness"] != "current":
+                        return {**base, **proof, "status": "pending"}
                     result.update(proof, generation=manifest["generation"])
-                    if proof["freshness"] == "current":
-                        if _ready_asset(state, row):
-                            result.update(status="ready", reason="reviewed_structure", visual=row["visual"],
-                                          html_sha256=row["html_sha256"])
-                        elif row["visual_status"] == "reviewed_text":
-                            result.update(reason="reviewed_text_sufficient", **row["reading_text"])
-                        else:
-                            result.update(reason="no_reviewed_structure" if row["visual_status"] == "missing_review"
-                                          else "visual_asset_unavailable")
+                    if _ready_asset(state, row):
+                        result.update(status="ready", reason="reviewed_structure", visual=row["visual"],
+                                      html_sha256=row["html_sha256"])
+                    elif row["visual_status"] == "reviewed_text":
+                        result.update(reason="reviewed_text_sufficient", **row["reading_text"])
+                    else:
+                        result.update(reason="no_reviewed_structure" if row["visual_status"] == "missing_review"
+                                      else "visual_asset_unavailable")
         except ERRORS:
-            result.update(reason="generation_unverifiable", freshness="unresolved")
+            return {**base, "status": "pending", "reason": "generation_unverifiable", "freshness": "unresolved"}
         if include_evidence:
             from .sentence_evidence import attempt_bundle
             review = _review_for_record(state, entry, record, checked=checked) or {}
@@ -728,15 +770,14 @@ def query_sentence(repo: Path, state: Path, sid: str, unit: str, *,
                                     roles=review.get("evidence_roles"), max_bytes=max_bytes)
             if not bundle["original_sentence"] and bundle["coverage"]["original_sentence"] == "unknown":
                 from .util import canonical_bytes
-                with_source = {**bundle, "original_sentence": base["original_sentence"],
+                with_source = {**bundle, "original_sentence": result["original_sentence"],
                                "coverage": {**bundle["coverage"], "original_sentence": "verified"},
                                "evidence_refs": [*bundle["evidence_refs"], *source_refs]}
                 if len(canonical_bytes(with_source)) <= max_bytes:
                     bundle = with_source
             result["evidence_bundle"] = bundle
-        if read_guard(state) != guard or not watched_inputs(checked):
-            return {"source_id": sid, "sentence_id": unit, "status": "pending", "freshness": "unresolved",
-                    "reason": "inputs_changed_during_read", "formal_write_count": 0, "model_requests": 0}
+        if not watched_inputs(checked) or read_guard(state) != guard:
+            return {**base, "status": "pending", "freshness": "unresolved", "reason": "inputs_changed_during_read"}
         return result
     except FileNotFoundError:
         return {**base, "status": "missing", "freshness": "unresolved", "reason": "exact_source_or_support_missing"}
