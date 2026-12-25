@@ -563,8 +563,10 @@ def validate_review(repo, state, manifest, document):
         if len(accounted) != len(set(accounted)) or set(accounted) != set(candidates):
             raise ValidationError("each suggested later use needs a point link or a specific exclusion")
     for (key, eid), ep in eps.items():
+        # A first-attempt quote can locate the unit without proving a later performance.
+        reviewed_followup = (key, eid) in bindings
         first = ep.get("first_attempt_quote")
-        if isinstance(first, dict) and (key,eid) not in bindings:
+        if isinstance(first, dict) and not reviewed_followup:
             unit = _first_turn_unit(data,ep,first)
             if unit:
                 bindings[key,eid] = unit
@@ -575,7 +577,7 @@ def validate_review(repo, state, manifest, document):
         if (
             p in inv["packages"]
             and ep.get("followup_status") in ("prompted", "independent", "self_corrected")
-            and (key, eid) not in bindings
+            and not reviewed_followup
         ):
             raise ValidationError("published reading follow-up absent from original-turn review: " + key)
     return {
