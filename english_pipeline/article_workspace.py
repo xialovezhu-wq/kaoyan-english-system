@@ -273,10 +273,12 @@ def project(repo, root, key, *, since=None, epoch=None, meta_only=False):
         if epoch == state["access_epoch"] and since is not None and 0 <= since <= state["revision"]:
             row = db.execute("SELECT manifest FROM revisions WHERE revision=? AND epoch=?", (since, epoch)).fetchone()
             old = json.loads(row[0]) if row else None
+        current_originals = set(state["originals"])
+        previous_originals = set(old["originals"]) if old else set()
         changed = []
         for uid, src in article["sections"].items():
-            visible = uid in state["originals"]
-            if old and visible == (uid in old["originals"]) and state["sections"].get(uid) == old["sections"].get(uid):
+            visible = uid in current_originals
+            if old and visible == (uid in previous_originals) and state["sections"].get(uid) == old["sections"].get(uid):
                 continue
             # Future questions are completely absent. Unreleased sentence text has only a position.
             if uid.startswith("Q") and not visible:
