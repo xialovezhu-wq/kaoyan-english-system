@@ -166,17 +166,32 @@ def _episode_audits(db: sqlite3.Connection, key: str, identity: str) -> list[str
 def _history_batch(db: sqlite3.Connection, key: str,
                    episodes: list[dict[str, Any]]) -> dict[str, tuple[list[str], str]]:
     """Fetch only selected IDs. The caller still validates each row in observation order."""
+    if not episodes or len(episodes) > _HISTORY_BATCH_SIZE:
+        return {}
     ids = [episode["episode_id"] for episode in episodes]
     params = (key, *ids)
-    if len(params) > db.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER):
+    variable_limit = db.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER)
+    if len(params) > variable_limit:
         return {}
     slots = ",".join("?" for _ in ids)
     audits: dict[str, list[str]] = {}
     try:
-        for identity, audit in db.execute(
-                "SELECT d.episode_id,s.audit_json FROM sources s JOIN dependencies d ON d.source_key=s.source_key "
-                f"WHERE d.point_key=? AND d.episode_id IN ({slots}) ORDER BY d.episode_id,s.source_key", params):
-            audits.setdefault(identity, []).append(audit)
+        # A shared ancestor can have a much larger audit than the link to it.
+        # Keep one text per source and fall back before retaining an unbounded fan-out.
+        by_source: dict[str, list[str]] = {}
+        source_limit = min(_HISTORY_BATCH_SIZE, variable_limit)
+        for identity, source in db.execute(
+                f"SELECT episode_id,source_key FROM dependencies WHERE point_key=? AND episode_id IN ({slots})", params):
+            by_source.setdefault(source, []).append(identity)
+            if len(by_source) > source_limit:
+                return {}
+        if by_source:
+            source_slots = ",".join("?" for _ in by_source)
+            for source, audit in db.execute(
+                    f"SELECT source_key,audit_json FROM sources WHERE source_key IN ({source_slots}) ORDER BY source_key",
+                    tuple(by_source)):
+                for identity in by_source[source]:
+                    audits.setdefault(identity, []).append(audit)
         return {identity: (audits.get(identity, []), body) for identity, body in db.execute(
             f"SELECT episode_id,episode_json FROM episodes WHERE point_key=? AND episode_id IN ({slots})", params)}
     except sqlite3.OperationalError as exc:
@@ -834,6 +849,7 @@ def query_memory_context(repo: Path, state: Path, *, keys: list[str] | None = No
             batch = {}
             for index, episode in enumerate(selected_episodes):
                 if batch_history and index % _HISTORY_BATCH_SIZE == 0:
+                    batch.clear()
                     batch = _history_batch(db, key, selected_episodes[index:index + _HISTORY_BATCH_SIZE])
                 identity = episode["episode_id"]
                 fetched = batch.get(identity)
