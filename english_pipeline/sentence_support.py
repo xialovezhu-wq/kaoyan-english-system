@@ -883,6 +883,37 @@ def _validate_proposal(
     return proposal, validated
 
 
+def _preflight_source_entry(
+    sizes: dict[str, int], entry: dict[str, Any], batch_id: str, *, merged_in_batch: bool
+) -> None:
+    """Check each intermediate source pointer without publishing or re-encoding its old rows."""
+    published_path = f"sentence-support/objects/{entry['record_sha256']}.json"
+    published = {**entry, "record_path": published_path}
+    if merged_in_batch:
+        # The previous record's locator also changes from preflight-records/ to
+        # objects/. Its shorter path can change the digit count of record_bytes.
+        published["record_bytes"] -= len(entry["record_path"]) - len(published_path)
+    sizes[entry["support_key"]] = len(canonical_bytes(published))
+    count = len(sizes)
+    if count > MAX_QUERY_RECORDS:
+        raise ValidationError("sentence-support source lookup exceeds record bound before formal apply")
+
+    source_id = entry["source_identity"]["source_id"]
+    envelope = {
+        "schema_version": "english_sentence_support_source_pointer_v1",
+        "lookup_sha256": _lookup_token(source_id),
+        "source_id": source_id,
+        "entry_count": count,
+        "entries": [],
+        "updated_batch_id": batch_id,
+        "pointer_payload_sha256": "0" * 64,
+    }
+    # The envelope includes the array brackets and trailing newline. Compact
+    # JSON adds one comma per pair of adjacent entries, independent of order.
+    if len(_content_bytes(envelope)) + sum(sizes.values()) + count - 1 > MAX_SOURCE_POINTER_BYTES:
+        raise ValidationError("sentence-support source pointer exceeds its bounded size before formal apply")
+
+
 def _empty_index() -> dict[str, Any]:
     return {
         "schema_version": INDEX_SCHEMA_VERSION,
@@ -1382,11 +1413,13 @@ def preflight_sentence_support(
         for package_id in manifest.get("package_ids", [])
     }
     pending_entries: dict[str, dict[str, Any]] = {}
+    source_sizes: dict[str, dict[str, int]] = {}
     projected_records: list[dict[str, Any]] = []
     for row in rows:
         source = row["source_identity"]
         key = _support_key(source, package_id=row["package_id"])
         previous_entry = pending_entries.get(key)
+        merged_in_batch = previous_entry is not None
         if previous_entry is None and current_generation is not None and row[
             "record_kind"
         ] == "sentence":
@@ -1395,9 +1428,12 @@ def preflight_sentence_support(
                 source["source_id"],
                 source["sentence_id"],
             )
-            _load_source_pointer_from_chain(
-                current_generations, source["source_id"]
-            )
+            prior = _load_source_pointer_from_chain(current_generations, source["source_id"])
+            if source["source_id"] not in source_sizes:
+                source_sizes[source["source_id"]] = {
+                    item["support_key"]: len(canonical_bytes(item))
+                    for item in (prior["entries"] if prior else [])
+                }
             previous_entry = pointer.get("entry") if pointer is not None else None
         predicted_record = _new_record(
             state_root,
@@ -1452,6 +1488,11 @@ def preflight_sentence_support(
                 "projected_record_bytes": record_bytes,
             }
         )
+        if row["record_kind"] == "sentence":
+            _preflight_source_entry(
+                source_sizes.setdefault(source["source_id"], {}), pending_entries[key],
+                manifest["batch_id"], merged_in_batch=merged_in_batch,
+            )
     proposal_object_path, proposal_sha, _ = _write_content_object(
         state_root / "sentence-support" / "proposals", proposal
     )
