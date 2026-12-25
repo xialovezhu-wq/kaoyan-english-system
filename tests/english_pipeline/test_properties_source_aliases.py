@@ -1,5 +1,6 @@
 """Generated article identity and completion properties over isolated source packages."""
 from itertools import product
+from os import scandir
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -19,7 +20,22 @@ NAMES = (demo.KEY, "EXAM-READING-2098-T1")
 
 
 def files(root):
-    return {p.relative_to(root): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+    # Build relative keys during traversal, but reread every file on each check.
+    snapshot = {}
+
+    def visit(directory, relative):
+        with scandir(directory) as entries:
+            for entry in entries:
+                path = relative / entry.name
+                if entry.is_dir(follow_symlinks=False):
+                    visit(entry.path, path)
+                elif entry.is_file():
+                    with open(entry.path, "rb") as stream:
+                        snapshot[path] = stream.read()
+
+    if root.is_dir():  # An absent export tree has no files, as with rglob().
+        visit(root, Path())
+    return snapshot
 
 
 class SourceAliasProperties(unittest.TestCase):
