@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import json
 import zipfile
+from os import PathLike
 from pathlib import Path
 
 
@@ -44,6 +45,11 @@ def build(input_zip, advice_path, output, conversation=None, personal_summaries=
                 "input_zip_sha256": hashlib.sha256(raw).hexdigest(),
                 "files": [{"path": k, "size": len(v), "sha256": hashlib.sha256(v).hexdigest()} for k,v in sorted(files.items())]}
     files["manifest.json"] = json.dumps(manifest, ensure_ascii=False, sort_keys=True).encode()
+    if isinstance(output, (str, PathLike)):
+        target = Path(output).resolve()
+        inputs = (input_zip, advice_path, conversation, personal_summaries, vocab_draft)
+        if target.exists() and any(target.samefile(p) for p in inputs if p is not None):
+            raise ValueError("output ZIP must not overwrite an input file")
     with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED) as archive:
         for name, data in sorted(files.items()):
             info = zipfile.ZipInfo(name, (1980,1,1,0,0,0))
