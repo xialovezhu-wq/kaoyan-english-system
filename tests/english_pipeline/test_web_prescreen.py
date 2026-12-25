@@ -4,6 +4,7 @@ import copy
 import json
 from pathlib import Path
 import sys
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -16,6 +17,7 @@ from tests.english_pipeline import test_web_review as fixture_module
 class EnglishPrescreenTests(unittest.TestCase):
     def setUp(self):
         self.fixture = fixture_module.WebReviewTests('test_empty_day_does_not_create_fake_zip')
+        self.addCleanup(self.fixture.doCleanups)
         self.fixture.setUp()
         self.addCleanup(self.fixture.tearDown)
         self.repo, self.state = self.fixture.repo, self.fixture.state
@@ -171,6 +173,30 @@ class EnglishPrescreenTests(unittest.TestCase):
         self.assertEqual(before, {p.name: file_sha256(p) for p in (self.repo / 'bank').iterdir() if p.is_file()})
         self.assertTrue(second['advisory_only'])
         self.assertEqual(second['formal_write_count'], 0)
+
+
+class PrescreenFixtureTests(unittest.TestCase):
+    def test_interrupted_setup_restores_the_callers_patches(self):
+        from english_pipeline import cold_storage
+        from tests.english_pipeline.cold_fixture import install_cold_fixture
+
+        root = cold_storage.COLD_ROOT
+        outer = patch.object(cold_storage, '_central')
+        central = outer.start()
+        self.addCleanup(outer.stop)
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+
+        def interrupted_setup(fixture):
+            install_cold_fixture(fixture, Path(directory))
+            raise RuntimeError('interrupted fixture setup')
+
+        case = EnglishPrescreenTests('test_default_isolated_repo_never_loads_real_service')
+        with patch.object(fixture_module.WebReviewTests, 'setUp', interrupted_setup):
+            result = case.run()
+        self.assertEqual(len(result.errors), 1)
+        self.assertIn('interrupted fixture setup', result.errors[0][1])
+        self.assertIs(cold_storage.COLD_ROOT, root)
+        self.assertIs(cold_storage._central, central)
 
 
 if __name__ == '__main__':
