@@ -657,6 +657,7 @@ def source_dependents(repo: Path, state: Path, paths: list[Path]) -> list[str]:
     db, _ = open_memory_projection(state)
     try:
         keys = set()
+        seen_bindings: set[tuple[str, ...]] = set()
         for path in paths:
             absolute = (repo / path).absolute()
             resolved = absolute.resolve()
@@ -666,6 +667,10 @@ def source_dependents(repo: Path, state: Path, paths: list[Path]) -> list[str]:
             if resolved.is_relative_to(repo):
                 terms.add(resolved.relative_to(repo).as_posix())
             bind = tuple(sorted(terms))
+            # Distinct reference paths can resolve to the same file.
+            if bind in seen_bindings:
+                continue
+            seen_bindings.add(bind)
             placeholders = ",".join("?" for _ in bind)
             rows = db.execute("SELECT DISTINCT d.point_key FROM dependencies d JOIN sources s USING(source_key) "
                               f"WHERE json_extract(s.audit_json,'$.reference.path') IN ({placeholders}) "
