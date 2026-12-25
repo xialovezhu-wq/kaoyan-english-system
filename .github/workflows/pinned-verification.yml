@@ -1,5 +1,5 @@
 name: Verify pinned public changes
-run-name: Synthetic verification · batch41b
+run-name: Synthetic verification · b70
 on:
   push:
     branches: [codex/verify-synthetic-20261226]
@@ -7,12 +7,12 @@ permissions:
   contents: read
 jobs:
   verify:
-    if: github.event.before == 'e19e987fb20d0e47d50a65d5e833bd6ce369ac65' && github.repository == 'xialovezhu-wq/kaoyan-english-system'
+    if: github.event.before == 'cfd554373137df1162383bb09d245b77ff05dbc7' && github.repository == 'xialovezhu-wq/kaoyan-english-system'
     strategy:
       fail-fast: false
       max-parallel: 4
       matrix:
-        scope: ['41', 'combined']
+        scope: ['42', '43', '44', '45', '46', '47', '48', '49', '50', '51', '52', '53', '54', '55', '56', '57', '58', '59', '60', '61', '62', '63', '64', '65', '66', '67', '68', '69', '70', 'combined']
     name: Public checks / ${{ matrix.scope }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -25,24 +25,530 @@ jobs:
         with:
           python-version: '3.12'
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        if: matrix.scope == '23' || matrix.scope == 'combined'
+        if: matrix.scope == '69' || matrix.scope == 'combined'
         with:
           node-version: '24'
           package-manager-cache: false
       - name: Check pinned trees and run synthetic suites
         env:
           SCOPE: ${{ matrix.scope }}
+          VERIFIED_CACHE: ${{ (matrix.scope == '70' || matrix.scope == 'combined') && '1' || '0' }}
         run: |
           python3 -B - "$SCOPE" <<'PY'
+          """Verify pinned public PR trees using isolated synthetic tests and a temporary Git index.
+          
+          This is a one-run verification branch. It does not publish to any pull request,
+          write a branch or select the user's working files. No credentials are required.
+          """
+          import argparse
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import subprocess
           import sys
-          sys.path.insert(0,".github/public-verification")
-          import verify
-          assert verify.PINS["union"] == "579ba589b14ccf64cef60fc9d151bb3726dc5512"
-          assert len(verify.HEADS) == 40
-          delta = {"41":{"commit":"3440e474a314851b7fc3112d10634399257d0afa","tree":"4adbff39362163e1fb7b0c529ec5f293991cbd56","base":"59c1cd23edfac6d1c0fdffb03cdab7f157fe0604"}}
-          assert set(verify.HEADS).isdisjoint(delta)
-          verify.HEADS.update(delta)
-          verify.PINS["heads"].update(delta)
-          verify.PINS["union"] = "0a8b6cb02bd60386f9835e96f3e7b48a6ba79321"
-          verify.main()
+          import tempfile
+          import time
+          
+          HERE = Path(__file__).resolve().parent
+          PINS = json.loads(r'''{
+           "base": "59c1cd23edfac6d1c0fdffb03cdab7f157fe0604",
+           "heads": {
+            "1": {
+             "commit": "4822db1a7c5a996713eae9235e29990dca7f5ed8",
+             "tree": "c23e9fa6fde20fdd8f728e40ef7069c952708ea6",
+             "base": "59c1cd23edfac6d1c0fdffb03cdab7f157fe0604"
+            },
+            "2": {
+             "commit": "d0b8207780ea72f4b691ce8707b4adf3923bbd75",
+             "tree": "db82f8a0c9e5fb32f03b21171d9e96e158445710",
+             "base": "59c1cd23edfac6d1c0fdffb03cdab7f157fe0604"
+            },
+            "3": {
+             "commit": "2c12624fe84ebd51347bbbc769c4e135f1d7a256",
+             "tree": "016e84b2ba7c4d579922150fc243d21742c8dc02",
+             "base": "59c1cd23edfac6d1c0fdffb03cdab7f157fe0604"
+            },
+            "4": {
+             "commit": "15506429d2e4c5bd1749f0a606982c6cead8a5f1",
+             "tree": "6006e3d8768287917dd238013aee5c8acecfcda0",
+             "base": "59c1cd23edfac6d1c0fdffb03cdab7f157fe0604"
+            },
+            "5": {
+             "commit": "5fd290622b263fd4c53c10b735f8e2c08490ddaf",
+             "tree": "6a381e373a762cdca9ba4271467a102a993f24b1",
+             "base": "59c1cd23edfac6d1c0fdffb03cdab7f157fe0604"
+            },
+            "6": {
+             "commit": "18e1f6364e90dadadd6f1af12578cf9bf5d7f018",
+             "tree": "22689f22e9e2c15b1a6604d846bc9d9d2f2b43c4",
+             "base": "59c1cd23edfac6d1c0fdffb03cdab7f157fe0604"
+            },
+            "7": {
+             "commit": "f16e75b404215ff2ec09d6307ed8b7b92bbd3893",
+             "tree": "e49eba6e08965c860c1994b291df7d2b575a1768",
+             "base": "59c1cd23edfac6d1c0fdffb03cdab7f157fe0604"
+            },
+            "8": {
+             "commit": "e6e85e87882b879e156e800e8d13f7837df8e8b9",
+             "tree": "c8bb533fc2195559d9657fac48821235265da166",
+             "base": "59c1cd23edfac6d1c0fdffb03cdab7f157fe0604"
+            },
+            "9": {
+             "commit": "6f55821dca5eb0a7c95fff335b013ec0738cd046",
+             "tree": "9dae5024ccae63d8040cd903eb9008dcb864e1f6",
+             "base": "59c1cd23edfac6d1c0fdffb03cdab7f157fe0604"
+            },
+            "10": {
+             "commit": "290d9ed59503e6df0662c5447d2e506ef0a9c6e3",
+             "tree": "720d3d2ecf13ce681e0d87767cfcf5dca43dfd69",
+             "base": "59c1cd23edfac6d1c0fdffb03cdab7f157fe0604"
+            },
+            "11": {
+             "commit": "7ee24c17e4dd938b43d288d1837bd3b4ebfb7bae",
+             "tree": "8f3b30364cb0c3e5f71b72e2cdaea255680ebe93",
+             "base": "d0b8207780ea72f4b691ce8707b4adf3923bbd75"
+            },
+            "12": {
+             "commit": "64705ee49ddd4647757a1a222c2746bd0b5b0e49",
+             "tree": "d067ab105b091af85fb201f61e50df70f64523aa",
+             "base": "7ee24c17e4dd938b43d288d1837bd3b4ebfb7bae"
+            },
+            "13": {
+             "commit": "1e4e727955814945d745ba848adfc2a8cae547d9",
+             "tree": "63e13b879aaac351680f7b2fbc11c8b968903c64",
+             "base": "59c1cd23edfac6d1c0fdffb03cdab7f157fe0604"
+            },
+            "14": {
+             "commit": "4c341bc3f4011a86d60b789a7fa73d027fcdab44",
+             "tree": "e85ff608a04c39228b812914e2aa32d7120d80c2",
+             "base": "59c1cd23edfac6d1c0fdffb03cdab7f157fe0604"
+            },
+            "15": {
+             "commit": "74bf37f0030ccc6d9f5ea65706bca5ad2bd7d3a6",
+             "tree": "43f6b036bd06ba56249759b34eb7dbfe34ab6f8e",
+             "base": "59c1cd23edfac6d1c0fdffb03cdab7f157fe0604"
+            },
+            "16": {
+             "commit": "9d7801eefdc4d982618a748898d49b001be6f98a",
+             "tree": "5f80355ed7e408815b8e17ec05045e40d9a0af2f",
+             "base": "59c1cd23edfac6d1c0fdffb03cdab7f157fe0604"
+            },
+            "17": {
+             "commit": "ce1cb48be0caf8fbbece1c39aa23211be321f738",
+             "tree": "c38aad548d95d72719c2d6fe8055ce08e9dfe4b5",
+             "base": "59c1cd23edfac6d1c0fdffb03cdab7f157fe0604"
+            },
+            "18": {
+             "commit": "e2e4c13aa589f61065ebaf3d9ec7729052455ce1",
+             "tree": "f215a1568f2762be898608240b472811f8159b4a",
+             "base": "59c1cd23edfac6d1c0fdffb03cdab7f157fe0604"
+            },
+            "19": {
+             "commit": "3c2b31887fdd8a22b80c39f3896d11266b2d0680",
+             "tree": "e1291fc34b4e1dd578699547cba6b69addb8f425",
+             "base": "59c1cd23edfac6d1c0fdffb03cdab7f157fe0604"
+            },
+            "20": {
+             "commit": "d2421abead1412e9796a993a0c33d75fd14545c9",
+             "tree": "3da5d53376cff998b47f6783fa73c47771fffae5",
+             "base": "59c1cd23edfac6d1c0fdffb03cdab7f157fe0604"
+            },
+            "21": {
+             "commit": "79288b9fb23015b518053521bd89ad706ffb57fa",
+             "tree": "9e52ead284a4d80f3eca64289dff3a3759e9a1b5",
+             "base": "59c1cd23edfac6d1c0fdffb03cdab7f157fe0604"
+            },
+            "22": {
+             "commit": "68aeff27f15f96e587754117ec85e657c3f5a0d4",
+             "tree": "54745b37853d1514f3162ae063434d38ef6bc900",
+             "base": "59c1cd23edfac6d1c0fdffb03cdab7f157fe0604"
+            },
+            "23": {
+             "commit": "22ea6ff2d99f6a7e5ecbcc544ee0f9b267065983",
+             "tree": "849265d28ca5251291a9f2a626b2bdff51503af4",
+             "base": "59c1cd23edfac6d1c0fdffb03cdab7f157fe0604"
+            },
+            "24": {
+             "commit": "b8c0a958de51df485b7e9c051dffe9634e8c308d",
+             "tree": "24b07e70f3bb54119ca5375a64345e34c6cc52cb",
+             "base": "59c1cd23edfac6d1c0fdffb03cdab7f157fe0604"
+            },
+            "25": {
+             "commit": "01621d5094739cacb06ae00c923a691259b3a982",
+             "tree": "f5bfed8a82e284f8d19f1accd1b2d27999355291",
+             "base": "59c1cd23edfac6d1c0fdffb03cdab7f157fe0604"
+            },
+            "26": {
+             "commit": "330d5bb7fcee1eca90bfba93b9405a9bc2d5ffdd",
+             "tree": "d23102bb6ba2419a5580e06c1f56a69bb0c1571f",
+             "base": "59c1cd23edfac6d1c0fdffb03cdab7f157fe0604"
+            },
+            "27": {
+             "commit": "25faa761b4e961f0b40b7c745730cf51772d06dd",
+             "tree": "f3f724f50d79ba7cfea5c6f406453d869f5172b3",
+             "base": "59c1cd23edfac6d1c0fdffb03cdab7f157fe0604"
+            },
+            "28": {
+             "commit": "e42a1d64dae7d7d6814ab137bf3829ddc464c633",
+             "tree": "8e53051745e090f47d633adea3bd688345ae6d18",
+             "base": "59c1cd23edfac6d1c0fdffb03cdab7f157fe0604"
+            },
+            "29": {
+             "commit": "cbca2f0c3480419b1c3a806c9e50a563e1f281f3",
+             "tree": "f2722ba01401daa48ac1b372616de8e0f8067b6e",
+             "base": "59c1cd23edfac6d1c0fdffb03cdab7f157fe0604"
+            },
+            "30": {
+             "commit": "491192b595853431c5ab01a4d629d384298e63d5",
+             "tree": "82e2d8b5949bff792c9541a4d9241cea2aa9921e",
+             "base": "59c1cd23edfac6d1c0fdffb03cdab7f157fe0604"
+            },
+            "31": {
+             "commit": "57064259d90f2510dfb531f86fe0d37b60ab87a8",
+             "tree": "83d738875476dadc318d6ae96829f14b27072f32",
+             "base": "59c1cd23edfac6d1c0fdffb03cdab7f157fe0604"
+            },
+            "32": {
+             "commit": "2546b2b29ccd62d698fb15073eab48efecccfdb0",
+             "tree": "bb51315755a44211d11e49758294e9b8642e8bb4",
+             "base": "cbca2f0c3480419b1c3a806c9e50a563e1f281f3"
+            },
+            "33": {
+             "commit": "9b7411c34a5c71cda6ae0a7b4ac38c223765700b",
+             "tree": "d35094d7db9375193593656a2ec476feda022528",
+             "base": "7ee24c17e4dd938b43d288d1837bd3b4ebfb7bae"
+            },
+            "34": {
+             "commit": "a68edb7b746605be82586e6ee87f9b8b8ec3295b",
+             "tree": "1c0d5833989377ac54fc8cd9c810d2e5c6537484",
+             "base": "59c1cd23edfac6d1c0fdffb03cdab7f157fe0604"
+            },
+            "35": {
+             "commit": "bec621919c86ca2698586d12db5812a59cca0f06",
+             "tree": "b761ab831f8ae16a78cf1d24ae693fe17a13910c",
+             "base": "59c1cd23edfac6d1c0fdffb03cdab7f157fe0604"
+            },
+            "36": {
+             "commit": "eb88dfb3c3d624e77e771ea6a893fb99a07c637c",
+             "tree": "91094102a0e0238e90a81fac734386f9ebf64b29",
+             "base": "59c1cd23edfac6d1c0fdffb03cdab7f157fe0604"
+            },
+            "37": {
+             "commit": "c6b8d57a67684b4ff99216563d9c613cf792e237",
+             "tree": "05414116a638ee3e799e3ced6d7acf20287958a2",
+             "base": "64705ee49ddd4647757a1a222c2746bd0b5b0e49"
+            },
+            "38": {
+             "commit": "2644d1eec02d27f65e6b528f69536812cbc75f79",
+             "tree": "2ca15d443b1ef741c8f8de552eb37f0ccc61a595",
+             "base": "59c1cd23edfac6d1c0fdffb03cdab7f157fe0604"
+            },
+            "39": {
+             "commit": "a523880275e6cfc01d1591a43f7e91709c65459d",
+             "tree": "f82b83609e0f9f6fb6696942d23d93d6cee5c530",
+             "base": "59c1cd23edfac6d1c0fdffb03cdab7f157fe0604"
+            },
+            "40": {
+             "commit": "352e6804a67cb487cbf7b91e5cbbf052c01050d5",
+             "tree": "9514e440582720346f0099974b6103fdf523f3cf",
+             "base": "59c1cd23edfac6d1c0fdffb03cdab7f157fe0604"
+            },
+            "41": {
+             "commit": "3440e474a314851b7fc3112d10634399257d0afa",
+             "tree": "4adbff39362163e1fb7b0c529ec5f293991cbd56",
+             "base": "59c1cd23edfac6d1c0fdffb03cdab7f157fe0604"
+            },
+            "42": {
+             "commit": "948038f69fe90187542ddc1060bcfe26dcb4d690",
+             "tree": "8ae3a8e23365026c49f37b17a156b2ecadffa7f7",
+             "base": "57064259d90f2510dfb531f86fe0d37b60ab87a8"
+            },
+            "43": {
+             "commit": "88573b0cb5530769c45add6091e53adfa8fdb551",
+             "tree": "1d4128f2d8d8a2bd2b22dad6a05d92382e27bab6",
+             "base": "59c1cd23edfac6d1c0fdffb03cdab7f157fe0604"
+            },
+            "44": {
+             "commit": "0077fe128e6f7c79d5d06071b8d3f4c84f6b230a",
+             "tree": "23a5e04936885468cfbd28688f4776ea3b555b9a",
+             "base": "59c1cd23edfac6d1c0fdffb03cdab7f157fe0604"
+            },
+            "45": {
+             "commit": "bc485128cad739fbd8e578b0bc29561a05120448",
+             "tree": "3c7ad350c08dcca621b05b94d7b1bbdd12d76b9b",
+             "base": "59c1cd23edfac6d1c0fdffb03cdab7f157fe0604"
+            },
+            "46": {
+             "commit": "1227b4296169c067ab69a70da151ebe007f74230",
+             "tree": "b62ba4789d14002dbf457c6c7386c9cef46c06ca",
+             "base": "59c1cd23edfac6d1c0fdffb03cdab7f157fe0604"
+            },
+            "47": {
+             "commit": "94e00c5b9ab92c8978fb0616ffe949b6f012b336",
+             "tree": "feb97690b9b118048bd6f6304299fc23b4b9b968",
+             "base": "59c1cd23edfac6d1c0fdffb03cdab7f157fe0604"
+            },
+            "48": {
+             "commit": "9f21d65d849286b5fd15e7eac3e0aee341448c19",
+             "tree": "44c2c83fa49f5e51054616f4d758c95c134a55d7",
+             "base": "59c1cd23edfac6d1c0fdffb03cdab7f157fe0604"
+            },
+            "49": {
+             "commit": "6d80e6405dc4a8f489209820bccb2a9e21d0a8cf",
+             "tree": "56fecc9f4c6367891f3dc4ce32c278838417b858",
+             "base": "59c1cd23edfac6d1c0fdffb03cdab7f157fe0604"
+            },
+            "50": {
+             "commit": "5c3d128cff8bc306ea4ff91bac1d209197bb5585",
+             "tree": "ff65d0f8c5ccec933207f602d8d6eaba6a47da9b",
+             "base": "b8c0a958de51df485b7e9c051dffe9634e8c308d"
+            },
+            "51": {
+             "commit": "e4ad4c762f64208838a13b01936fa3ffd8c18a98",
+             "tree": "ccbf62bbf3ebace11e32af653d48db11ca6f2eaf",
+             "base": "2546b2b29ccd62d698fb15073eab48efecccfdb0"
+            },
+            "52": {
+             "commit": "00b329f9e5621f43db87185c15cfb6f5e1e600f4",
+             "tree": "ce85a065e4ebda117e30392bbb97cb1485902bb2",
+             "base": "59c1cd23edfac6d1c0fdffb03cdab7f157fe0604"
+            },
+            "53": {
+             "commit": "5b831af865a02e08dc524882363622d87ef6cb22",
+             "tree": "4b1870243868b50dfb7af8b99284088bb1eb381c",
+             "base": "59c1cd23edfac6d1c0fdffb03cdab7f157fe0604"
+            },
+            "54": {
+             "commit": "785a0816dd81df2336ccda460c7f16d981826789",
+             "tree": "0447e58d85be97edc29080cd2f168b0fc63f608f",
+             "base": "59c1cd23edfac6d1c0fdffb03cdab7f157fe0604"
+            },
+            "55": {
+             "commit": "ff5924b384dc4bf38e575bd9f90bfc261dab7dfd",
+             "tree": "06d3da9b2606418b24cf56ba79c72d9920798060",
+             "base": "59c1cd23edfac6d1c0fdffb03cdab7f157fe0604"
+            },
+            "56": {
+             "commit": "70857209b2629efb3b2d9a3efc65095af3c39441",
+             "tree": "af0d2f7d6c3bbf8f0f33653e59bafab0e42b353c",
+             "base": "59c1cd23edfac6d1c0fdffb03cdab7f157fe0604"
+            },
+            "57": {
+             "commit": "201028df3c2d6effdfbd126dd2a405f746384cb5",
+             "tree": "63dfdffac64af4deceb547165f161b4e9d47b2c3",
+             "base": "59c1cd23edfac6d1c0fdffb03cdab7f157fe0604"
+            },
+            "58": {
+             "commit": "ba73b348f5fbf69bcc4bd4484bb067afa8d63373",
+             "tree": "68ef92e3a841d0466e30f9dca304d8e242864814",
+             "base": "59c1cd23edfac6d1c0fdffb03cdab7f157fe0604"
+            },
+            "59": {
+             "commit": "dfd6c4f553b0edd787a60382e13fea790d5d95bb",
+             "tree": "d078ec7ca153358965c795def03b48304f8d62ff",
+             "base": "290d9ed59503e6df0662c5447d2e506ef0a9c6e3"
+            },
+            "60": {
+             "commit": "7956e6f6c8c79ccaf1cd8ca550c795384e3dfec6",
+             "tree": "4668a5de65d1f638cdc24a78e4a27f1fa559940a",
+             "base": "59c1cd23edfac6d1c0fdffb03cdab7f157fe0604"
+            },
+            "61": {
+             "commit": "cadfba6beeadc8413d7bc9b0c4ef1d1791c735af",
+             "tree": "743cbf92beb0d4693b1eb1c64680efa735ab8394",
+             "base": "4822db1a7c5a996713eae9235e29990dca7f5ed8"
+            },
+            "62": {
+             "commit": "1c68289ae6a23827db75c8beceacc36dc8eed4d0",
+             "tree": "50f4917288598bad5829e8d9ac5a2419fee636df",
+             "base": "d0b8207780ea72f4b691ce8707b4adf3923bbd75"
+            },
+            "63": {
+             "commit": "6299bac78f38569fbd9099a0882a512e2e359bf2",
+             "tree": "52c06d00669f0b1b6516e318250041dd97242f0f",
+             "base": "2c12624fe84ebd51347bbbc769c4e135f1d7a256"
+            },
+            "64": {
+             "commit": "6a8d4cbc0a9a9ca56b73559942aa1881e838ea30",
+             "tree": "a9f9bf4c365cdbc6c15c79b6f6e3065615589558",
+             "base": "01621d5094739cacb06ae00c923a691259b3a982"
+            },
+            "65": {
+             "commit": "09cf8c95ddc274e6694535eae1d8b004c1b2d1be",
+             "tree": "084bbf688a7a1523fc5ee1d7dc95d7c1f633634c",
+             "base": "330d5bb7fcee1eca90bfba93b9405a9bc2d5ffdd"
+            },
+            "66": {
+             "commit": "099ec19f7390d31dfea9a544cf1735bbd1c9d621",
+             "tree": "a5e84ee7a7781ac31f9f395f1a4df64427629bd9",
+             "base": "352e6804a67cb487cbf7b91e5cbbf052c01050d5"
+            },
+            "67": {
+             "commit": "850a57d737a2bec290a73bd4d01106066f5475f3",
+             "tree": "d8a998da772c266a4033c186b28dd6f2ae172732",
+             "base": "eb88dfb3c3d624e77e771ea6a893fb99a07c637c"
+            },
+            "68": {
+             "commit": "82b05bc11dd81567baa4db41dd4288594ef6c279",
+             "tree": "7767491c40a51c3576362fb8018ac08c719b8529",
+             "base": "a523880275e6cfc01d1591a43f7e91709c65459d"
+            },
+            "69": {
+             "commit": "61901ea3ec8fde50eb720c47300847c40dac8476",
+             "tree": "403efd9f16ded039ff82be75307956e386175edf",
+             "base": "22ea6ff2d99f6a7e5ecbcc544ee0f9b267065983"
+            },
+            "70": {
+             "commit": "8ad9419f7b68c7440b15f09cfc1c47de864de77d",
+             "tree": "1b9382a0ed8576382208b4a1755515090666da3b",
+             "base": "9b7411c34a5c71cda6ae0a7b4ac38c223765700b"
+            }
+           },
+           "parents": {
+            "11": "2",
+            "12": "11",
+            "32": "29",
+            "33": "11",
+            "37": "12",
+            "42": "31",
+            "50": "24",
+            "51": "32",
+            "59": "10",
+            "61": "1",
+            "62": "2",
+            "63": "3",
+            "64": "25",
+            "65": "26",
+            "66": "40",
+            "67": "36",
+            "68": "39",
+            "69": "23",
+            "70": "33"
+           },
+           "union": "0500d6e843fba018ad6fcd1c4d3741bb6de808e9",
+           "balanced": "70"
+          }''')
+          BASE = PINS["base"]
+          HEADS = {str(n): row for n, row in PINS["heads"].items()}
+          RUNNER = "tests/run_public.py"
+          READER = "codex-skill-sources/kaoyan-english-intensive-reading/tests/"
+          FIXTURES = [READER + leaf for leaf in (
+              "reader_fixture.py", "test_compact_diagram.py", "test_contracts.py", "test_question_diagram.py",
+          )]
+          
+          
+          def git(*args, stdin=None):
+              return subprocess.run(["git", *args], check=True, input=stdin, stdout=subprocess.PIPE).stdout
+          
+          
+          def oid(obj):
+              return git("rev-parse", "--verify", obj).decode().strip()
+          
+          
+          def verify(number):
+              ref = HEADS[number]
+              for field in ("commit", "base", "tree"):
+                  if not re.fullmatch(r"[0-9a-f]{40}", ref[field]):
+                      raise ValueError("Unexpected object identity")
+              parents = PINS["parents"]
+              parent = parents.get(number)
+              if parent is not None and int(parent) >= int(number):
+                  raise ValueError("Out of order dependency")
+              expected_base = HEADS[parent]["commit"] if parent else BASE
+              commit = ref["commit"]
+              if (ref["base"] != expected_base or oid(commit + "^{tree}") != ref["tree"]
+                      or git("merge-base", expected_base, commit).decode().strip() != expected_base):
+                  raise ValueError("Unavailable or modified PR snapshot " + number)
+              return ref
+          
+          
+          def patch(start, end, *files):
+              diff = git("diff", "--binary", "--full-index", "--no-ext-diff", start, end, "--", *files)
+              if not diff:
+                  raise ValueError("Empty change")
+              git("apply", "--cached", "--3way", "--whitespace=nowarn", "-", stdin=diff)
+              if git("ls-files", "--unmerged"):
+                  raise ValueError("Overlapping changes require manual review")
+          
+          
+          def carries(number, ancestor):
+              while number:
+                  if number == ancestor:
+                      return True
+                  parent = PINS["parents"].get(number)
+                  if parent is not None and int(parent) >= int(number):
+                      raise ValueError("Invalid dependency order")
+                  number = parent
+              return False
+          
+          
+          def prepare(number):
+              overlays = []
+              if number == "combined":
+                  git("read-tree", BASE)
+                  for n in sorted(HEADS, key=int):
+                      ref = verify(n)
+                      patch(ref["base"], ref["commit"])
+                  source = git("write-tree").decode().strip()
+                  if PINS.get("union") and source != PINS["union"]:
+                      raise ValueError("The integrated tree differs from local verification")
+              else:
+                  ref = verify(number)
+                  source = ref["tree"]
+                  git("read-tree", ref["commit"])
+                  if not carries(number, "2"):
+                      if git("diff", "--name-only", BASE, ref["commit"], "--", *FIXTURES):
+                          raise ValueError("Reader overlay overlaps the tested PR")
+                      patch(BASE, verify("2")["commit"], *FIXTURES)
+                      overlays.append("reader-test-fixture-2")
+                  if not carries(number, "11"):
+                      if git("ls-files", "--", RUNNER):
+                          raise ValueError("Runner overlay overlaps the tested PR")
+                      patch(HEADS["2"]["commit"], verify("11")["commit"], RUNNER)
+                      overlays.append("runner-only-11")
+              tree = git("write-tree").decode().strip()
+              for line in git("ls-tree", "-rz", tree).split(b"\0"):
+                  if not line:
+                      continue
+                  meta, path = line.split(b"\t",1)
+                  if meta.split()[0] not in (b"100644", b"100755") or b".." in path.split(b"/") or path.startswith(b"/"):
+                      raise ValueError("Only regular repository files are allowed")
+              runner = "33" if number == "combined" or carries(number, "33") else "11"
+              balance = PINS.get("balanced")
+              if balance and (number == "combined" or carries(number, balance)):
+                  runner = balance
+              if oid(tree+":"+RUNNER) != oid(HEADS[runner]["commit"]+":"+RUNNER):
+                  raise ValueError("Unexpected runner")
+              print(json.dumps(dict(case=number, source=source, tree=tree, overlays=overlays)), flush=True)
+              return tree
+          
+          
+          def main():
+              parser = argparse.ArgumentParser(description=__doc__)
+              parser.add_argument("case", choices=[*HEADS, "combined", "preflight"])
+              args = parser.parse_args()
+              entries = list(HEADS)+["combined"] if args.case == "preflight" else [args.case]
+              with tempfile.TemporaryDirectory(prefix="public-check-") as folder:
+                  scratch = Path(folder).resolve()
+                  os.environ["GIT_INDEX_FILE"] = str(scratch / "review.index")
+                  for number in entries:
+                      tree = prepare(number)
+                  if args.case == "preflight":
+                      return
+                  dest = scratch / "source"
+                  dest.mkdir()
+                  git("checkout-index", "--all", "--prefix="+str(dest)+os.sep)
+                  env = dict(PATH=os.environ["PATH"], HOME=str(scratch), TMPDIR=str(scratch), LANG="C.UTF-8",
+                             PYTHONDONTWRITEBYTECODE="1", PYTHONNOUSERSITE="1")
+                  began = time.monotonic()
+                  flags = ["--checked-cache"] if os.getenv("VERIFIED_CACHE") == "1" else []
+                  if flags and args.case not in ("combined", "33", PINS.get("balanced")):
+                      raise ValueError("Checked cache was not reviewed for this tree")
+                  subprocess.run([sys.executable, "-B", RUNNER, "--workers", "4", *flags], check=True, cwd=dest, env=env)
+                  print("PUBLIC_VERIFIED", args.case, tree, round(time.monotonic() - began, 3), flush=True)
+          
+          
+          if __name__ == "__main__":
+              main()
           PY
