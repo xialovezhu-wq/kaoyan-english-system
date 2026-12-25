@@ -137,6 +137,7 @@ def argument_aspect(bank, aspect, items):
 def compose(book, forecasts, guide, schedule, choices, events, source, argument=None, reviewed=None):
     themes, groups, habits = {}, {}, {}
     book = vocabulary.apply_book(book, reviewed)
+    reviewed = vocabulary.for_template_build(reviewed)
     if reviewed and argument:
         argument = vocabulary.apply_arguments(argument, reviewed)
     for group in book["groups"]:
