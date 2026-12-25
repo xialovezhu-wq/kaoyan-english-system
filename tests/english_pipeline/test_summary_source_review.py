@@ -98,6 +98,17 @@ class SummarySourceReviewTests(unittest.TestCase):
         result = query_personal_summary(self.state, keys=['word:waste'])
         self.assertEqual(result['matched'][0]['episodes'][0]['later_observation'], '未观察到用户复译。')
 
+        index = json.loads((self.state / 'personal-summary/current.json').read_text())
+        pointer = next(route for route in index['routes'].values() if route['key'] == 'word:waste')
+        summary = json.loads((self.state / 'personal-summary/objects' / f"{pointer['sha256']}.json").read_text())
+        evidence = summary['episodes'][0]['evidence']
+        self.assertEqual(len(evidence), 1)
+        self.assertEqual(evidence[0]['path'], str(self.source.relative_to(self.repo)))
+        self.assertEqual(evidence[0]['sha256'], file_sha256(self.source))
+        self.assertEqual(evidence[0]['locators'], ['/messages/0', '/messages/1'])
+        messages = json.loads(self.source.read_text())['messages']
+        self.assertEqual([messages[0]['role'], messages[1]['role']], ['user', 'assistant'])
+
     def test_raw_review_checks_the_summary_version_before_replacing_the_projection(self):
         self.document['records'][0]['expected_summary_sha256'] = None
         publish_personal_summaries(self.repo, self.state, self.document, source_review=self.manifest())
