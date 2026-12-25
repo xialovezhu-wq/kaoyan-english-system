@@ -11,7 +11,6 @@ import subprocess
 import sys
 
 from . import writing_sessions as ws
-from .article_workspace import RUNTIME
 from .constants import REPO_ROOT
 from .errors import PipelineError, ValidationError
 from .util import LOCAL_ZONE, atomic_write_json, exclusive_lock, file_sha256, load_json, object_sha256
@@ -29,6 +28,7 @@ def classroom_sources(repo,tr):
     practices={aid:material(repo,tr,s) for aid,s in display_attempts(repo,tr).items()}
     if not tr.native or repo.resolve()!=REPO_ROOT.resolve():
         return practices
+    from .article_workspace import RUNTIME
     from .writing_workspace import folder,lesson_file,spec_for
     revisions=folder(RUNTIME,"WRITING-"+object_sha256(tr.native)[:24])/"revisions"
     sources=dict(practices)

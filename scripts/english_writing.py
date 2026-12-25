@@ -12,6 +12,17 @@ from uuid import uuid4
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
+
+
+def _run_memory():
+    from english_pipeline.writing_workflow import main as memory_main
+    return memory_main(sys.argv[2:])
+
+
+# Each independent memory reader can finish before loading the display and HTTP stack.
+if __name__ == "__main__" and sys.argv[1:2] == ["memory"]:
+    raise SystemExit(_run_memory())
+
 from english_pipeline import writing_workspace as ws
 from english_pipeline.article_present import display_home, manifest, register, present, chat_link
 from english_pipeline.article_service import context, ensure
@@ -356,8 +367,7 @@ def main():
         from english_pipeline.writing_practice_cli import main as micro_main
         return micro_main(sys.argv[2:])
     if sys.argv[1:2]==["memory"]:
-        from english_pipeline.writing_workflow import main as memory_main
-        return memory_main(sys.argv[2:])
+        return _run_memory()
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--synthetic",action="store_true",help="isolated UI QA, native Capture disabled")
     sub=p.add_subparsers(dest="action",required=True)
