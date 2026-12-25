@@ -29,4 +29,16 @@ jobs:
           node-version: '24'
           package-manager-cache: false
       - name: Run synthetic suites and verify test coverage
-        run: python3 -B tests/run_public.py --workers 4
+        run: |
+          set -euo pipefail
+          args=(--workers 4)
+          if [[ ${RUNNER_ENVIRONMENT:-} == github-hosted && ${RUNNER_OS:-} == Linux ]]; then
+            changes=$(git --no-optional-locks status --porcelain --ignored --untracked-files=all)
+            if [[ -z $changes ]]; then
+              help=$(python3 -B tests/run_public.py --help)
+              if [[ $help =~ $'\n'[[:blank:]]+--checked-cache([[:space:]]|$) ]]; then
+                args+=(--checked-cache)
+              fi
+            fi
+          fi
+          exec python3 -B tests/run_public.py "${args[@]}"
