@@ -18,6 +18,7 @@ from .util import atomic_write_json, bytes_sha256, canonical_bytes, exclusive_lo
 SCHEMA = "english_reading_preparation_v1"
 DEFAULT_OUTPUT = Path("intake/reading-preparation")
 _END = re.compile(r"[.!?][\"'’”)]*(?=\s+(?:[\"'‘“(]*[A-Z0-9]))")
+_INITIAL = re.compile(r"\b[A-Z]\.")
 _NON_ENDINGS = (
     "Mr.", "Mrs.", "Ms.", "Dr.", "Prof.", "Sr.", "Jr.", "St.", "vs.",
     "e.g.", "i.e.", "U.S.", "U.K.", "No.", "Fig.",
@@ -27,15 +28,22 @@ _NON_ENDINGS = (
 def _sentences(paragraph: str) -> list[str]:
     """Split only high-confidence boundaries and prove lossless reconstruction."""
     starts = [0]
+    scanned = curly_balance = straight_quotes = 0
     for match in _END.finditer(paragraph):
         end = match.end()
-        prefix = paragraph[:end]
-        open_quote = prefix.count("“") > prefix.count("”") or prefix.count('"') % 2 == 1
-        if (prefix.endswith(_NON_ENDINGS) or re.search(r"\b[A-Z]\.$", prefix)
-                or re.search(r"(?:\b[A-Z]\.){2,}$", prefix) or open_quote):
+        # Even a skipped boundary can open or close a quote. Keep unmatched closing quotes.
+        curly_balance += paragraph.count("“", scanned, end) - paragraph.count("”", scanned, end)
+        straight_quotes += paragraph.count('"', scanned, end)
+        scanned = end
+        # The last initial covers runs like A.B.C. Match in place so \b sees the preceding character.
+        if (curly_balance > 0 or straight_quotes % 2 or paragraph.endswith(_NON_ENDINGS, 0, end)
+                or _INITIAL.match(paragraph, end - 2, end)):
             continue
-        starts.append(len(paragraph) - len(paragraph[end:].lstrip()))
-    starts = sorted(set(starts))
+        # _END guarantees a non-space after this whitespace run.
+        start = end
+        while paragraph[start].isspace():
+            start += 1
+        starts.append(start)
     values = [paragraph[start:(starts[i + 1] if i + 1 < len(starts) else len(paragraph))].rstrip()
               for i, start in enumerate(starts)]
     if not values or " ".join(values) != paragraph:
