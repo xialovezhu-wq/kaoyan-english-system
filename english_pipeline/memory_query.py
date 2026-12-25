@@ -19,6 +19,8 @@ from .personal_summary import (INDEX, OBSERVATION_ORDER_AMBIGUOUS, _read_record,
 from .util import LOCAL_ZONE, canonical_bytes, file_sha256, load_json, object_sha256
 
 QUERY_SCHEMA = "english_memory_context_v1"
+_HISTORY_BATCH_MIN = 64
+_HISTORY_BATCH_SIZE = 128
 _PREFERENCE_ID = "teaching-preferences"
 _PUBLICATION_ID = re.compile(r"EN-MEMORY-[A-F0-9]{24}")
 _QUESTION_IN_UNIT = re.compile(r"(?<![A-Z0-9])Q\d+(?![A-Z0-9])", re.I)
@@ -159,6 +161,30 @@ def _episode_audits(db: sqlite3.Connection, key: str, identity: str) -> list[str
     return [row[0] for row in db.execute(
         "SELECT s.audit_json FROM sources s JOIN dependencies d ON d.source_key=s.source_key "
         "WHERE d.point_key=? AND d.episode_id=? ORDER BY s.source_key", (key, identity))]
+
+
+def _history_batch(db: sqlite3.Connection, key: str,
+                   episodes: list[dict[str, Any]]) -> dict[str, tuple[list[str], str]]:
+    """Fetch only selected IDs. The caller still validates each row in observation order."""
+    ids = [episode["episode_id"] for episode in episodes]
+    params = (key, *ids)
+    if len(params) > db.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER):
+        return {}
+    slots = ",".join("?" for _ in ids)
+    audits: dict[str, list[str]] = {}
+    try:
+        for identity, audit in db.execute(
+                "SELECT d.episode_id,s.audit_json FROM sources s JOIN dependencies d ON d.source_key=s.source_key "
+                f"WHERE d.point_key=? AND d.episode_id IN ({slots}) ORDER BY d.episode_id,s.source_key", params):
+            audits.setdefault(identity, []).append(audit)
+        return {identity: (audits.get(identity, []), body) for identity, body in db.execute(
+            f"SELECT episode_id,episode_json FROM episodes WHERE point_key=? AND episode_id IN ({slots})", params)}
+    except sqlite3.OperationalError as exc:
+        # A later invalid TEXT value must not mask an earlier episode's error.
+        # Retry only the driver's UTF-8 conversion failure in the original order.
+        if not str(exc).startswith("Could not decode to UTF-8 column"):
+            raise
+        return {}
 
 
 def _episode_public(episode: dict[str, Any], cutoff: datetime | None = None, *, point_key: str = "") -> dict[str, Any]:
@@ -804,9 +830,14 @@ def query_memory_context(repo: Path, state: Path, *, keys: list[str] | None = No
             selected_episodes = group if teaching_only else episodes
             history_allowed = True
             needs_source_review = False
-            for episode in selected_episodes:
+            batch_history = view == "history" and live_db is None and len(selected_episodes) >= _HISTORY_BATCH_MIN
+            batch = {}
+            for index, episode in enumerate(selected_episodes):
+                if batch_history and index % _HISTORY_BATCH_SIZE == 0:
+                    batch = _history_batch(db, key, selected_episodes[index:index + _HISTORY_BATCH_SIZE])
                 identity = episode["episode_id"]
-                audits = _episode_audits(db, key, identity)
+                fetched = batch.get(identity)
+                audits = fetched[0] if fetched is not None else _episode_audits(db, key, identity)
                 if live_db is not None:
                     live_episode = live_db.execute(
                         "SELECT source_ids_json,unit_ids_json,question_ids_json,scope_bindings_json "
@@ -815,8 +846,8 @@ def query_memory_context(repo: Path, state: Path, *, keys: list[str] | None = No
                             or audits != _episode_audits(live_db, key, identity)):
                         history_allowed = False
                         break
-                raw = json.loads(db.execute("SELECT episode_json FROM episodes WHERE point_key=? AND episode_id=?",
-                                            (key, identity)).fetchone()[0])
+                raw = json.loads(fetched[1] if fetched is not None else db.execute(
+                    "SELECT episode_json FROM episodes WHERE point_key=? AND episode_id=?", (key, identity)).fetchone()[0])
                 episode["raw"] = raw
                 sources = [json.loads(audit) for audit in audits]
                 if teaching_only and any(s["status"] == "mutable_revision_drift" for s in sources):
