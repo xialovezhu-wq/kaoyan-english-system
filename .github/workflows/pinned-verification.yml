@@ -1,15 +1,21 @@
 name: Verify pinned public changes
-run-name: Checked bytecode comparison · public inputs
+run-name: Synthetic verification · batch40
 on:
   push:
     branches: [codex/verify-synthetic-20261226]
 permissions:
   contents: read
 jobs:
-  compare:
-    if: github.event.before == '9ddd7516ab4d9c025b770a83d75e9aab0b96c431' && github.repository == 'xialovezhu-wq/kaoyan-english-system'
+  verify:
+    if: github.event.before == '52c3e77aa8cf556564d82c1681740a2c564bb391' && github.repository == 'xialovezhu-wq/kaoyan-english-system'
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        scope: ['31', '32', '33', '34', '35', '36', '37', '38', '39', '40', 'combined']
+    name: Public checks / ${{ matrix.scope }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 12
+    timeout-minutes: 16
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -19,110 +25,14 @@ jobs:
         with:
           python-version: '3.12'
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: matrix.scope == '23' || matrix.scope == 'combined'
         with:
           node-version: '24'
           package-manager-cache: false
-      - name: Compare checked bytecode on identical isolated trees
-        working-directory: .
-        run: |
-          python3 -B - <<'PY'
-          import sys
-          sys.path.insert(0, ".github/public-verification")
-          """Compare two runner modes on the same pinned source trees. No deployment."""
-          import hashlib
-          import json
-          import os
-          from pathlib import Path
-          import re
-          import statistics
-          import subprocess
-          import sys
-          import tempfile
-          import time
-          from verify import HEADS, git, oid, patch, prepare
-
-          CANDIDATE = "9b7411c34a5c71cda6ae0a7b4ac38c223765700b"
-          ORACLES = {
-              "runner11": ("d35094d7db9375193593656a2ec476feda022528",
-                           "1fc2ba76642589fd6aa65bcbff0d554b22469cce26dccefea27de11a7d226b9e", 274, 0),
-              "combined": ("eb69e6a099a9db1a5cbb4defdb4ecafe947975bf",
-                           "f098efed3108e0452f9f4ae3f579949dc3c1cd78409a44d85f5484a6f33e0755", 374, 20)
-          }
-
-
-          def evidence(output, scope):
-              _, expected, py, node = ORACLES[scope]
-              parts = re.split(r"(?m)^--- (\w+) ---\n", output)
-              cases, titles, prompt = [], [], None
-              for suite, block in zip(parts[1::2], parts[2::2], strict=True):
-                  if suite in ("pipeline", "reader", "intake"):
-                      rows = re.findall(r"(?m)^(?:test|runTest)\w* \(([^\n]+?)\) \.\.\. (ok|FAIL|ERROR|skipped[^\n]*)$", block)
-                      assert [str(len(rows))] == re.findall(r"(?m)^Ran (\d+) tests? in [0-9.]+s$", block)
-                      cases.extend([suite, name, status] for name, status in rows)
-                  elif suite == "node":
-                      counts = {k: int(v) for k, v in re.findall(r"(?m)^(?:#|ℹ) (tests|pass|fail|skipped|todo|cancelled) (\d+)$", block)}
-                      assert counts == {"tests":node,"pass":node,"fail":0,"skipped":0,"todo":0,"cancelled":0}
-                      titles = re.findall(r"(?m)^ok \d+ - (.+)$", block) or re.findall(r"(?m)^✔ (.+) \([\d.]+ms\)$", block)
-                  elif suite == "instructions":
-                      prompt = json.JSONDecoder().raw_decode(block.lstrip())[0]
-                      assert prompt["status"] == "PASS" and not prompt["failures"]
-                      assert prompt["formal_write_count"] == prompt["model_call_count"] == 0
-                  else:
-                      raise ValueError("Unexpected group")
-              assert len(cases)==py and len(titles)==node and prompt
-              assert len({c[1] for c in cases})==py and len(set(titles))==node
-              payload = dict(python=sorted(cases),node=sorted(titles),instructions=prompt)
-              actual=hashlib.sha256(json.dumps(payload,sort_keys=True,ensure_ascii=False,separators=(",",":")).encode()).hexdigest()
-              assert actual==expected, (scope, actual)
-              return actual
-
-
-          def check_inputs(root):
-              return {p.relative_to(root):hashlib.sha256(p.read_bytes()).digest() for p in root.rglob("*") if p.is_file()}
-
-
-          def run(orders):
-              assert oid(CANDIDATE+"^")==HEADS["11"]["commit"] and oid(CANDIDATE+"^{tree}")==ORACLES["runner11"][0]
-              results={scope:{"standard":[], "checked":[]} for scope in ORACLES}
-              with tempfile.TemporaryDirectory(prefix="cold-trial-") as scratch:
-                  root=Path(scratch).resolve()
-                  os.environ["GIT_INDEX_FILE"]=str(root/"trial.index")
-                  for scope in ORACLES:
-                      prepare("11" if scope=="runner11" else "combined")
-                      patch(HEADS["11"]["commit"], CANDIDATE)
-                      tree=git("write-tree").decode().strip()
-                      assert tree==ORACLES[scope][0]
-                      for pair,order in enumerate(orders):
-                          for arm in order:
-                              with tempfile.TemporaryDirectory(dir=root) as tmp:
-                                  work=Path(tmp)
-                                  src=work/"src"
-                                  src.mkdir()
-                                  git("checkout-index","--all","--prefix="+str(src)+os.sep)
-                                  files=check_inputs(src)
-                                  assert not any(p.suffix in (".pyc",".pyo") for p in files)
-                                  env=dict(PATH=os.environ["PATH"],HOME=tmp,TMPDIR=tmp,LANG="C.UTF-8",
-                                           PYTHONNOUSERSITE="1",PYTHONDONTWRITEBYTECODE="1")
-                                  command=[sys.executable,"-B","tests/run_public.py","--workers","4"]
-                                  if arm=="checked":
-                                      command.append("--checked-cache")
-                                  t=time.monotonic()
-                                  proc=subprocess.run(command,cwd=src,env=env,capture_output=True,text=True,timeout=150)
-                                  elapsed=round(time.monotonic()-t,6)
-                                  if proc.returncode:
-                                      print(proc.stderr[-1200:],proc.stdout[-1800:])
-                                  proc.check_returncode()
-                                  assert check_inputs(src)==files
-                                  proof=evidence(proc.stdout,scope)
-                                  results[scope][arm].append(elapsed)
-                                  print("CONFIRMED",scope,pair+1,arm,elapsed,tree,proof,flush=True)
-              for scope, pair in results.items():
-                  a,b=pair["standard"],pair["checked"]
-                  print("SUMMARY",scope,json.dumps(dict(standard=a,checked=b,median=[statistics.median(a),statistics.median(b)],
-                        wins=sum(y<x for x,y in zip(a,b,strict=True)))),flush=True)
-
-
-          if __name__=="__main__":
-              ab=("standard","checked")
-              run([ab,ab[::-1],ab[::-1],ab])
-          PY
+      - name: Check pinned trees and run synthetic suites
+        env:
+          SCOPE: ${{ matrix.scope }}
+        run: python3 -B .github/public-verification/verify.py "$SCOPE"
+      - name: Compare three complete commands on the identical public checkout
+        if: matrix.scope == 'combined'
+        run: python3 -B .github/public-verification/race.py
