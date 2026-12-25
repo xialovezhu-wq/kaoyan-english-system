@@ -120,6 +120,183 @@ test('a course identified during a hidden initial load stops before polling deli
   await p.open(); assert.equal(p.masked(),false); assert.equal(p.revision(),'1');
 });
 
+const practice = (revision, unsubmitted, extra={}) => lesson(revision, {
+  stage:'micro', lesson_id:'a', session_id:entity_key, ...extra,
+  micro:{phase:'writing', prompt:'Draft', drafts:[], unsubmitted, exposed:[], reviews:[], feedback:null}
+});
+
+async function editing(initial=practice(1,'')) {
+  const p=page(initial), panel=p.el('practice'), posts=[];
+  const {document,fetch}=p.ctx, create=document.createElement;
+  // Only connected controls can receive clicks. Replacing an ancestor drops focus.
+  const all=n=>n.children.flatMap(child=>[child,...all(child)]);
+  function track(node,tag) {
+    node.tag=tag;
+    node.append=(...children)=>node.children.push(...children);
+    node.replaceChildren=()=>{
+      for (const child of all(node)) {
+        child.detached=true;
+        if (document.activeElement===child) document.activeElement=null;
+      }
+      node.children=[];
+    };
+    if (tag==='textarea') {
+      let text='';
+      node.focus=()=>{document.activeElement=node};
+      node.setSelectionRange=(start,end,direction='none')=>{node.selection=[start,end,direction]};
+      Object.defineProperty(node,'value',{get:()=>text,set(value) {
+        text=value;
+        node.setSelectionRange(text.length,text.length);
+      }});
+    }
+    return node;
+  }
+  track(panel,'section');
+  document.createElement=tag=>track(create(tag),tag);
+  panel.querySelector=tag=>all(panel).find(node=>node.tag===tag) ?? null;
+  p.ctx.fetch=(url,options)=>{
+    if (options.body) posts.push(JSON.parse(options.body));
+    return fetch(url,options);
+  };
+  await p.open();
+  return {...p, posts, input:()=>panel.querySelector('textarea'),
+    save:()=>all(panel).find(node=>node.textContent==='保存草稿').onclick()};
+}
+
+test('a save only confirms the text sent, including when later edits erase the draft', async()=>{
+  for (const reply of ['post','projection','poll-first']) for (const edit of ['alpha beta','']) {
+    const p=await editing(), ack=p.hold('POST micro-actions');
+    p.input().value='alpha'; p.save();
+    const saved=practice(2,'alpha'), receipt={status:'saved',id:p.posts[0].action_id,revision:2};
+    p.set(saved);
+    const read=reply==='projection' && p.hold('GET projection');
+    if (read) { ack.send(receipt); await settle(); }
+    p.input().value=edit;
+    if (reply==='poll-first') {
+      await p.tick();
+      p.save();
+      assert.equal(p.posts.length,1,'redrawing a busy editor must not allow a duplicate save');
+    }
+    if (read) read.send(saved); else ack.send(receipt);
+    await settle();
+    assert.equal(p.revision(),'2');
+    assert.equal(p.input().value,edit,reply+' after save');
+    p.set(practice(3,'alpha')); await p.tick();
+    assert.equal(p.input().value,edit,reply+' after another refresh');
+    const retry=p.hold('POST micro-actions');
+    p.save();
+    assert.deepEqual(p.posts.map(b=>[b.revision,b.text]),[[1,'alpha'],[3,edit]]);
+    p.set(practice(4,edit)); retry.send({status:'saved',id:p.posts[1].action_id,revision:4}); await settle();
+    p.set(practice(5,'external revision')); await p.tick();
+    assert.equal(p.input().value,'external revision','confirmed local text must not mask later revisions');
+  }
+});
+
+test('redraws leave the focused editor, selection and composition attached to the same target', async()=>{
+  for (const [text,selection,composing] of [
+    ['abcdef',[2,2,'none'],false], ['abcdef',[1,4,'backward'],false], ['a😀bcd',[1,3,'forward'],true]
+  ]) {
+    const p=await editing(), input=p.input(), ack=p.hold('POST micro-actions');
+    input.value='abc'; p.save();
+    input.focus();
+    if (composing) p.fire('compositionstart',{target:input});
+    input.value=text; input.setSelectionRange(...selection);
+    p.set(practice(2,'abc'));
+    ack.send({status:'saved',id:p.posts[0].action_id,revision:2}); await settle();
+    p.set(practice(3,'abc')); await p.tick();
+    assert.equal(p.input(),input);
+    assert.ok(!input.detached);
+    assert.equal(p.ctx.document.activeElement,input);
+    assert.deepEqual(input.selection,selection);
+    assert.equal(input.defaultValue,'abc');
+    assert.equal(input.value,text);
+    if (composing) p.fire('compositionend',{target:input});
+    assert.deepEqual(p.delays(),[800]);
+  }
+});
+
+test('composition starts before the first edit, but does not survive a change of correction target', async()=>{
+  const p=await editing(practice(1,'abc')), input=p.input();
+  input.focus(); p.fire('compositionstart',{target:input});
+  p.set(practice(2,'remote')); await p.tick();
+  assert.equal(p.input(),input);
+  assert.equal(input.value,'abc');
+  input.value='a新bc';
+  const next=practice(3,'');
+  next.micro.drafts=[{id:'submission',text:'new base',sha256:'hash'}];
+  p.set(next); await p.tick();
+  assert.equal(input.detached,true);
+  p.fire('compositionend',{target:input});
+  assert.equal(p.input().value,'new base');
+  assert.equal(p.posts.length,0);
+});
+
+test('a question receipt cannot save local edits or move them to the next question', async()=>{
+  function question(revision,id,status) {
+    const view=practice(revision,'');
+    view.micro.guided={enabled:true,status:'needs_practice',question:{id,status,sha256:'hash-'+id}};
+    return view;
+  }
+  const p=await editing(question(1,'A','planned'));
+  const seen=p.hold('POST micro-actions'); p.paint();
+  assert.equal(p.posts[0].kind,'question_seen');
+  assert.ok(!('text' in p.posts[0]));
+  p.input().value='in progress';
+  p.set(question(2,'A','sent'));
+  seen.send({status:'saved',id:p.posts[0].action_id,revision:2}); await settle();
+  assert.equal(p.input().value,'in progress');
+  p.set(question(5,'B','planned')); await p.tick();
+  assert.equal(p.input().value,'');
+  assert.equal(p.posts.length,1);
+});
+
+test('an earlier projection cannot replace a newer revision of the same exercise', async()=>{
+  for (const early of ['save','poll','revision']) for (const resumed of [false,true]) {
+    const p=await editing(), ack=p.hold('POST micro-actions');
+    p.input().value='alpha'; p.save();
+    const route=early==='revision'?'GET revision':'GET projection';
+    const slow=p.hold(route), saved=practice(2,'alpha');
+    const confirm=()=>ack.send({status:'saved',id:p.posts[0].action_id,revision:2});
+    p.set(saved);
+    if (early==='save') { confirm(); await settle(); } else await p.tick();
+    assert.equal(p.calls.at(-1),route);
+    // A pause and resume keep the attempt but rotate access and advance two revisions.
+    const latest=resumed ? practice(4,'alpha',{access_epoch:'fresh'}) : practice(3,'newer');
+    if (resumed) p.input().value='before pause';
+    p.set(latest);
+    if (early==='save') await p.tick(); else { confirm(); await settle(); }
+    assert.equal(p.revision(),String(latest.revision));
+    assert.equal(p.input().value,latest.micro.unsubmitted);
+    p.input().value='still editing';
+    if (early==='revision') p.hold('GET projection');
+    slow.send(saved); await settle();
+    assert.equal(p.revision(),String(latest.revision),early);
+    assert.equal(p.input().value,'still editing');
+    assert.deepEqual(p.delays(),[800]);
+    assert.equal(p.posts.length,1);
+  }
+});
+
+test('older delivery checks cannot overwrite a help receipt, but later checks still update it', async()=>{
+  for (const old of [[],[{status:'coach_read'}]]) {
+    const p=page(); await p.open();
+    const earlier=p.hold('GET actions'); await p.tick();
+    const ack=p.hold('POST actions'); p.el('help').onclick();
+    ack.send({status:'queued'}); await settle();
+    const receipt=p.el('delivery').textContent;
+    assert.ok(receipt);
+    const delivery=actions=>({access_epoch:'scope',payload_revision:1,actions});
+    earlier.send(delivery(old)); await settle();
+    assert.equal(p.el('delivery').textContent,receipt);
+    const later=p.hold('GET actions'); await p.tick();
+    later.send(delivery([{status:'coach_read'}])); await settle();
+    assert.ok(p.el('delivery').textContent);
+    assert.notEqual(p.el('delivery').textContent,receipt);
+    assert.equal(p.calls.filter(c=>c==='POST actions').length,1);
+    assert.deepEqual(p.delays(),[800]);
+  }
+});
+
 test('a delayed delivery check neither masks a visible course nor clears its replacement', async () => {
   const p=page(), action=p.hold('GET actions'); await p.open();
   assert.equal(p.masked(),false); assert.deepEqual(p.delays(),[]);
