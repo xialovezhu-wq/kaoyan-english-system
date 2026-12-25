@@ -1,5 +1,6 @@
 """Current writing forms, kept separately from the printed syllabus and learner events."""
 from contextlib import closing
+from functools import cached_property
 
 from .errors import ValidationError
 from .exam_lexicon import LEXICON_DB, WORD, connect, key
@@ -70,12 +71,40 @@ def apply_book(book, vocab):
     return book
 
 
+def _sort_entries(vocab):
+    return sorted(vocab["entries"].values(), key=lambda row: row["order"])
+
+
+class _TemplateReview(dict):
+    @cached_property
+    def ordered_entries(self):
+        # Custom rows or comparators can change between reads. Only share plain
+        # JSON ordering keys, and build each projection's evidence independently.
+        for row in self["entries"].values():
+            if type(row) is not dict or type(row.get("order")) not in (int, float, str, bool):
+                return None
+        return _sort_entries(self)
+
+
+def for_template_build(vocab):
+    """Keep this view local to one composition of the JSON review."""
+    if type(vocab) in (dict, _TemplateReview) and type(vocab.get("entries")) is dict:
+        return _TemplateReview(vocab)
+    return vocab
+
+
+def _ordered_entries(vocab):
+    if isinstance(vocab, _TemplateReview) and vocab.ordered_entries is not None:
+        return vocab.ordered_entries
+    return _sort_entries(vocab)
+
+
 def apply_arguments(argument, vocab):
     for aspect in argument["aspects"]:
         group = aspect["id"]
         printed = {r["id"]: r for r in aspect["items"]}
         items = []
-        for row in sorted(vocab["entries"].values(), key=lambda row: row["order"]):
+        for row in _ordered_entries(vocab):
             if row["kind"] != "aspect" or row["group"] != group:
                 continue
             ident = row["id"].split(":", 2)[2]
@@ -100,5 +129,5 @@ def apply_arguments(argument, vocab):
 
 def prediction_rows(vocab, ident, kind):
     return [current(vocab, {k: r[k] for k in ("id", "zh", "lesson_group") if k in r}, r["id"])
-            for r in sorted(vocab["entries"].values(), key=lambda row: row["order"])
+            for r in _ordered_entries(vocab)
             if r["group"] == ident and r["kind"] == kind]
