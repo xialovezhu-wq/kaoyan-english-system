@@ -974,6 +974,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             package_ids=args.package_id,
             local_review_id=args.local_review_id,
             local_authoring=not (args.legacy_web_holds or args.local_review_id),
+            preview_receipts=args.command == "plan-local-intake" and args.no_persist,
             include_legacy_audit=not args.no_legacy_audit,
             persist=not args.no_persist,
             output=args.output,

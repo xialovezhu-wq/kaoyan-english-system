@@ -3,12 +3,14 @@ from __future__ import annotations
 import json
 import contextlib
 import io
+import os
 import tempfile
 import unittest
 from datetime import datetime
 from pathlib import Path
 from unittest.mock import patch
 
+from english_pipeline import backlog
 from english_pipeline.archive import (
     SimulatedArchiveFailure,
     VolumeContract,
@@ -251,6 +253,173 @@ class BacklogGateTests(unittest.TestCase):
                 if path.is_file()
             }
         )
+
+    def _preview_fixture(self, count=8):
+        docs = sorted((self._package(f"preview-{i}", "2026-08-25") for i in range(count)),
+                      key=lambda item: item["package_id"])
+        folder = self.state / "receipts/nightly/2026-08-25"
+        for number in range(10):
+            atomic_write_json(folder / f"dry-{number}.json", {"mode": "dry_run", "package_ids": []})
+        return docs, folder
+
+    def _plan_cli(self, *flags, command="plan-local-intake", persist=False, error=False):
+        args = [command, "--repo-root", str(self.repo), "--state-dir", str(self.state),
+                "--cutoff-date", "2026-08-27", *flags]
+        if not persist:
+            args.append("--no-persist")
+        out, err = io.StringIO(), io.StringIO()
+        opens = []
+        original = Path.open
+
+        def record(path, *args, **kwargs):
+            if path.parent.parent == self.state / "receipts/nightly":
+                opens.append(path)
+            return original(path, *args, **kwargs)
+
+        with patch.object(Path, "open", record), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = cli_main(args)
+        if error:
+            self.assertEqual((code, out.getvalue()), (2, ""))
+            self.assertEqual(json.loads(err.getvalue())["error_type"], "ValidationError")
+            return
+        self.assertEqual((code, err.getvalue()), (0, ""))
+        plan = json.loads(out.getvalue())
+        plan.pop("created_at")
+        return plan, opens
+
+    def test_receipt_hints_are_local_to_one_read_only_cli_preview(self):
+        docs, folder = self._preview_fixture()
+        before = self._state_tree_hash()
+        original, full_reads = self._plan_cli(command="plan-backlog")
+        preview, reads = self._plan_cli()
+        self.assertEqual(preview, original)
+        self.assertLess(len(reads), len(full_reads))
+        self.assertEqual(self._state_tree_hash(), before)
+        _, subset_reads = self._plan_cli("--package-id", docs[-1]["package_id"])
+        self.assertEqual(subset_reads, sorted(folder.glob("*.json")))
+        with patch.object(backlog, "_ReceiptPreview", side_effect=AssertionError("preview only")):
+            stored, stored_reads = self._plan_cli(persist=True)
+            self.assertEqual(stored["plan_id"], original["plan_id"])
+            self.assertEqual(stored_reads, full_reads)
+            self._plan_cli(command="plan-backlog")
+            build_backlog_plan(self.state, self.repo, persist=False, local_authoring=True)
+            self._plan_cli("--local-review-id", "invalid", error=True)
+
+    def test_preview_skips_index_when_a_full_recheck_cannot_save_reads(self):
+        docs, _ = self._preview_fixture(count=5)
+        with patch.object(backlog._ReceiptPreview, "documents", side_effect=AssertionError("use full scan")):
+            self.assertEqual(self._plan_cli(), self._plan_cli(command="plan-backlog"))
+            self._package("sixth", "2026-08-25")
+            flags = [arg for doc in docs for arg in ("--package-id", doc["package_id"])]
+            self.assertEqual(self._plan_cli(*flags), self._plan_cli(*flags, command="plan-backlog"))
+        native, original_reads = self._plan_cli(command="plan-backlog")
+        preview, reads = self._plan_cli()
+        self.assertEqual(preview, native)
+        self.assertLess(len(reads), len(original_reads))
+
+    def test_preview_does_not_open_receipts_for_damaged_or_recovering_packages(self):
+        docs, _ = self._preview_fixture()
+        for doc in docs[:4]:
+            (Path(doc["package_path"]) / "source.json").write_text("{}")
+        day = self.state / "nightly/2026-08-25"
+        batch = "EN-BATCH-20260825-ABCDEFABCDEF"
+        atomic_write_json(day / (batch + ".manifest.json"), {
+            "schema_version": "english_nightly_manifest_v2", "package_ids": [d["package_id"] for d in docs[4:]]})
+        atomic_write_json(day / batch / "transactions/fixture/transaction.json", {
+            "batch_id": batch, "study_date": day.name, "status": "prepared"})
+        plan, reads = self._plan_cli()
+        self.assertEqual(reads, [])
+        self.assertEqual([row["status"] for row in plan["packages"]], ["failed"] * 4 + ["recovery_required"] * 4)
+
+    def test_preview_falls_back_in_receipt_order_for_dense_malformed_and_bounded_inputs(self):
+        docs, folder = self._preview_fixture()
+        for path in folder.glob("*.json"):
+            atomic_write_json(path, {"package_ids": [d["package_id"] for d in docs]})
+        self.assertEqual(self._plan_cli(), self._plan_cli(command="plan-backlog"))
+        for path in folder.glob("*.json"):
+            atomic_write_json(path, {"package_ids": [docs[0]["package_id"]]})
+        for attr, limit in (("MAX_PATHS", 9), ("MAX_IDS", 9), ("MAX_RECEIPT_BYTES", 1)):
+            with self.subTest(limit=attr), patch.object(backlog._ReceiptPreview, attr, limit):
+                self.assertEqual(self._plan_cli(), self._plan_cli(command="plan-backlog"))
+        for invalid in ("{", "[]", '{"package_ids":{}}'):
+            (folder / "dry-4.json").write_text(invalid)
+            self.assertEqual(self._plan_cli(), self._plan_cli(command="plan-backlog"))
+
+    def test_preview_keeps_partial_cleanup_proof_and_detects_same_size_receipt_replacement(self):
+        docs, _ = self._preview_fixture()
+        completed, held = docs[-2:]
+        path, plan = build_backlog_plan(self.state, self.repo, cutoff_date="2026-08-27",
+                                        package_ids=[completed["package_id"], held["package_id"]])
+        result = execute_backlog_plan(
+            self.state, self.repo, plan_path=path, actions_provider=self._actions_provider({held["package_id"]}),
+            archive_contract=self._volume_contract(), apply=True, authorization=plan["plan_id"])
+        self.assertFalse(Path(completed["package_path"]).exists())
+        expected, reads = self._plan_cli(command="plan-backlog")
+        self.assertEqual(expected["packages"][-1]["status"], "needs_user")
+        preview, reduced = self._plan_cli()
+        self.assertEqual(preview, expected)
+        self.assertLess(len(reduced), len(reads))
+
+        receipt = Path(result["day_results"][0]["writer_receipt_path"])
+        saved, times = receipt.read_bytes(), receipt.stat()
+        altered = saved.replace(held["package_id"].encode(), docs[0]["package_id"].encode())
+        self.assertEqual(len(saved), len(altered))
+        later = receipt.with_name("zzz.json")
+        atomic_write_json(later, {"package_ids": []})
+
+        def replace(data):
+            receipt.write_bytes(data)
+            os.utime(receipt, ns=(times.st_atime_ns, times.st_mtime_ns))
+
+        # Change a receipt before its hash, then after the scan has moved past it.
+        for trigger in (receipt, later):
+            for start, end, status in ((saved, altered, "pending"), (altered, saved, "needs_user")):
+                with self.subTest(trigger=trigger.name, status=status):
+                    replace(start)
+                    changed = False
+
+                    def change_during_hash(path):
+                        nonlocal changed
+                        if path == trigger and not changed:
+                            replace(end)
+                            changed = True
+                        return file_sha256(path)
+
+                    with patch.object(backlog, "file_sha256", change_during_hash):
+                        actual, _ = self._plan_cli()
+                    self.assertTrue(changed)
+                    reference, _ = self._plan_cli(command="plan-backlog")
+                    self.assertEqual(reference["packages"][-1]["status"], status)
+                    self.assertEqual(actual["packages"][-1]["status"], status)
+                    self.assertEqual(actual, reference)
+
+        changes = []
+
+        def keep_changing(path):
+            if path == later:
+                replace(saved if changes else altered)
+                changes.append(path)
+            return file_sha256(path)
+
+        with patch.object(backlog, "file_sha256", keep_changing):
+            self._plan_cli(error=True)
+        self.assertEqual(len(changes), 2)
+
+    def test_preview_refuses_a_plan_when_receipts_change_again_during_retry(self):
+        _, folder = self._preview_fixture()
+        sample = backlog._ReceiptPreview.snapshot
+        changes = []
+
+        def insert(preview):
+            path = folder / f"new-{len(changes)}.json"
+            atomic_write_json(path, {"package_ids": []})
+            changes.append(path)
+            return sample(preview)
+
+        with patch.object(backlog._ReceiptPreview, "snapshot", insert):
+            self._plan_cli(error=True)
+        self.assertEqual(len(changes), 2)
+        self.assertFalse((self.state / "backlog").exists())
 
     def _legacy_event(self, event_id: str, study_date: str) -> tuple[Path, Path]:
         event = {

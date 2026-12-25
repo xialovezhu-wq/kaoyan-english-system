@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Callable
+import stat
+from collections.abc import Callable, Iterable, Iterator
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -26,6 +27,7 @@ from .packages import (
 )
 from .util import (
     atomic_write_json,
+    bytes_sha256,
     exclusive_lock,
     file_sha256,
     load_json,
@@ -670,17 +672,127 @@ def _open_transactions_by_package(state_dir: Path) -> dict[str, list[dict[str, A
     return mapping
 
 
+def _receipt_documents(paths: Iterable[Path]) -> Iterator[tuple[Path, dict[str, Any]]]:
+    for path in paths:
+        try:
+            receipt = load_json(path)
+        except Exception:
+            continue
+        yield path, receipt
+
+
+_ReceiptStamp = tuple[int, int, int, int, int]
+_ReceiptSnapshot = list[tuple[Path, _ReceiptStamp, str]]
+
+
+class _ReceiptPreview:
+    """Request-local path hints for local planning. No verdict or receipt is cached."""
+
+    MAX_PATHS = 4096
+    MAX_IDS = 65536
+    MAX_RECEIPT_BYTES = 4 * 1024 * 1024
+    INDEX_ON_LOOKUP = 4
+
+    def __init__(self, state: Path, cutoff: str, only_today: bool) -> None:
+        self.directory = state / "receipts" / "nightly"
+        self.cutoff = cutoff
+        self.only_today = only_today
+        self.lookups = 0
+        self.reused = False
+        self.observed: _ReceiptSnapshot = []
+        self.by_package: dict[str, list[Path]] = {}
+
+    def _stamp(self, path: Path) -> _ReceiptStamp | None:
+        try:
+            info = path.lstat()
+            if (stat.S_ISREG(info.st_mode) and info.st_size <= self.MAX_RECEIPT_BYTES
+                    and not path.parent.is_symlink()):
+                return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+        except OSError:
+            pass
+        return None
+
+    def documents(self, package_id: str) -> Iterator[tuple[Path, dict[str, Any]]]:
+        # Count actual lookups after package validation and transaction checks.
+        self.lookups += 1
+        matches = self.by_package.get(package_id, [])
+        if len(matches) * 2 < len(self.observed):
+            self.reused = True
+            yield from _receipt_documents(matches)
+            return
+        paths = sorted(self.directory.glob("*/*.json"))
+        if self.lookups != self.INDEX_ON_LOOKUP or len(paths) > self.MAX_PATHS or self.directory.is_symlink():
+            yield from _receipt_documents(paths)
+            return
+
+        # Harvest one ordinary scan. Publish only after the entire scan succeeds.
+        observed: _ReceiptSnapshot = []
+        by_package: dict[str, list[Path]] = {}
+        remaining = self.MAX_IDS
+        pending = iter(paths)
+        for path in pending:
+            stamp = self._stamp(path)
+            if stamp is None:
+                yield from _receipt_documents([path])
+                break
+            try:
+                data = path.read_bytes()
+                receipt = json.loads(data.decode("utf-8"))
+            except (OSError, ValueError, RecursionError):
+                break
+            if not isinstance(receipt, dict):
+                break
+            yield path, receipt
+            ids = receipt.get("package_ids", [])
+            if (not isinstance(ids, list) or len(ids) > remaining
+                    or any(not isinstance(pid, str) or not _PACKAGE_ID_RE.fullmatch(pid) for pid in ids)):
+                break
+            remaining -= len(ids)
+            observed.append((path, stamp, bytes_sha256(data)))
+            for pid in set(ids):
+                by_package.setdefault(pid, []).append(path)
+        else:
+            self.observed, self.by_package = observed, by_package
+            return
+        yield from _receipt_documents(pending)
+
+    def _inventory(self) -> list[tuple[Path, _ReceiptStamp]] | None:
+        paths = sorted(self.directory.glob("*/*.json"))
+        if len(paths) > self.MAX_PATHS or self.directory.is_symlink():
+            return None
+        inventory = []
+        for path in paths:
+            stamp = self._stamp(path)
+            if stamp is None:
+                return None
+            inventory.append((path, stamp))
+        return inventory
+
+    def snapshot(self) -> _ReceiptSnapshot | None:
+        # A file hashed early can change while we read later files. Compare the
+        # complete ordered inventory on both sides of this optimistic check.
+        try:
+            before = self._inventory()
+            if before is not None:
+                sampled = [(path, stamp, file_sha256(path)) for path, stamp in before]
+                if before == self._inventory():
+                    return sampled
+        except OSError:
+            pass
+        return None
+
+
 def _trusted_closeouts_for_package(
     state_dir: Path,
     package_id: str,
     package_sha256: str,
+    *,
+    preview: _ReceiptPreview | None = None,
 ) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
-    for path in sorted((state_dir / "receipts" / "nightly").glob("*/*.json")):
-        try:
-            raw = load_json(path)
-        except Exception:
-            continue
+    receipts = (preview.documents(package_id) if preview else
+                _receipt_documents(sorted((state_dir / "receipts" / "nightly").glob("*/*.json"))))
+    for path, raw in receipts:
         ids = raw.get("package_ids", [])
         shas = raw.get("package_sha256s", [])
         if package_id not in ids:
@@ -1232,6 +1344,8 @@ def _local_package_record(
     state_dir: Path,
     root: Path,
     open_transactions: dict[str, list[dict[str, Any]]],
+    *,
+    preview: _ReceiptPreview | None = None,
 ) -> dict[str, Any]:
     study_date = root.parent.name
     package_id = root.name
@@ -1257,7 +1371,9 @@ def _local_package_record(
     )
     if base["recovery"]:
         return {**base, "status": "recovery_required", "reason": "open_formal_transaction"}
-    closeouts = _trusted_closeouts_for_package(state_dir, package_id, package_sha)
+    if preview and (study_date > preview.cutoff or (preview.only_today and study_date != preview.cutoff)):
+        preview = None
+    closeouts = _trusted_closeouts_for_package(state_dir, package_id, package_sha, preview=preview)
     base["trusted_closeouts"] = closeouts
     completed = [row for row in closeouts if row["disposition"] == "completed"]
     if completed:
@@ -1346,15 +1462,33 @@ def _pending_component_for_closeout(
     return "cleanup"
 
 
-def _all_local_package_rows(state_dir: Path, wanted: set[str] | None = None) -> list[dict[str, Any]]:
+def _all_local_package_rows(
+    state_dir: Path, wanted: set[str] | None = None, *, preview: _ReceiptPreview | None = None,
+) -> list[dict[str, Any]]:
     open_transactions = _open_transactions_by_package(state_dir)
     rows: list[dict[str, Any]] = []
-    for root in sorted((state_dir / "packages").glob("*/*")):
+    roots = sorted((state_dir / "packages").glob("*/*"))
+    if preview:
+        # The final digest pass costs one full scan. Saving reads needs at least two later lookups.
+        minimum = preview.INDEX_ON_LOOKUP + 2
+        if len(roots) < minimum or (wanted and len(wanted) < minimum):
+            preview = None
+    for root in roots:
         if wanted and root.name not in wanted:
             continue
         if not root.is_dir() or not root.name.startswith(_PACKAGE_ID_PREFIX):
             continue
-        rows.append(_local_package_record(state_dir, root, open_transactions))
+        rows.append(_local_package_record(state_dir, root, open_transactions, preview=preview))
+    if preview and preview.reused:
+        # Check bytes and membership, including receipts that were skipped. On
+        # drift allow one full, stable native scan, never a second indexed pass.
+        current = preview.snapshot()
+        if current != preview.observed:
+            if current is None:
+                current = preview.snapshot()
+            rows = _all_local_package_rows(state_dir, wanted)
+            if current is None or current != preview.snapshot():
+                raise ValidationError("nightly receipts changed during planning; retry the read-only preview")
     return rows
 
 
@@ -1511,6 +1645,7 @@ def build_backlog_plan(
     output: Path | None = None,
     local_review_id: str | None = None,
     local_authoring: bool = False,
+    preview_receipts: bool = False,
 ) -> tuple[Path | None, dict[str, Any]]:
     del repo_root  # Reserved for future formal-snapshot bindings; planning is read-only.
     state_root = state_dir.resolve()
@@ -1525,7 +1660,9 @@ def build_backlog_plan(
             raise ValidationError("native local backlog plan requires its exact authorized package set")
     if any(_PACKAGE_ID_RE.fullmatch(item) is None for item in subset):
         raise ValidationError("package subset contains an invalid English package id")
-    all_rows = _all_local_package_rows(state_root, subset)
+    preview = (_ReceiptPreview(state_root, cutoff, only_today)
+               if preview_receipts and not persist and local_authoring else None)
+    all_rows = _all_local_package_rows(state_root, subset, preview=preview)
     all_rows.extend(
         _postformal_support_debt_rows(
             state_root,
