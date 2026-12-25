@@ -621,7 +621,7 @@ def query_memory_context(repo: Path, state: Path, *, keys: list[str] | None = No
             result.update(status="unavailable", unavailable=[{"reason": "diagram_projection_unavailable"}])
             return finish(result)
         return finish(_fallback_exact(state, summary_index, keys, ids, result, lifecycle, view, cutoff,
-                               source_id, unit_id, question_id, unlocked_question_ids, max_bytes), check_state=True)
+                               source_id, unit_id, question_id, unlocked_question_ids), check_state=True)
     live_db = None
     try:
         if receipt:
@@ -966,8 +966,8 @@ def _natural_candidates(db: sqlite3.Connection, query: str, source_id: str | Non
 def _fallback_exact(state: Path, index: dict[str, Any], keys: list[str], ids: list[str], result: dict[str, Any],
                     lifecycle: dict[str, Any], view: str, cutoff: datetime | None,
                     source_id: str | None, unit_id: str | None, question_id: str | None,
-                    unlocked_question_ids: list[str] | None, max_bytes: int) -> dict[str, Any]:
-    """Retain the old exact safe path, with explicit missing coverage."""
+                    unlocked_question_ids: list[str] | None) -> dict[str, Any]:
+    """Keep the full internal payload until finish checks for revocation and masks identities."""
     for identity in ids:
         result["unavailable"].append({"id": identity, "reason": "identity_index_unavailable"})
     seen = set()
@@ -1034,4 +1034,4 @@ def _fallback_exact(state: Path, index: dict[str, Any], keys: list[str], ids: li
         result["matched"].append(point)
     result["coverage"]["points_returned"] = len(result["matched"])
     result["status"] = "degraded" if result["matched"] else "pending" if result["pending"] else "unavailable"
-    return _fit(result, max_bytes)
+    return result
