@@ -58,7 +58,17 @@ PYTHONDONTWRITEBYTECODE=1 python3 scripts/english_web_workflow.py --help
 
 ## 验证
 
-在仓库根运行下列检查。隔离回归使用合成文章、原稿、会话与临时目录。连接外部 Study-Pro-Bridge 的集成用例在安装并配置对应组件后运行。展示、打印及外部存储的实机验收取决于使用者的配置。
+用 Python 3.11 或更高版本在仓库根运行完整的公开检查。
+
+~~~sh
+python3 -B tests/run_public.py --workers 2
+~~~
+
+普通电脑先用两个进程。四核及以上、资源充足时可指定 `--workers 4`，定位顺序问题时用 `--workers 1`。三组 Python 测试分别发现用例，阅读与入库 Skill 即使有同名模块也不会互相覆盖。运行器会对照发现和实际执行的用例标识，检查指令与引用，并在存在 `tests/*.test.mjs` 时调用 Node.js 的测试入口。
+
+隔离回归使用合成文章、原稿、会话与临时目录。未配置 Study-Pro-Bridge 时只有对应的一项集成检查允许跳过。其他跳过、导入失败、空测试组、漏跑或重复运行均会使检查失败。展示、打印及外部存储的实机验收取决于使用者的配置。
+
+只想排查原有流水线或指令入口时，也可以单独运行下面的命令。
 
 ~~~sh
 python3 -m unittest discover -s tests/english_pipeline
