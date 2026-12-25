@@ -25,7 +25,7 @@ from english_pipeline.archive import (
     verify_volume_contract,
 )
 from english_pipeline.nightly import freeze_nightly
-from english_pipeline.errors import ValidationError
+from english_pipeline.errors import IdempotencyConflict, ValidationError
 from english_pipeline.packages import (
     SegmentCapturePending,
     complete_article_packages,
@@ -530,7 +530,7 @@ class DirectConversationPackageTests(unittest.TestCase):
         self.assertEqual(replay["status"], "idempotent_noop")
         changed = json.loads(json.dumps(request))
         changed["conversation"][-1]["content"] += " changed"
-        with self.assertRaisesRegex(Exception, "already binds"):
+        with self.assertRaisesRegex(IdempotencyConflict, "already binds"):
             create_conversation_package(self.state, changed)
         rows = Path(created["frontier_path"]).read_text().splitlines()
         self.assertEqual(len(rows), 1)
@@ -542,7 +542,7 @@ class DirectConversationPackageTests(unittest.TestCase):
             self._request("previous-001", resolved=True, thread_ref=thread_ref),
         )
         missing = self._request("previous-002", resolved=True, thread_ref=thread_ref)
-        with self.assertRaisesRegex(Exception, "previous continuation token"):
+        with self.assertRaisesRegex(ValidationError, "previous continuation token"):
             create_conversation_package(self.state, missing)
         wrong_thread = json.loads(json.dumps(first["continuation_token"]))
         wrong_thread["thread_ref_sha256"] = "f" * 64
@@ -552,7 +552,7 @@ class DirectConversationPackageTests(unittest.TestCase):
             thread_ref=thread_ref,
             previous_token=wrong_thread,
         )
-        with self.assertRaisesRegex(Exception, "previous continuation token"):
+        with self.assertRaisesRegex(ValidationError, "previous continuation token"):
             create_conversation_package(self.state, wrong)
         self.assertEqual(len(list((self.state / "packages" / "2026-08-27").iterdir())), 1)
 
@@ -723,7 +723,7 @@ class DirectConversationPackageTests(unittest.TestCase):
         validate_conversation_package(package_root)
 
     def test_foreground_capture_rejects_data_volume_state_root(self) -> None:
-        with self.assertRaises(Exception):
+        with self.assertRaisesRegex(ValidationError, "local high-speed staging"):
             create_conversation_package(
                 Path("/Volumes/T9-Data/02_英语/资料库/原始会话资料"),
                 self._request("must-stay-local", resolved=False),
@@ -815,26 +815,26 @@ class DirectConversationPackageTests(unittest.TestCase):
             self.state, self.repo, study_date="2026-08-27"
         )
         invalid_refs = [
-            {
+            ("array pointer index is out of bounds", {
                 "package_id": receipt["package_id"],
                 "package_sha256": receipt["package_sha256"],
                 "pointer": "conversation.json#/messages/99",
                 "kind": "user_message",
-            },
-            {
+            }),
+            ("kind does not match message role", {
                 "package_id": receipt["package_id"],
                 "package_sha256": receipt["package_sha256"],
                 "pointer": "conversation.json#/messages/1",
                 "kind": "user_message",
-            },
-            {
+            }),
+            ("kind does not match attachment role", {
                 "package_id": receipt["package_id"],
                 "package_sha256": receipt["package_sha256"],
                 "pointer": "manifest.json#/attachments/0",
                 "kind": "explanation_image",
-            },
+            }),
         ]
-        for index, invalid_ref in enumerate(invalid_refs, start=1):
+        for index, (expected_error, invalid_ref) in enumerate(invalid_refs, start=1):
             with self.subTest(index=index):
                 actions = {
                     "schema_version": "english_sol_actions_v2",
@@ -859,7 +859,7 @@ class DirectConversationPackageTests(unittest.TestCase):
                 }
                 actions_path = self.root / f"bad-ref-{index}.json"
                 atomic_write_json(actions_path, actions)
-                with self.assertRaises(Exception):
+                with self.assertRaisesRegex(ValidationError, expected_error):
                     apply_nightly(
                         self.state,
                         self.repo,
@@ -1034,7 +1034,7 @@ class DirectConversationPackageTests(unittest.TestCase):
             ),
             encoding="utf-8",
         )
-        with self.assertRaises(Exception):
+        with self.assertRaisesRegex(ValidationError, "not safe relative data"):
             reopen_archived_package(
                 self.repo,
                 package_id=package_receipt["package_id"],
@@ -1099,7 +1099,7 @@ class DirectConversationPackageTests(unittest.TestCase):
         destination = self.repo / plan["assets"][0]["stable_vault_relative_path"]
         destination.parent.mkdir(parents=True)
         destination.write_bytes(b"different")
-        with self.assertRaisesRegex(Exception, "different bytes"):
+        with self.assertRaisesRegex(IdempotencyConflict, "different bytes"):
             publish_display_assets(self.state, self.repo, package_root)
 
         destination.unlink()
@@ -1107,7 +1107,7 @@ class DirectConversationPackageTests(unittest.TestCase):
             article.read_text(encoding="utf-8") + f"\n{package_root}\n",
             encoding="utf-8",
         )
-        with self.assertRaisesRegex(Exception, "temporary or T9"):
+        with self.assertRaisesRegex(ValidationError, "temporary or T9"):
             publish_display_assets(self.state, self.repo, package_root)
         self.assertTrue(package_root.is_dir())
 
@@ -1141,7 +1141,7 @@ class DirectConversationPackageTests(unittest.TestCase):
                     f"/Volumes/T9-Data/current/{package['package_id']}/image.png\n",
                     encoding="utf-8",
                 )
-                with self.assertRaisesRegex(Exception, "temporary or T9"):
+                with self.assertRaisesRegex(ValidationError, "temporary or T9"):
                     publish_display_assets(self.state, self.repo, package_root)
                 target.unlink()
 
@@ -1191,11 +1191,11 @@ class DirectConversationPackageTests(unittest.TestCase):
         )
         verify_volume_contract(contract)
         rejected.mkdir()
-        with self.assertRaises(Exception):
+        with self.assertRaisesRegex(ValidationError, "rejected archive mount"):
             verify_volume_contract(contract)
         rejected.rmdir()
         sentinel.write_text("{}", encoding="utf-8")
-        with self.assertRaises(Exception):
+        with self.assertRaisesRegex(ValidationError, "sentinel SHA-256 mismatch"):
             verify_volume_contract(contract)
 
     def test_needs_user_package_stays_local_and_is_not_archived(self) -> None:
