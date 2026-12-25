@@ -15,7 +15,7 @@ from .reading_review_evidence import (
     learner_request_start,
     ReadingEvidence,
     _parse_asset,
-    _chapter,
+    _chapter_lookup,
     checked_asset,
     reading_source,
 )
@@ -173,8 +173,9 @@ def inventory(repo, state, manifest):
         questions = list(dict.fromkeys(k.split("-")[0] for k in evidence.units[pid] if k.startswith("Q")))
         row["sections"] = {}
         text = msg["content"]
+        chapter = _chapter_lookup(text, questions, inline=True)
         for u in [*questions, *[k for k in evidence.units[pid] if k.startswith("S")]]:
-            ranges = _chapter(text, u, questions, inline=True)
+            ranges = chapter(u)
             if ranges and ranges != [(0, len(text))]:
                 row["sections"][u] = [
                     {"utf8_range": [len(text[:a].encode()), len(text[:b].encode())], "text": text[a:b]}
