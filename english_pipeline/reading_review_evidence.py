@@ -154,14 +154,28 @@ def _parse_asset(path, digest):
     return figures, card
 
 
-def checked_asset(package, node):
+def checked_asset(package, node, *, figures_only=False):
+    """Verify the member before allowing a figure scan to ignore a plain card."""
     root = Path(package["path"]).resolve(strict=True)
     rel = Path(node["path"])
     path = root / rel
     if rel.is_absolute() or ".." in rel.parts or path.resolve() != path or root not in path.parents:
         raise FormalModelReviewPending("invalid frozen attachment path")
-    if path.stat().st_size != node["bytes"] or file_sha256(path) != node["sha256"]:
+    size = path.stat().st_size
+    if size != node["bytes"]:
         raise FormalModelReviewPending("frozen attachment bytes changed")
+    raw = None
+    if figures_only and size <= 64 * 1024:
+        with path.open("rb") as stream:
+            raw = stream.read(size + 1)
+        valid = len(raw) == size and bytes_sha256(raw) == node["sha256"]
+    else:
+        valid = file_sha256(path) == node["sha256"]
+    if not valid:
+        raise FormalModelReviewPending("frozen attachment bytes changed")
+    # Marked sections can raise on older HTML parsers. Leave these to the normal reader.
+    if raw is not None and b"<details" in raw and not re.search(rb"<(?:script|!\[)", raw, re.I):
+        return None
     return path
 
 
