@@ -1,5 +1,5 @@
 name: Verify pinned public changes
-run-name: Synthetic verification · b70
+run-name: Synthetic verification · b81
 on:
   push:
     branches: [codex/verify-synthetic-20261226]
@@ -7,12 +7,12 @@ permissions:
   contents: read
 jobs:
   verify:
-    if: github.event.before == 'cfd554373137df1162383bb09d245b77ff05dbc7' && github.repository == 'xialovezhu-wq/kaoyan-english-system'
+    if: github.event.before == 'f19fb813fde2f84baba068378edd3aba7c9fdb58' && github.repository == 'xialovezhu-wq/kaoyan-english-system'
     strategy:
       fail-fast: false
       max-parallel: 4
       matrix:
-        scope: ['42', '43', '44', '45', '46', '47', '48', '49', '50', '51', '52', '53', '54', '55', '56', '57', '58', '59', '60', '61', '62', '63', '64', '65', '66', '67', '68', '69', '70', 'combined']
+        scope: ['71', '72', '73', '74', '75', '76', '77', '78', '79', '80', '81', 'combined']
     name: Public checks / ${{ matrix.scope }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -25,14 +25,14 @@ jobs:
         with:
           python-version: '3.12'
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        if: matrix.scope == '69' || matrix.scope == 'combined'
+        if: matrix.scope == '77' || matrix.scope == '79' || matrix.scope == 'combined'
         with:
           node-version: '24'
           package-manager-cache: false
       - name: Check pinned trees and run synthetic suites
         env:
           SCOPE: ${{ matrix.scope }}
-          VERIFIED_CACHE: ${{ (matrix.scope == '70' || matrix.scope == 'combined') && '1' || '0' }}
+          VERIFIED_CACHE: ${{ (matrix.scope == 'combined') && '1' || '0' }}
         run: |
           python3 -B - "$SCOPE" <<'PY'
           """Verify pinned public PR trees using isolated synthetic tests and a temporary Git index.
@@ -403,6 +403,61 @@ jobs:
              "commit": "8ad9419f7b68c7440b15f09cfc1c47de864de77d",
              "tree": "1b9382a0ed8576382208b4a1755515090666da3b",
              "base": "9b7411c34a5c71cda6ae0a7b4ac38c223765700b"
+            },
+            "71": {
+             "commit": "b62bef2853b926840da64a70a04a797f2085479d",
+             "tree": "4a89c410289dedfee393e762a3dd40605c53f739",
+             "base": "59c1cd23edfac6d1c0fdffb03cdab7f157fe0604"
+            },
+            "72": {
+             "commit": "71b98accaacb9da68f57e4ac0ecfd36cf57260d4",
+             "tree": "84e5cbf82bb9237000bb8fde87b3c40299512ebc",
+             "base": "59c1cd23edfac6d1c0fdffb03cdab7f157fe0604"
+            },
+            "73": {
+             "commit": "a5caf21027e2441b6550ffaeec061113325b5f67",
+             "tree": "6a29d16a639ee8eac0307000220a069e98f8514d",
+             "base": "59c1cd23edfac6d1c0fdffb03cdab7f157fe0604"
+            },
+            "74": {
+             "commit": "bcdd2fd16904589662f9986ca3790f4f1e61da06",
+             "tree": "a040913a475af26f66a9e47f8d2612c7210084f1",
+             "base": "59c1cd23edfac6d1c0fdffb03cdab7f157fe0604"
+            },
+            "75": {
+             "commit": "3413943f094209a3fad113cdfe99b1aff423c84a",
+             "tree": "09f3189ee6bfdf0c5dd7bea605e936bee7e7ca49",
+             "base": "59c1cd23edfac6d1c0fdffb03cdab7f157fe0604"
+            },
+            "76": {
+             "commit": "5412bca4751ba4a7309b38bcb3c643b6fb692b9d",
+             "tree": "db9a9810aae23ea03d7a8483c99cae21fdff22dd",
+             "base": "59c1cd23edfac6d1c0fdffb03cdab7f157fe0604"
+            },
+            "77": {
+             "commit": "dadbde23343a186fe189f9167bcdfb2d90e5153b",
+             "tree": "b93ed39b964e30b59dcf7edd8927b5fb733e76a3",
+             "base": "59c1cd23edfac6d1c0fdffb03cdab7f157fe0604"
+            },
+            "78": {
+             "commit": "72338f5ed1790d0b8b7887aa1cc997c682a70b61",
+             "tree": "708fb1f411a43dce4f5b7942818fcd7832618bb9",
+             "base": "59c1cd23edfac6d1c0fdffb03cdab7f157fe0604"
+            },
+            "79": {
+             "commit": "0e79fb8ab669946d3a73d72287cc2a872fb8803d",
+             "tree": "fe1ff37e71f30b47ef5106c80e7d39336e3829ae",
+             "base": "22ea6ff2d99f6a7e5ecbcc544ee0f9b267065983"
+            },
+            "80": {
+             "commit": "ef3df1f49fe9646fd600abd35d1bca1933dd36e1",
+             "tree": "95db285c6a7415378f3ff698a8d35e2ad1bba647",
+             "base": "59c1cd23edfac6d1c0fdffb03cdab7f157fe0604"
+            },
+            "81": {
+             "commit": "456876520d3cc9d3dc544a2637ebe0fddb38fa7a",
+             "tree": "77f1907e611105d80ec3972329cda78adb15c5a4",
+             "base": "59c1cd23edfac6d1c0fdffb03cdab7f157fe0604"
             }
            },
            "parents": {
@@ -424,9 +479,10 @@ jobs:
             "67": "36",
             "68": "39",
             "69": "23",
-            "70": "33"
+            "70": "33",
+            "79": "23"
            },
-           "union": "0500d6e843fba018ad6fcd1c4d3741bb6de808e9",
+           "union": "061bd3289d5e5f8b51c96c078a7bec5e2075337f",
            "balanced": "70"
           }''')
           BASE = PINS["base"]
@@ -546,6 +602,14 @@ jobs:
                   if flags and args.case not in ("combined", "33", PINS.get("balanced")):
                       raise ValueError("Checked cache was not reviewed for this tree")
                   subprocess.run([sys.executable, "-B", RUNNER, "--workers", "4", *flags], check=True, cwd=dest, env=env)
+                  proofs = dest / "tests" / "proofs" / "check.py"
+                  if proofs.is_file():
+                      strict = ["--require-joint"] if args.case == "combined" else []
+                      detail = json.loads(subprocess.check_output([sys.executable, "-IB", str(proofs), *strict],
+                                                                  cwd=dest, env=env))
+                      if detail["reads"]["cases"] != 6480 or detail["grades"]["transitions"] != 5760:
+                          raise ValueError("Missing required proof data")
+                      print("PUBLIC_CONTRACTS", args.case, len(detail["split_witnesses"]), bool(strict), flush=True)
                   print("PUBLIC_VERIFIED", args.case, tree, round(time.monotonic() - began, 3), flush=True)
           
           
