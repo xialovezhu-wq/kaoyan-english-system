@@ -38,6 +38,33 @@ EXPECTED_QUESTIONS = {
     4: list(range(36, 41)),
 }
 
+PRACTICE_REQUIRED_FIELDS = (
+    "schema",
+    "questions",
+)
+PRACTICE_QUESTION_REQUIRED_FIELDS = ("number", "prompt", "options")
+PROTECTED_RECORD_REQUIRED_FIELDS = (
+    "analysis_id",
+    "reference_id",
+    "year",
+    "text_no",
+    "question_numbers",
+    "preprocessed_source_pages",
+    "extraction_status",
+    "answer_key",
+    "questions",
+)
+PROTECTED_QUESTION_REQUIRED_FIELDS = (
+    "question_number",
+    "analysis_text",
+    "correct_answer",
+    "analysis_source_pages",
+    "answer_evidence_page",
+    "answer_evidence_pages",
+    "anchor_score",
+    "verification_status",
+)
+
 
 def write_json(path: Path, payload: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -50,6 +77,37 @@ def sha256(path: Path) -> str:
         for block in iter(lambda: handle.read(1024 * 1024), b""):
             digest.update(block)
     return digest.hexdigest()
+
+
+def strict_json_difference(actual: Any, expected: Any, path: str = "$") -> str | None:
+    """Return the first JSON mismatch without Python's bool/int coercion."""
+    if type(actual) is not type(expected):
+        return f"{path}: expected {type(expected).__name__}, got {type(actual).__name__}"
+    if isinstance(expected, dict):
+        actual_keys = set(actual)
+        expected_keys = set(expected)
+        missing = sorted(expected_keys - actual_keys)
+        if missing:
+            return f"{path}: missing JSON keys"
+        extra = sorted(actual_keys - expected_keys)
+        if extra:
+            return f"{path}: unexpected JSON keys"
+        for key in expected:
+            difference = strict_json_difference(actual[key], expected[key], f"{path}.{key}")
+            if difference:
+                return difference
+        return None
+    if isinstance(expected, list):
+        if len(actual) != len(expected):
+            return f"{path}: expected {len(expected)} items, got {len(actual)}"
+        for index, (actual_item, expected_item) in enumerate(zip(actual, expected)):
+            difference = strict_json_difference(actual_item, expected_item, f"{path}[{index}]")
+            if difference:
+                return difference
+        return None
+    if actual != expected:
+        return f"{path}: JSON values differ"
+    return None
 
 
 def run(command: list[str], *, capture: bool = True) -> subprocess.CompletedProcess[str]:
@@ -662,6 +720,8 @@ def verify() -> dict[str, Any]:
     failures: list[str] = []
     records = []
     answer_ids = set()
+    analysis_ids = set()
+    reference_ids = set()
     verified_key_path = OUTPUT_ROOT / "verified_answer_keys.json"
     if not verified_key_path.is_file():
         raise SystemExit(f"missing {verified_key_path.relative_to(ROOT)}")
@@ -682,6 +742,15 @@ def verify() -> dict[str, Any]:
         failures.append(
             f"analysis source manifest years={sorted(analysis_sources)}"
         )
+    practice_entries: list[tuple[Path, Any]] = []
+    practice_by_path: dict[Path, Any] = {}
+    for practice_path in sorted(CORPUS_ROOT.glob("20*/text-*.json")):
+        try:
+            practice_payload = json.loads(practice_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            practice_payload = None
+        practice_entries.append((practice_path, practice_payload))
+        practice_by_path[practice_path] = practice_payload
     for year in range(2010, 2025):
         for text_no in range(1, 5):
             path = text_json_path(year, text_no)
@@ -690,14 +759,62 @@ def verify() -> dict[str, Any]:
                 continue
             record = json.loads(path.read_text(encoding="utf-8"))
             records.append(record)
+            if not isinstance(record, dict):
+                failures.append(f"{year} T{text_no}: protected record must be a JSON object")
+                continue
+            missing_record_fields = [field for field in PROTECTED_RECORD_REQUIRED_FIELDS if field not in record]
+            if missing_record_fields:
+                failures.append(f"{year} T{text_no}: missing required fields {missing_record_fields}")
+            if type(record.get("year")) is not int or record.get("year") != year:
+                failures.append(f"{year} T{text_no}: record year is not the path year")
+            if type(record.get("text_no")) is not int or record.get("text_no") != text_no:
+                failures.append(f"{year} T{text_no}: record text_no is not the path Text")
+            if not isinstance(record.get("analysis_id"), str):
+                failures.append(f"{year} T{text_no}: analysis_id must be a JSON string")
+            elif record["analysis_id"] in analysis_ids:
+                failures.append("duplicate analysis_id")
+            else:
+                analysis_ids.add(record["analysis_id"])
+            if not isinstance(record.get("reference_id"), str):
+                failures.append(f"{year} T{text_no}: reference_id must be a JSON string")
+            elif record["reference_id"] in reference_ids:
+                failures.append("duplicate reference_id")
+            else:
+                reference_ids.add(record["reference_id"])
             expected = EXPECTED_QUESTIONS[text_no]
             if record.get("visibility") != "hidden_until_review":
                 failures.append(f"{year} T{text_no}: bad visibility")
             if record.get("extraction_status") != "preprocessed_complete":
                 failures.append(f"{year} T{text_no}: bad extraction status")
-            if record.get("question_numbers") != expected:
+            question_numbers_difference = strict_json_difference(
+                record.get("question_numbers"), expected, f"{year} T{text_no}.question_numbers"
+            )
+            if question_numbers_difference:
                 failures.append(f"{year} T{text_no}: question numbers {record.get('question_numbers')}")
+            preprocessed_source_pages = record.get("preprocessed_source_pages")
+            if not isinstance(preprocessed_source_pages, list) or any(
+                type(page) is not int for page in preprocessed_source_pages
+            ):
+                failures.append(f"{year} T{text_no}: preprocessed source pages must be integer list")
+                preprocessed_source_pages = []
+            practice_path = record_path(year, text_no)
+            if practice_path in practice_by_path:
+                practice_payload = practice_by_path[practice_path]
+                if isinstance(practice_payload, dict):
+                    practice_reference_id = practice_payload.get("reference_id")
+                    if isinstance(practice_reference_id, str) and record.get("reference_id") != practice_reference_id:
+                        failures.append(f"{year} T{text_no}: reference_id differs from practice record")
+                    if (
+                        practice_payload.get("schema") == "exam_reading_practice_safe_v1"
+                        and isinstance(practice_reference_id, str)
+                    ):
+                        expected_analysis_id = f"EXAM-ANALYSIS-{year}-T{text_no}"
+                        if record.get("analysis_id") != expected_analysis_id:
+                            failures.append(f"{year} T{text_no}: analysis_id differs from writer slot")
             answer_key = record.get("answer_key", {})
+            if not isinstance(answer_key, dict):
+                failures.append(f"{year} T{text_no}: answer key must be a JSON object")
+                answer_key = {}
             if set(map(int, answer_key)) != set(expected) or any(value not in {"A", "B", "C", "D"} for value in answer_key.values()):
                 failures.append(f"{year} T{text_no}: bad answer key")
             expected_answers, expected_pages, _, _ = normalize_key_entry(
@@ -717,10 +834,27 @@ def verify() -> dict[str, Any]:
             if not text_md_path(year, text_no).is_file():
                 failures.append(f"missing {text_md_path(year, text_no).relative_to(ROOT)}")
             questions = record.get("questions", [])
+            if not isinstance(questions, list):
+                failures.append(f"{year} T{text_no}: questions must be a JSON list")
+                questions = []
             if len(questions) != 5:
                 failures.append(f"{year} T{text_no}: question analysis count={len(questions)}")
             for item in questions:
-                qid = (year, int(item.get("question_number", -1)))
+                if not isinstance(item, dict):
+                    failures.append(f"{year} T{text_no}: question analysis must be a JSON object")
+                    continue
+                missing_question_fields = [
+                    field for field in PROTECTED_QUESTION_REQUIRED_FIELDS if field not in item
+                ]
+                if missing_question_fields:
+                    failures.append(
+                        f"{year} T{text_no}: question analysis missing required fields {missing_question_fields}"
+                    )
+                question_number = item.get("question_number", -1)
+                if type(question_number) is not int:
+                    failures.append(f"{year} T{text_no}: question number must be a JSON integer")
+                    continue
+                qid = (year, question_number)
                 if qid in answer_ids:
                     failures.append(f"duplicate question {qid}")
                 answer_ids.add(qid)
@@ -741,19 +875,31 @@ def verify() -> dict[str, Any]:
                     failures.append(f"{year} T{text_no} Q{item.get('question_number')}: answer mismatch within record")
                 if not item.get("analysis_source_pages") or not item.get("answer_evidence_page"):
                     failures.append(f"{year} T{text_no} Q{item.get('question_number')}: missing source page")
-                number = int(item.get("question_number", -1))
+                number = question_number
                 if item.get("answer_evidence_pages") != expected_pages.get(number):
                     failures.append(f"{year} T{text_no} Q{number}: evidence pages differ from verified audit")
-                preprocessed_pages = set(record.get("preprocessed_source_pages", []))
-                if not set(item.get("analysis_source_pages", [])).issubset(preprocessed_pages):
+                analysis_source_pages = item.get("analysis_source_pages", [])
+                answer_evidence_pages = item.get("answer_evidence_pages", [])
+                if not isinstance(analysis_source_pages, list):
+                    failures.append(f"{year} T{text_no} Q{number}: analysis source pages must be a JSON list")
+                    analysis_source_pages = []
+                if not isinstance(answer_evidence_pages, list):
+                    failures.append(f"{year} T{text_no} Q{number}: answer evidence pages must be a JSON list")
+                    answer_evidence_pages = []
+                preprocessed_pages = set(preprocessed_source_pages)
+                if not set(analysis_source_pages).issubset(preprocessed_pages):
                     failures.append(f"{year} T{text_no} Q{number}: analysis pages not preprocessed")
-                if not set(item.get("answer_evidence_pages", [])).issubset(preprocessed_pages):
+                if not set(answer_evidence_pages).issubset(preprocessed_pages):
                     failures.append(f"{year} T{text_no} Q{number}: answer evidence pages not preprocessed")
                 if float(item.get("anchor_score", 0)) < 0.34:
                     failures.append(f"{year} T{text_no} Q{number}: weak/missing question anchor")
                 if not str(item.get("verification_status", "")).startswith("source_verified"):
                     failures.append(f"{year} T{text_no} Q{item.get('question_number')}: unverified answer")
-            for rel in record.get("source_page_paths", []):
+            source_page_paths = record.get("source_page_paths", [])
+            if not isinstance(source_page_paths, list):
+                failures.append(f"{year} T{text_no}: source page paths must be a JSON list")
+                source_page_paths = []
+            for rel in source_page_paths:
                 if not (ROOT / rel).is_file():
                     failures.append(f"{year} T{text_no}: missing page evidence {rel}")
                 else:
@@ -779,25 +925,113 @@ def verify() -> dict[str, Any]:
     if source_file_failures:
         failures.append(f"analysis source files drift={source_file_failures}")
 
-    # Practice-safe layer must remain free of answer content.
-    for path in sorted(CORPUS_ROOT.glob("20*/text-*.json")):
-        practice = json.loads(path.read_text(encoding="utf-8"))
-        forbidden = {"answer", "answers", "answer_key", "correct_answer", "standard_answer", "explanation", "analysis_text"}
-        if forbidden & set(practice):
-            failures.append(f"practice answer leak: {path.relative_to(ROOT)}")
-        for question in practice.get("questions", []):
-            if forbidden & set(question):
-                failures.append(f"practice question answer leak: {path.relative_to(ROOT)} Q{question.get('number')}")
+    # Practice-safe layer must remain free of answer content, including nested
+    # metadata containers that a producer may add without changing the direct
+    # question shape.
+    def forbidden_practice_key(value: Any, path: str = "") -> str | None:
+        if isinstance(value, dict):
+            for key, child in value.items():
+                if key in {"answer", "answers", "answer_key", "correct_answer", "standard_answer", "explanation", "analysis_text"}:
+                    child_path = f"{path}.{key}" if path else str(key)
+                    return child_path
+                safe_key = key if not path and key == "questions" else "<field>"
+                child_path = f"{path}.{safe_key}" if path else safe_key
+                found = forbidden_practice_key(child, child_path)
+                if found:
+                    return found
+        elif isinstance(value, list):
+            for index, child in enumerate(value):
+                found = forbidden_practice_key(child, f"{path}[{index}]")
+                if found:
+                    return found
+        return None
+
+    for path, practice in practice_entries:
+        practice_label = path.relative_to(ROOT)
+        if not isinstance(practice, dict):
+            failures.append(f"practice record must be a JSON object: {practice_label}")
+            continue
+        missing_practice_fields = [field for field in PRACTICE_REQUIRED_FIELDS if field not in practice]
+        if missing_practice_fields:
+            failures.append(f"practice missing required fields: {practice_label} {missing_practice_fields}")
+        if practice.get("schema") != "exam_reading_practice_safe_v1":
+            failures.append(f"practice bad schema: {practice_label}")
+        if "visibility" in practice and practice.get("visibility") != "practice_safe":
+            failures.append(f"practice bad visibility: {practice_label}")
+        for field in ("year", "text_no"):
+            if field in practice and type(practice[field]) is not int:
+                failures.append(f"practice {field} must be a JSON integer: {practice_label}")
+        questions = practice.get("questions")
+        if not isinstance(questions, list):
+            failures.append(f"practice questions must be a JSON list: {practice_label}")
+            questions = []
+        for question_index, question in enumerate(questions):
+            question_label = f"{practice_label} questions[{question_index}]"
+            if not isinstance(question, dict):
+                failures.append(f"practice question must be a JSON object: {question_label}")
+                continue
+            missing_question_fields = [
+                field for field in PRACTICE_QUESTION_REQUIRED_FIELDS if field not in question
+            ]
+            if missing_question_fields:
+                failures.append(f"practice question missing required fields: {question_label} {missing_question_fields}")
+            if "number" in question and type(question["number"]) is not int:
+                failures.append(f"practice question number must be a JSON integer: {question_label}")
+            prompt = question.get("prompt")
+            if not isinstance(prompt, str) or len(prompt.split()) < 2:
+                failures.append(f"practice question prompt is empty/short: {question_label}")
+            options = question.get("options")
+            if not isinstance(options, dict):
+                failures.append(f"practice question options must be a JSON object: {question_label}")
+            else:
+                if set(options) != {"A", "B", "C", "D"}:
+                    failures.append(f"practice question options are not A-D: {question_label}")
+                if any(not isinstance(value, str) or not value.strip() for value in options.values()):
+                    failures.append(f"practice question has empty/non-string option: {question_label}")
+        forbidden_path = forbidden_practice_key(practice)
+        if forbidden_path:
+            failures.append(f"practice answer leak: {practice_label} at {forbidden_path}")
 
     index_path = OUTPUT_ROOT / "index.json"
     if not index_path.is_file():
         failures.append(f"missing {index_path.relative_to(ROOT)}")
     else:
         index = json.loads(index_path.read_text(encoding="utf-8"))
-        if index.get("record_count") != 60 or index.get("question_count") != 300:
-            failures.append(
-                f"protected index counts records={index.get('record_count')} questions={index.get('question_count')}"
-            )
+        record_count_difference = strict_json_difference(index.get("record_count"), 60, "record_count")
+        question_count_difference = strict_json_difference(index.get("question_count"), 300, "question_count")
+        if record_count_difference:
+            failures.append(f"protected index record_count invalid: {record_count_difference}")
+        if question_count_difference:
+            failures.append(f"protected index question_count invalid: {question_count_difference}")
+        expected_index_records = []
+        for record in records:
+            if not isinstance(record, dict):
+                continue
+            if any(field not in record for field in PROTECTED_RECORD_REQUIRED_FIELDS):
+                continue
+            try:
+                expected_index_records.append(
+                    {
+                        "analysis_id": record["analysis_id"],
+                        "reference_id": record["reference_id"],
+                        "year": record["year"],
+                        "text_no": record["text_no"],
+                        "question_numbers": record["question_numbers"],
+                        "json_path": str(
+                            text_json_path(int(record["year"]), int(record["text_no"])).relative_to(ROOT)
+                        ),
+                        "markdown_path": str(
+                            text_md_path(int(record["year"]), int(record["text_no"])).relative_to(ROOT)
+                        ),
+                        "source_pages": record["preprocessed_source_pages"],
+                        "status": record["extraction_status"],
+                    }
+                )
+            except (TypeError, ValueError):
+                failures.append("protected index records cannot be derived from verified analysis records")
+        difference = strict_json_difference(index.get("records"), expected_index_records, "records")
+        if difference:
+            failures.append(f"protected index records differ from verified analysis records: {difference}")
     if not (OUTPUT_ROOT / "index.md").is_file():
         failures.append(f"missing {(OUTPUT_ROOT / 'index.md').relative_to(ROOT)}")
 
