@@ -24,9 +24,9 @@ class NativeReadbackTests(test_memory_store.MemoryFixture):
         self.version = object_sha256(publication.formal_versions(self.repo))
         self.index = self.state / "personal-summary/current.json"
 
-    def read(self, keys):
+    def read(self, keys, *, state=None):
         return publication.verify_native_readback(
-            self.repo, self.state, self.version, {"status": "ready", "affected_keys": keys}
+            self.repo, self.state if state is None else state, self.version, {"status": "ready", "affected_keys": keys}
         )
 
     def test_distinct_keys_reuse_parsing_only_within_this_readback(self):
@@ -54,16 +54,28 @@ class NativeReadbackTests(test_memory_store.MemoryFixture):
         self.assertNotEqual(original, changed)
         self.assertEqual(len(original), len(changed))
         real_open = Path.open
-        versions = iter([original, original, changed])
+        index = self.index.resolve()
+        direct = self.state.resolve()
+        alias = direct / ".." / direct.name
+        self.assertNotEqual(direct, alias)
+        self.assertTrue(direct.samefile(alias))
+        for state in (direct, alias):
+            with self.subTest(state=state):
+                versions = iter([original, original, changed])
+                supplied = []
 
-        def open_input(path, mode="r", *args, **kwargs):
-            if path == self.index and mode == "r":
-                return io.StringIO(next(versions))
-            return real_open(path, mode, *args, **kwargs)
+                def open_input(path, mode="r", *args, **kwargs):
+                    # The initial read uses the caller's spelling. Point lookups resolve it.
+                    if mode == "r" and path.name == index.name and path.resolve() == index:
+                        value = next(versions)
+                        supplied.append(value == changed)
+                        return io.StringIO(value)
+                    return real_open(path, mode, *args, **kwargs)
 
-        with patch.object(Path, "open", open_input):
-            with self.assertRaisesRegex(ValidationError, "native teaching summary not available:word:beta"):
-                self.read(self.keys)
+                with patch.object(Path, "open", open_input):
+                    with self.assertRaisesRegex(ValidationError, "native teaching summary not available:word:beta"):
+                        self.read(self.keys, state=state)
+                self.assertEqual(supplied, [False, False, True])
 
     def test_claim_expiration_still_checked_for_each_point(self):
         claims = {key: {"claim_id": key, "point_key": key, "status": "confirmed",
