@@ -1464,7 +1464,9 @@ def validate_evidence_refs(
             if kind == "independent_correct_use":
                 metadata = node.get("metadata", {})
                 tags = metadata.get("evidence_tags", []) if isinstance(metadata, dict) else []
-                if role != "user" or "independent_correct_use" not in tags:
+                # Existing receipts replay this membership rule. New proposals also require exact tags.
+                if (role != "user" or not isinstance(tags, (list, str, dict))
+                        or "independent_correct_use" not in tags):
                     raise ValidationError(
                         f"evidence_ref {index} independent_correct_use lacks exact user metadata"
                     )
