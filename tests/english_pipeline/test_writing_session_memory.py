@@ -30,8 +30,10 @@ from english_pipeline.writer import apply_nightly
 
 class WritingSessionTests(unittest.TestCase):
     def setUp(self):
-        self.f=native.DirectConversationPackageTests();self.f.setUp()
-        self.addCleanup(self.f.doCleanups);self.addCleanup(self.f.tearDown)
+        self.f=native.DirectConversationPackageTests()
+        self.addCleanup(self.f.doCleanups)
+        self.f.setUp()
+        self.addCleanup(self.f.tearDown)
         self.repo,self.state=self.f.repo.resolve(),self.f.state.resolve()
         self.session=str(uuid4());self.home=self.f.root/"codex";self.home.mkdir()
         self.log=self.home/"sessions"/"original.jsonl";self.log.parent.mkdir()

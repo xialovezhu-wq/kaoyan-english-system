@@ -44,9 +44,9 @@ class ReadingReviewTests(unittest.TestCase):
         from tests.english_pipeline.test_direct_packages import DirectConversationPackageTests
 
         self.fixture = DirectConversationPackageTests()
+        self.addCleanup(self.fixture.doCleanups)
         self.fixture.setUp()
         self.addCleanup(self.fixture.tearDown)
-        self.addCleanup(self.fixture.doCleanups)
         self.repo, self.state = self.fixture.repo, self.fixture.state
         self.source = "RAW-ARTICLE-20260827-001"
         self.ref = "EXAM-READING-2018-T4"

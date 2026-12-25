@@ -110,8 +110,8 @@ class FormalModelReviewTests(unittest.TestCase):
     def setUp(self):
         from tests.english_pipeline.test_direct_packages import DirectConversationPackageTests
         fixture = DirectConversationPackageTests()
-        fixture.setUp()
         self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
         self.addCleanup(fixture.tearDown)
         self.fixture = fixture
         self.repo = fixture.repo
