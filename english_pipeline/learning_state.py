@@ -277,13 +277,17 @@ def validate_learning_event(event: Any, resolved: list[dict[str, Any]], *, study
     frozen = {row["package_id"]: row for row in package_documents}
     identities = {}
     user_text = []
+    independent_text = []
     for row in resolved:
         pid = row["binding"]["package_id"]
         if pid not in identities:
             identities[pid] = load_json_document(Path(frozen[pid]["path"]) / "source.json").get("identity", {})
         if row["binding"].get("resolved_role") == "user":
             source_text = identities[pid].get("source_sentence")
-            user_text.extend(learner_message_spans(row["value"], source_text if isinstance(source_text, str) else ""))
+            spans = learner_message_spans(row["value"], source_text if isinstance(source_text, str) else "")
+            user_text.extend(spans)
+            if row["binding"].get("kind") == "independent_correct_use":
+                independent_text.extend(spans)
     if "writing" in event:
         from .writing_contract import validate_observation
         validate_observation(event, resolved, frozen, identities)
@@ -316,8 +320,9 @@ def validate_learning_event(event: Any, resolved: list[dict[str, Any]], *, study
     if event["kind"] in {"answer", "review"} and event["reasoning_status"] != "not_observed" and not any(event["reasoning"] in text for text in user_text):
         raise ValidationError("learner reasoning must come from the actual user message")
     if event["kind"] in {"answer", "review"} and event["outcome"] == "correct" and event["hint_dependence"] == "none" and event["reasoning_status"] == "valid":
-        if not any(row["binding"]["kind"] == "independent_correct_use" for row in resolved):
-            raise ValidationError("independent success requires exact independent_correct_use user evidence")
+        # Reasoning may be cited separately. The independence tag must cover the learner's answer.
+        if not any(event["user_response"] in text for text in independent_text):
+            raise ValidationError("independent success requires the response in an independent_correct_use user message")
     source_matches = False
     answer_safe = True
     web_matches = event["origin"] == "daily"
