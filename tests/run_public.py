@@ -83,17 +83,24 @@ def shares_fixture(case):
                    for hook in ("setUpClass", "tearDownClass")))
 
 
-def partition(tests, count, *, checked_cache=False):
+def partition(tests, count, *, checked_cache=False, reader_startup=False):
     # Approximate tenths of a second from a serial run. Weights never select tests.
     writing = "test_writing_session_memory"
     weights = {writing: 133, "test_web_review": 46, "test_direct_packages": 26, "test_backlog_gate": 26}
     default, split = 5, (72, 61)
+    loads = [0] * count
     if checked_cache and count == 4:
         # Faster fresh readers move the bottleneck to the package and history tests.
         weights = {writing: 40, "test_web_review": 28, "test_direct_packages": 13, "test_backlog_gate": 21,
                    "test_memory_history_batch": 9, "test_memory_preview": 5, "test_vocab_handoff": 5,
                    "test_memory_query": 5, "test_package_attachment_links": 4, "test_memory_lifecycle": 3}
         default, split = 1, (21, 19)
+        if reader_startup:
+            # The reader suite's 16 fresh interpreters must wait for a free worker.
+            # Leave room for that queued job and spread the larger property modules.
+            loads[-1] = 18
+            weights.update({"test_properties_formal_receipts": 20, "test_properties_claims": 12,
+                            "test_properties_source_aliases": 10})
     groups = {}
     for test in tests:
         key = type(test).__module__
@@ -102,10 +109,10 @@ def partition(tests, count, *, checked_cache=False):
             key = test.id()
             weights[key], weights[writing] = split
         groups[test.id()] = key
-    loads = [0] * count
     owners = {}
     for key in sorted(set(groups.values()), key=lambda k: (-weights.get(k, default), k)):
-        index = loads.index(min(loads))
+        # A reservation must never make a shard empty when enough groups exist.
+        index = len(owners) if len(owners) < count else loads.index(min(loads))
         owners[key] = index
         loads[index] += weights.get(key, default)
     shards = [[] for _ in loads]
@@ -133,7 +140,9 @@ def run_shard(name, index, count, receipt, *, checked_cache=False):
     if loader.errors:
         raise RuntimeError("\n".join(loader.errors))
     tests = list(cases(suite))
-    selected = partition(tests, count, checked_cache=checked_cache)[index]
+    reader_startup = (name == "pipeline" and checked_cache and count == 4
+                      and (ROOT / SUITES["reader"] / "test_reader_environment.py").is_file())
+    selected = partition(tests, count, checked_cache=checked_cache, reader_startup=reader_startup)[index]
     executed = []
 
     class Result(unittest.TextTestResult):
