@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+import stat
 from pathlib import Path
 
 from .util import file_sha256, load_json, object_sha256, text_sha256
@@ -28,20 +29,80 @@ def strings(row, names):
     require(isinstance(row, dict) and all(isinstance(row.get(k), str) and row[k].strip() for k in names),
             "missing or empty course/asset fields")
 
+def _ledger_identity(path):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        return None
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+class _ReadingLinks:
+    """Keep only this lesson's verified source/unit pairs. Material is always queried per link."""
+
+    def __init__(self, repo, *, reuse=False):
+        self.repo = repo
+        self.required = set() if reuse else None
+        self.identity = None
+
+    def _reload(self):
+        from .learning_state import load_learning_events
+
+        self.identity = _ledger_identity(self.path)
+        self.digest = None
+        rows = load_learning_events(self.path, on_digest=self._remember)
+        self.contacts = {(r["event"]["source_id"], r["event"]["unit_id"]) for r in rows
+                         if r["event"]["kind"] != "adjudication"}
+        require(self.required <= self.contacts, "no recorded learning contact for this reading unit")
+
+    def _remember(self, digest):
+        self.digest = digest
+
+    def _current(self):
+        if self.identity is None or _ledger_identity(self.path) != self.identity:
+            return False
+        try:
+            digest = text_sha256(self.path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return False
+        return self.digest == digest and _ledger_identity(self.path) == self.identity
+
+    def finish(self):
+        if self.required and not self._current():
+            # Even an earlier link can have lost its contact. Retry once against the new ledger.
+            self._reload()
+            require(self._current(), "formal learning ledger changed while building the lesson")
+
+    def read(self, link):
+        from .reading_preparation import DEFAULT_OUTPUT, query
+        from .learning_state import learning_events_path, load_learning_events
+
+        record = query(self.repo / DEFAULT_OUTPUT, source_id=identifier(link["source_id"]), repo_root=self.repo)
+        unit = next((u for u in record["units"] if u["unit_id"] == link["unit_id"]), None)
+        require(unit and unit["kind"] == "article" and unit["answer_exposure"] == "answer_free"
+                and record["source_hash"] == link["source_hash"] and unit["text_sha256"] == link["sentence_sha256"],
+                "reading sentence, visibility or version mismatch")
+        pair = record["source_id"], unit["unit_id"]
+        self.path = learning_events_path(self.repo)
+        if self.required is not None:
+            if self.identity is None or _ledger_identity(self.path) != self.identity:
+                self._reload()
+            self.required.add(pair)
+            contact = pair in self.contacts
+        else:
+            contact = any(r["event"]["source_id"] == pair[0] and r["event"]["unit_id"] == pair[1]
+                          and r["event"]["kind"] != "adjudication" for r in load_learning_events(self.path))
+        require(contact, "no recorded learning contact for this reading unit")
+        return dict(source_id=record["source_id"], source_hash=record["source_hash"], reference_id=record["reference_id"],
+                    unit_id=unit["unit_id"], paragraph_id=unit["paragraph_id"], sentence=unit["text"],
+                    sentence_sha256=unit["text_sha256"], visibility="article_language_only")
+
+
 def reading_source(repo, link):
-    from .reading_preparation import DEFAULT_OUTPUT, query
-    from .learning_state import learning_events_path, load_learning_events
-    record = query(repo / DEFAULT_OUTPUT, source_id=identifier(link["source_id"]), repo_root=repo)
-    unit = next((u for u in record["units"] if u["unit_id"] == link["unit_id"]), None)
-    require(unit and unit["kind"] == "article" and unit["answer_exposure"] == "answer_free"
-            and record["source_hash"] == link["source_hash"] and unit["text_sha256"] == link["sentence_sha256"],
-            "reading sentence, visibility or version mismatch")
-    contact = any(r["event"]["source_id"] == record["source_id"] and r["event"]["unit_id"] == unit["unit_id"]
-                  and r["event"]["kind"] != "adjudication" for r in load_learning_events(learning_events_path(repo)))
-    require(contact, "no recorded learning contact for this reading unit")
-    return dict(source_id=record["source_id"], source_hash=record["source_hash"], reference_id=record["reference_id"],
-                unit_id=unit["unit_id"], paragraph_id=unit["paragraph_id"], sentence=unit["text"],
-                sentence_sha256=unit["text_sha256"], visibility="article_language_only")
+    return _ReadingLinks(repo).read(link)
+
 
 def lesson(repo, request):
     """The coach supplies only material for the named course segment. No automatic lesson selection."""
@@ -64,12 +125,15 @@ def lesson(repo, request):
     if request.get("asset_ids"):
         catalog = {row["asset_id"]:row for row in load_json(repo/COURSE/"shared-language-assets.json")["assets"]}
         selected.extend(catalog[key] for key in request["asset_ids"])
+    link_count = sum(len(a["readings"]) for a in selected
+                     if isinstance(a, dict) and isinstance(a.get("readings"), (list, tuple)))
+    links = _ReadingLinks(repo, reuse=link_count > 1)
     for supplied in selected:
         strings(supplied, ASSET_FIELDS)
         identity = {k:supplied[k].strip() for k in ASSET_FIELDS}
         key = "RW-" + object_sha256(identity)[:24]
         review = {k:supplied[k] for k in ("usage", "restriction") if isinstance(supplied.get(k), str)}
-        readings = [reading_source(repo, link) for link in supplied.get("readings", [])]
+        readings = [links.read(link) for link in supplied.get("readings", [])]
         location = item
         if "pdf_page" in supplied:
             location=locate(repo,supplied.get("edition",item["edition"]),supplied["source_id"],supplied["pdf_page"])
@@ -104,6 +168,7 @@ def lesson(repo, request):
         ids=[identifier(r["lesson_point_id"]) for r in rows]
         require(len(ids)==len(set(ids)) and all("criteria" in r and "goal" in r and "question" in r for r in rows),"duplicate or incomplete lesson point")
         extra["points"]=rows
+    links.finish()
     return dict(contract=VERSION, **extra, course=request["course"], section=request["section"],
                 lesson_id=identifier(request["lesson_id"]), goal=request["goal"], source=item,
                 task_profile=request["task_profile"], task_constraint=TASKS[request["task_profile"]][1],

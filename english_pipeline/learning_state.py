@@ -10,14 +10,14 @@ import json
 import re
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 from .constants import MASTER_HEADER, MASTERED_HEADER
 from .errors import IdempotencyConflict, ValidationError
 from .formal import read_csv
 from .packages import whole_article_unit_id
 from .review_status import effective_review_status, effective_mastered_norms, effective_mastered_ids, load_review_status_ledger
-from .util import canonical_bytes, file_sha256, learner_message_spans, normalize_item, object_sha256, parse_iso_date, utc_now, atomic_write_json, sentence_sha256
+from .util import canonical_bytes, file_sha256, learner_message_spans, normalize_item, object_sha256, parse_iso_date, utc_now, atomic_write_json, sentence_sha256, text_sha256
 
 
 EVENT_SCHEMA = "english_formal_learning_event_v1"
@@ -36,7 +36,8 @@ def learning_events_path(repo_root: Path) -> Path:
     return repo_root / "bank" / "learning_events.jsonl"
 
 
-def load_learning_events(path: Path) -> list[dict[str, Any]]:
+def load_learning_events(path: Path, *, on_digest: Callable[[str], None] | None = None) -> list[dict[str, Any]]:
+    """Optionally report the digest of the exact text validated, only after the whole chain passes."""
     if not path.exists():
         return []
     if path.is_symlink() or not path.is_file():
@@ -45,7 +46,12 @@ def load_learning_events(path: Path) -> list[dict[str, Any]]:
     previous = "0" * 64
     keys: set[str] = set()
     # JSON strings can contain a literal Unicode line separator. JSONL records end at LF.
-    for line in path.read_text(encoding="utf-8").split("\n"):
+    text = path.read_text(encoding="utf-8")
+    if on_digest is not None:
+        digest = text_sha256(text)
+    lines = text.split("\n")
+    del text
+    for line in lines:
         if not line.strip():
             continue
         row = json.loads(line)
@@ -69,6 +75,8 @@ def load_learning_events(path: Path) -> list[dict[str, Any]]:
         keys.add(event["event_key"])
         previous = row["record_sha256"]
         rows.append(row)
+    if on_digest is not None:
+        on_digest(digest)
     return rows
 
 
