@@ -47,6 +47,7 @@ SAFE_ACTIONS = {
     "learning_event_append",
 }
 NOOP_ACTIONS = {"skip_duplicate", "needs_user"}
+SP_MERGE_LIST_FIELDS = ("来源与示例", "常用变体", "相关词汇/搭配")
 UPDATE_FIELDS = {"meaning", "source_sentence", "usage", "tags", "review_note", "appear_count", "last_seen"}
 
 
@@ -90,6 +91,10 @@ def _validate_sol_actions_v2(
     manifest_sha: str,
     repo_root: Path | None,
 ) -> None:
+    if actions_doc.get("schema_version") != "english_sol_actions_v2":
+        raise ValidationError(
+            "new formal writes require package-backed english_sol_actions_v2; historical evidence is read-only"
+        )
     if manifest.get("schema_version") not in {
         "english_nightly_manifest_v2",
         "english_nightly_manifest_v3",
@@ -102,8 +107,6 @@ def _validate_sol_actions_v2(
     }
     if set(actions_doc) != required_top:
         raise ValidationError("Sol actions v2 top-level fields do not match schema")
-    if actions_doc.get("schema_version") != "english_sol_actions_v2":
-        raise ValidationError("Sol actions v2 schema_version mismatch")
     if actions_doc.get("batch_id") != manifest.get("batch_id"):
         raise ValidationError("Sol actions batch_id does not match frozen package batch")
     if actions_doc.get("batch_manifest_sha256") != manifest_sha:
@@ -244,7 +247,7 @@ def _validate_sol_actions_v2(
             if not re.fullmatch(r"SP-\d{3}", str(action.get("existing_sp_id", ""))):
                 raise ValidationError(f"{context} existing_sp_id is invalid")
             additions = action.get("additions")
-            allowed = {"来源与示例", "常用变体", "相关词汇/搭配", "use_count_increment", "last_used"}
+            allowed = {*SP_MERGE_LIST_FIELDS, "use_count_increment", "last_used"}
             if not isinstance(additions, dict) or not additions or not set(additions).issubset(allowed):
                 raise ValidationError(f"{context} merge additions are invalid")
     for index, decision in enumerate(actions_doc["unresolved"], start=1):
@@ -264,17 +267,26 @@ def _validate_sol_actions_v2(
             raise ValidationError(f"{context} needs target and item")
 
 
+def _validate_fresh_actions(actions_doc: dict[str, Any]) -> None:
+    for index, action in enumerate(actions_doc["actions"], start=1):
+        if action["action_type"] != "sentence_pattern_merge":
+            continue
+        for field in SP_MERGE_LIST_FIELDS:
+            if field not in action["additions"]:
+                continue
+            entries = action["additions"][field]
+            if not isinstance(entries, list) or not all(isinstance(item, str) for item in entries):
+                raise ValidationError(f"action {index} merge field {field} must be an array of strings")
+
+
 def validate_sol_actions(
     actions_doc: dict[str, Any],
     manifest: dict[str, Any],
     manifest_sha: str,
     *, repo_root: Path | None = None,
 ) -> None:
-    if actions_doc.get("schema_version") != "english_sol_actions_v2":
-        raise ValidationError(
-            "new formal writes require package-backed english_sol_actions_v2; historical evidence is read-only"
-        )
     _validate_sol_actions_v2(actions_doc, manifest, manifest_sha, repo_root)
+    _validate_fresh_actions(actions_doc)
 
 
 def _next_master_id(rows: list[dict[str, Any]], row_date: str) -> str:
@@ -684,7 +696,7 @@ def apply_nightly(
     actions_sha = file_sha256(actions_path)
     from .web_review_gate import validate_writer_admission
     validate_writer_admission(state_dir, manifest, actions_path)
-    validate_sol_actions(actions_doc, manifest, manifest_sha, repo_root=repo_root)
+    _validate_sol_actions_v2(actions_doc, manifest, manifest_sha, repo_root)
     if apply:
         from .writing_author import require_reviewed_capture
         require_reviewed_capture(manifest,actions_path,state_dir)
@@ -701,6 +713,8 @@ def apply_nightly(
             if committed[1]["actions_sha256"] != actions_sha:
                 raise ValidationError("committed action set has different bytes")
             return committed
+    # An exact replay must still return its original receipt, even for older merge shapes.
+    _validate_fresh_actions(actions_doc)
     support_preflight_binding: dict[str, Any] | None = None
     if apply and manifest.get("schema_version") == "english_nightly_manifest_v3":
         from .sentence_support import (
