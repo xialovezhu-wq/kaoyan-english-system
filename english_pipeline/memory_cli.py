@@ -4,12 +4,13 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import time
 from pathlib import Path
 from typing import Any
 
 from .constants import DEFAULT_STATE_DIR, REPO_ROOT
 from .errors import PipelineError, ValidationError
-from .util import atomic_write_json, canonical_bytes, file_sha256, load_json, utc_now
+from .util import atomic_write_json, canonical_bytes, file_sha256, load_json, object_sha256, utc_now
 
 
 COMMANDS = {"query-memory-context", "build-memory-index", "memory-status", "recover-memory-closeout"}
@@ -57,23 +58,61 @@ def add_memory_commands(subparsers: Any, *, parents: list[argparse.ArgumentParse
     recover.add_argument("--writer-receipt", type=Path)
 
 
+def _backend_choice(state: Path, requested: str) -> tuple[str, Path | None, str | None]:
+    """A request may narrow the installed selection, never opt a backend in."""
+    try:
+        path = state / "memory/backend-selection.json"
+        row = load_json(path) if path.is_file() else {}
+        backend = row.get("backend", "native")
+        if requested not in ("auto", backend):
+            return "native", None, "backend_not_selected"
+        if backend == "native":
+            return "native", None, None
+        from . import memory_backends as adapters
+        if backend not in adapters.BACKENDS:
+            return "native", None, "invalid_backend_selection"
+        current = load_json(state / "memory/current.json")
+        mirror = _external_mirror(state, current)
+        if mirror is None:
+            return "native", None, "current_safe_mirror_unavailable"
+        # Use the adapter's existing local preparation receipt. Its pointer
+        # binds the exact package version, index verification and mirror.
+        _, ready = adapters._load_ready(adapters.RUNTIME_ROOT.resolve(), backend, mirror)
+        verification = ready.get("index_verification", {})
+        count = len(ready["members"])
+        if (ready.get("schema_version") != adapters.SCHEMA or ready.get("status") != "ready"
+                or ready.get("backend") != backend or ready.get("mirror_dir") != str(mirror)
+                or not isinstance(ready.get("package_version"), str) or not ready["package_version"].strip()
+                or ready.get("mirror_sha256") != object_sha256(ready["members"])
+                or verification.get("status") != "PASS" or not count
+                or verification.get("note_count") != count or verification.get("embedded_note_count") != count
+                or verification.get("pending_chunks") != 0 or verification.get("vector_count", 0) < count
+                or any(row[k] != ready[k] for k in ("package_version", "mirror_sha256") if k in row)
+                or ("ready_sha256" in row and row["ready_sha256"] != object_sha256(ready))):
+            return "native", None, "backend_acceptance_mismatch"
+        return backend, mirror, None
+    except (ImportError, OSError, ValueError, TypeError, KeyError, AttributeError, PipelineError):
+        return "native", None, "backend_acceptance_unavailable"
+
+
 def _selected_backend(state: Path) -> str:
-    path = state / "memory" / "backend-selection.json"
-    if not path.is_file():
-        return "native"
-    row = load_json(path)
-    backend = row.get("backend", "native")
-    if backend not in {"native", "basic-memory", "qmd"}:
-        raise ValidationError("invalid memory backend selection")
-    return backend
+    return _backend_choice(state, "auto")[0]
 
 
 def _budget(result: dict[str, Any], maximum: int) -> dict[str, Any]:
     if len(canonical_bytes(result)) <= maximum:
         return result
-    # Diagnostics are optional; evidence is never cut inside a complete record.
+    # Keep the degradation visible even on a budget-limited empty response.
     result = dict(result)
-    result.pop("backend", None)
+    backend = result.pop("backend", {})
+    if backend.get("status") == "degraded":
+        compact = {"status": "degraded", "degraded": backend.get("degraded")}
+        if len(canonical_bytes({**result, "backend": compact})) <= maximum:
+            return {**result, "backend": compact}
+        if not result["matched"]:
+            minimal = {k: result[k] for k in ("schema_version", "status", "matched", "coverage", "formal_write_count")}
+            if len(canonical_bytes({**minimal, "backend": compact})) <= maximum:
+                return {**minimal, "backend": compact}
     if len(canonical_bytes(result)) <= maximum:
         return result
     ambiguous = result.get("coverage", {}).get("observation_order_ambiguous_count")
@@ -92,7 +131,9 @@ def _external_mirror(state: Path, current: dict[str, Any]) -> Path | None:
     pointer = load_json(pointer_path)
     summary = state / "personal-summary/current.json"
     claims = state / "memory/claims.json"
-    if (pointer.get("generation") != current.get("generation")
+    if (pointer.get("schema_version") != "english_memory_backend_mirror_v1"
+            or not re.fullmatch(r"[a-f0-9]{64}", str(current.get("generation", "")))
+            or pointer.get("generation") != current.get("generation")
             or not summary.is_file()
             or pointer.get("summary_index_sha256") != file_sha256(summary)
             or pointer.get("lifecycle_sha256") != lifecycle_fingerprint(read_lifecycle(state))
@@ -103,7 +144,13 @@ def _external_mirror(state: Path, current: dict[str, Any]) -> Path | None:
         path.relative_to((state / "memory/exports").resolve())
     except ValueError:
         return None
-    return path if path.is_dir() else None
+    manifest = path / "manifest.json"
+    if not manifest.is_file() or file_sha256(manifest) != pointer.get("manifest_sha256"):
+        return None
+    saved = load_json(manifest)
+    return path if (saved.get("schema_version") == "english_memory_safe_mirror_v1"
+                    and saved.get("generation") == current["generation"]
+                    and saved.get("lifecycle_sha256") == pointer["lifecycle_sha256"]) else None
 
 
 def _brief_diagram_result(result: dict[str, Any]) -> dict[str, Any]:
@@ -158,29 +205,35 @@ def run_memory_command(args: argparse.Namespace) -> dict[str, Any]:
             return _brief_diagram_result(result) if getattr(args, "diagram_brief", False) else result
         if diagram_terms or focus or diagram_text is not None or getattr(args, "diagram_brief", False):
             raise ValidationError("diagram-specific input requires --prepare-diagram")
-        backend = _selected_backend(state) if args.backend == "auto" else args.backend
         candidates = None
         diagnostic: dict[str, Any] = {"name": "native", "api_requests": 0}
         # An explicit identity never broadens to a natural-language search.
         known_publication = getattr(args, "known_publication", None)
-        if args.query and not (args.key or args.id) and not known_publication and backend != "native":
-            from .memory_backends import search_candidates
-            current_path = state / "memory" / "current.json"
-            current = load_json(current_path) if current_path.is_file() else {}
-            generation = current.get("generation", "")
-            if generation and not re.fullmatch(r"[a-f0-9]{64}", str(generation)):
-                raise ValidationError("invalid memory projection generation")
-            mirror = _external_mirror(state, current)
+        if args.query and not (args.key or args.id) and not known_publication and args.backend != "native":
+            deadline = time.monotonic() + 2.0
+            backend, mirror, reason = _backend_choice(state, args.backend)
+            if reason:
+                diagnostic.update(status="degraded", degraded=reason)
             try:
-                filters = {name: value for name, value in
-                           (("source_id", args.source_id), ("unit_id", args.unit_id), ("as_of", args.as_of)) if value}
-                candidate_result = (search_candidates(backend, args.query, mirror, timeout=2.0, limit=8, filters=filters)
-                    if mirror is not None else {"status": "degraded", "degraded": "current_safe_mirror_unavailable", "candidate_keys": []})
-                candidates = candidate_result.get("candidate_keys", [])
-                diagnostic = {"name": backend, "status": candidate_result.get("status"),
-                              "degraded": candidate_result.get("degraded"),
-                              "elapsed_ms": candidate_result.get("elapsed_ms"), "api_requests": 0}
-            except (OSError, ValueError, RuntimeError, PipelineError) as exc:
+                if mirror is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError
+                    if args.question_id:
+                        diagnostic.update(status="degraded", degraded="scoped_query_native_only")
+                    else:
+                        from .memory_backends import search_candidates
+                        result = search_candidates(backend, args.query, mirror, timeout=remaining, limit=8,
+                            source_id=args.source_id, unit_id=args.unit_id, as_of=args.as_of)
+                        if time.monotonic() > deadline:
+                            raise TimeoutError
+                        if result.get("status") == "ready":
+                            candidates = result["candidate_keys"]
+                        diagnostic.update(name=backend, status=result["status"], degraded=result.get("degraded"),
+                                          elapsed_ms=result.get("elapsed_ms"))
+            except TimeoutError:
+                diagnostic.update(name=backend, status="degraded", degraded="timeout")
+            except (ImportError, OSError, ValueError, RuntimeError, AttributeError, TypeError, KeyError, PipelineError) as exc:
                 diagnostic = {"name": backend, "status": "degraded", "degraded": type(exc).__name__, "api_requests": 0}
         result = query_memory_context(repo, state, keys=args.key, ids=args.id, query=args.query,
             source_id=args.source_id, unit_id=args.unit_id, view=args.view, as_of=args.as_of,

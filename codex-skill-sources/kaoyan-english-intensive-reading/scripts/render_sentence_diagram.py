@@ -127,12 +127,22 @@ def uses_object_rows(data):
     return bool(nodes) and all(isinstance(node, dict) for node in nodes)
 
 
-def validate(data):
+def require_answer_free(data):
+    """Check the complete language payload, including collapsed and generated details."""
+    if "english_pipeline" not in sys.modules:
+        project_root()
+    from english_pipeline.answer_safety import contains_answer_signal
+    if contains_answer_signal(data):
+        raise ValueError("answer content is outside an ordinary language diagram")
+
+
+def validate(data, *, publishing=True):
     if not isinstance(data, dict) or data.get("schema") != "english-sentence-diagram-v1":
         raise ValueError("unsupported diagram schema")
     allowed_fields(data, {"schema", "sentence", "nodes", "edges"} | TRANSLATION | ALIGNMENT, "sentence")
     require_text(data.get("sentence"), "sentence")
     require_translation(data, "sentence")
+    require_answer_free(data)
     nodes = data.get("nodes")
     if not isinstance(nodes, list) or not nodes:
         raise ValueError("nodes must be a nonempty list")
@@ -167,9 +177,10 @@ def validate(data):
                 if (not isinstance(comparison["status"], str)
                         or comparison["label"] not in COMPARISON_LABELS.get(comparison["status"], set())):
                     raise ValueError("comparison label must preserve its evidence status")
-                require_text(comparison.get("distinction"), f"{ident}.comparison.distinction")
                 if comparison["status"] == "sense" and comparison.get("target_text", node["text"]) != comparison["text"]:
                     raise ValueError("sense comparisons must keep the same English word")
+            if publishing or "status" in comparison:
+                require_text(comparison.get("distinction"), f"{ident}.comparison.distinction")
             if "target_text" in comparison or "target_translation" in comparison:
                 require_text(comparison.get("target_text"), f"{ident}.comparison.target_text")
                 require_text(comparison.get("target_translation"), f"{ident}.comparison.target_translation")
@@ -312,6 +323,9 @@ def compile_alignment(data):
             if field == "sentence":
                 pattern = rf"(?<!\w){pattern}(?!\w)"
             matches = list(re.finditer(pattern, text))
+            if field == "sentence" and not matches and text.startswith(quote[:1].upper() + quote[1:]):
+                # Legacy panels sometimes lowercased a sentence-initial word in the node.
+                matches = list(re.finditer(pattern, text, flags=re.I))
             if len(matches) == 1:
                 start, end = matches[0].span()
                 if not any(start < other_end and other_start < end for other_start, other_end, _ in spans):
@@ -330,6 +344,40 @@ def compile_alignment(data):
     if aligned:
         public["aligned_text"] = aligned
     return public
+
+
+def require_sentence_coverage(data):
+    """Check the English skeleton, independently of natural Chinese word order."""
+    nodes = {node["id"]: node for node in data["nodes"]}
+    sentence = data["sentence"]
+    spans, cursor = [], 0
+    for ident, text in data.get("aligned_text", {}).get("sentence", []):
+        end = cursor + len(text)
+        if ident is not None:
+            # A smaller click anchor is valid only inside the actual source block.
+            node = nodes[ident]
+            form = node["text"]
+            pattern = rf"(?<!\w){re.escape(form)}(?!\w)"
+            matches = [m.span() for m in re.finditer(pattern, sentence, re.I)
+                       if m.start() <= cursor and end <= m.end() and
+                       (m.group() == form or (m.start() == 0 and m.group() == form[:1].upper() + form[1:]))]
+            if len(matches) == 1:
+                spans.append(matches[0])
+        cursor = end
+    error = "sentence nodes must cover the source words without overlap"
+    if len(spans) != len(nodes):
+        raise ValueError(error)
+    cursor = 0
+    for start, end in sorted(spans):
+        gap = sentence[cursor:start]
+        # Older single-noun lookup panels keep the article in the original line.
+        noun_lookup = (len(nodes) == 1 and data["nodes"][0].get("vocabulary")
+                       and re.fullmatch(r"\s*(?:a|an|the)\s+", gap, re.I))
+        if start < cursor or (re.search(r"\w", gap) and not noun_lookup):
+            raise ValueError(error)
+        cursor = end
+    if re.search(r"\w", sentence[cursor:]):
+        raise ValueError(error)
 
 
 def compile_breakdowns(data):
@@ -412,8 +460,12 @@ def enrich_nodes(data, *, lexicon_db=None, context=None):
             node["personal_observation"] = {"key": point["key"], "scope_match": point["scope_match"], **episode}
             contrasts = [c for c in point.get("contrasts", []) if set(c.get("source_episode_ids", [])) == {episode["episode_id"]}]
             if contrasts:
+                # Keep these in the historical section. They are not current learner errors.
                 node["personal_observation"]["contrasts"] = [
-                    {k: c[k] for k in ("target", "target_meaning", "other", "other_meaning", "status", "distinction", "applies_when") if k in c}
+                    {"target_text": c["target"], "target_translation": c["target_meaning"],
+                     "text": c["other"], "translation": c["other_meaning"],
+                     "label": {"sense": "你当时的误译", "confirmed": "你读成的词"}.get(c["status"], "补充对照"),
+                     **{k: c[k] for k in ("status", "distinction", "applies_when") if k in c}}
                     for c in contrasts[:2]]
         nodes.append(node)
     enriched = {**data, "nodes": nodes}
@@ -423,24 +475,35 @@ def enrich_nodes(data, *, lexicon_db=None, context=None):
     return enriched
 
 
-def prepare_sentence(data, *, lexicon_db=None, context=None):
+def prepare_sentence(data, *, lexicon_db=None, context=None, publishing=False, partial=False):
     data = normalize(data)
-    validate(data)
+    validate(data, publishing=publishing)
     if context is not None and data["sentence"] != context["sentence"]:
         raise ValueError("prepared context belongs to a different sentence")
-    return enrich_nodes(compile_breakdowns(compile_alignment(data)), lexicon_db=lexicon_db, context=context)
+    aligned = compile_alignment(data)
+    if publishing and not partial:
+        require_sentence_coverage(aligned)
+    return enrich_nodes(compile_breakdowns(aligned), lexicon_db=lexicon_db, context=context)
 
 
-def sentence_fragment(data, output, *, lexicon_db=None, context=None, exam_scope=None):
-    model = prepare_sentence(data, lexicon_db=lexicon_db, context=context)
+def sentence_fragment(data, output, *, lexicon_db=None, context=None, exam_scope=None, word_focus=False):
+    model = prepare_sentence(data, lexicon_db=lexicon_db, context=context, publishing=True, partial=word_focus)
     scope = exam_scope or (context or {}).get("scope", {})
-    if scope.get("source_id") and scope.get("unit_id") and any(n.get("vocabulary") for n in model["nodes"]):
+    if any(n.get("vocabulary") or n.get("comparisons") for n in model["nodes"]):
+        from english_pipeline.article_figures import validate_word_comparisons
+        from english_pipeline.errors import PipelineError
         from english_pipeline.exam_sense_examples import attach
-        attach(project_root(), model, scope["source_id"], scope["unit_id"], prepare_example=prepare_sentence)
+        try:
+            if scope.get("source_id") and scope.get("unit_id"):
+                attach(project_root(), model, scope["source_id"], scope["unit_id"], prepare_example=prepare_sentence)
+            validate_word_comparisons(model, kind="word" if word_focus else "diagram")
+        except PipelineError as exc:
+            raise ValueError(str(exc)) from exc
     return render_sentence(model, output)
 
 
 def render_sentence(data, output):
+    require_answer_free(data)
     template = (Path(__file__).resolve().parents[1] / "assets" / "sentence-diagram.html").read_text(encoding="utf-8")
     encoded = safe_json(data)
     ident = "sentence-" + hashlib.sha256(str(output.resolve()).encode()).hexdigest()[:12]
@@ -648,10 +711,16 @@ def question_fragment(data, output, *, lexicon_db=None, contexts=()):
     ident = "question-" + hashlib.sha256(str(output.resolve()).encode()).hexdigest()[:12]
     review = data.get("review") if mode == "review" else None
     review_tab = None
+    marker = ""
     if mode == "review":
         review_tab = review.get("tab") if isinstance(review, dict) else None
         if not isinstance(review_tab, str) or review_tab not in {key for key, _, _ in entries}:
             raise ValueError("review.tab must be the single tab for this explanation")
+        from english_pipeline.question_scope import review_withdrawn
+        if review_withdrawn(article["source_id"], data["question_id"], repo=project_root()):
+            raise ValueError("question review authorization was withdrawn")
+        marker = (f"<!--english-question-review {article['source_id']} {data['question_id']} "
+                  f"{article['record_sha256']}-->\n")
     contents = []
     for key, label, diagram in entries:
         if diagram is None:
@@ -666,10 +735,10 @@ def question_fragment(data, output, *, lexicon_db=None, contexts=()):
         if key == review_tab:
             content += review_fragment(data, ident + "-evidence", record_sha256=article["record_sha256"])
         contents.append((key, label, content))
-    return tabbed_fragments(contents, active, ident)
+    return tabbed_fragments(contents, active, ident, marker=marker)
 
 
-def tabbed_fragments(contents, active, ident):
+def tabbed_fragments(contents, active, ident, *, marker=""):
     tabs, panels = [], []
     for key, label, content in contents:
         tab_id, panel_id = ident + "-tab-" + key, ident + "-panel-" + key
@@ -685,7 +754,7 @@ def tabbed_fragments(contents, active, ident):
             f'{"" if selected else " hidden"}>{content}</div>'
         )
     template = (Path(__file__).resolve().parents[1] / "assets" / "question-diagram.html").read_text(encoding="utf-8")
-    fragment = fill_template(template, __ROOT_ID__=ident, __TABS__="\n".join(tabs), __PANELS__="\n".join(panels))
+    fragment = marker + fill_template(template, __ROOT_ID__=ident, __TABS__="\n".join(tabs), __PANELS__="\n".join(panels))
     if len(fragment.encode()) > 1_000_000:
         raise ValueError("question diagram exceeds the inline 1 MB limit")
     return ident, fragment
@@ -704,8 +773,18 @@ def expand_focus(data, contexts, lexicon_db=None):
     return diagram, (context,)
 
 
+def lesson_targets(repo, output, preview_root, fragment=None):
+    from english_pipeline.errors import PipelineError
+    from english_pipeline.lesson_display import display_targets
+    try:
+        return display_targets(output, repo=repo, preview_root=preview_root, fragment=fragment)
+    except PipelineError as exc:
+        raise ValueError(str(exc)) from exc
+
+
 def render(data, output, *, lexicon_db=None, contexts=(), delivery=None, preview_root=None):
-    if isinstance(data, dict) and data.get("schema") == "english-word-focus-v1":
+    focus = isinstance(data, dict) and data.get("schema") == "english-word-focus-v1"
+    if focus:
         data, contexts = expand_focus(data, contexts, lexicon_db)
     if isinstance(data, dict) and data.get("schema") in QUESTION_SCHEMAS:
         if question_mode(data) == "record-only":
@@ -714,9 +793,10 @@ def render(data, output, *, lexicon_db=None, contexts=(), delivery=None, preview
     else:
         if len(contexts) > 1 or (contexts and contexts[0]["scope"].get("question_id")):
             raise ValueError("a sentence diagram requires one non-question context")
-        ident, fragment = sentence_fragment(data, output, lexicon_db=lexicon_db, context=next(iter(contexts), None))
-    project_root()
-    from english_pipeline.lesson_display import check_lesson_output, display_targets
+        ident, fragment = sentence_fragment(data, output, lexicon_db=lexicon_db,
+                                           context=next(iter(contexts), None), word_focus=focus)
+    repo = project_root()
+    from english_pipeline.lesson_display import check_lesson_output
     from english_pipeline.errors import ValidationError
     try:
         check_lesson_output(output)
@@ -732,7 +812,10 @@ def render(data, output, *, lexicon_db=None, contexts=(), delivery=None, preview
         finally:
             pending.unlink(missing_ok=True)
     if delivery is not None:
-        delivery.update(display_targets(output, preview_root=preview_root, fragment=fragment.encode("utf-8")))
+        delivery.update(lesson_targets(repo, output, preview_root, fragment.encode("utf-8")))
+        if focus:
+            from english_pipeline.word_focus import teaching_brief
+            delivery["word_focus"] = teaching_brief(data, contexts[0])
     return ident
 
 
@@ -763,9 +846,7 @@ def main():
                 raise ValueError("a new teaching context requires a fresh render")
             if not args.output.is_file():
                 raise ValueError("the previously published lesson is missing")
-            project_root()
-            from english_pipeline.lesson_display import display_targets
-            response = display_targets(args.output, preview_root=root)
+            response = lesson_targets(project_root(), args.output, root)
             print(json.dumps({"path":str(args.output),"formal_write_count":0,**response},ensure_ascii=False))
             return
         if not record_only or args.output is not None:
@@ -782,19 +863,12 @@ def main():
                 contexts = [load_diagram_context(repo, repo / "intake", path) for path in args.context]
             except PipelineError as exc:
                 raise ValueError(str(exc)) from exc
-        focus_brief = None
-        if isinstance(data, dict) and data.get("schema") == "english-word-focus-v1":
-            data, contexts = expand_focus(data, contexts)
-            from english_pipeline.word_focus import teaching_brief
-            focus_brief = teaching_brief(data, contexts[0])
         delivery = {}
         ident = render(data, args.output, contexts=contexts, delivery=delivery,
                        preview_root=root if args.lesson_page else None)
     except (ValueError, OSError) as exc:
         parser.exit(2, f"{exc}\n")
     receipt = {"path": str(args.output) if ident else None, "root_id": ident, "formal_write_count": 0}
-    if focus_brief is not None:
-        receipt["word_focus"] = focus_brief
     if not ident:
         receipt["display_hint"] = "只确认收到首答及理由；此回合没有生成图或持久化学习记录。"
         print(json.dumps(receipt, ensure_ascii=False))

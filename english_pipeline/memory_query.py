@@ -113,17 +113,19 @@ def _article_only(episode: dict[str, Any], source_id: str, container_id: str) ->
         and set(binding["unit_ids"]) <= {container_id, source_id} for binding in bindings))
 
 
-def _lexical_article(episode: dict[str, Any], source_id: str, container_id: str) -> tuple[str, str] | None:
-    """Match one unambiguous article across all verified bindings, never a question or an unscoped note."""
+def _lexical_article(episode: dict[str, Any], source_id: str, container_id: str,
+                     unit_id: str) -> tuple[str, str] | None:
+    """A prior example must precede the current passage or sentence in reading order."""
     bindings = episode["bindings"]
-    if not bindings or episode["question_ids"]:
+    if not bindings or episode["question_ids"] or not re.fullmatch(r"S\d+", unit_id):
         return None
-    families = (r"EXAM-READING-\d{4}-T\d+", r"RAW-ARTICLE-[\w-]+")
+    families = (r"EXAM-READING-(\d{4})-T([1-4])", r"RAW-ARTICLE-[\w-]+")
     for pattern in families:
         current = next((s for s in (source_id, container_id) if re.fullmatch(pattern, s)), None)
         if not current:
             continue
         articles = set()
+        sentences = set()
         for binding in bindings:
             sources = set(binding["source_ids"])
             ids = {s for s in sources if re.fullmatch(pattern, s)}
@@ -135,11 +137,20 @@ def _lexical_article(episode: dict[str, Any], source_id: str, container_id: str)
                         for unit in binding["unit_ids"])):
                 return None
             articles.update(ids)
+            sentences.update(int(s[1:]) for s in binding["unit_ids"] if re.fullmatch(r"S\d+", s))
         else:
             if len(articles) != 1:
                 return None
             prior = articles.pop()
-            return ("same_article" if prior == current else "other_article", prior)
+            if prior == current:
+                return ("same_article", prior) if sentences and max(sentences) < int(unit_id[1:]) else None
+            # Raw capture IDs have no established cross-article reading order.
+            if pattern == families[0]:
+                previous = tuple(map(int, re.fullmatch(pattern, prior).groups()))
+                boundary = tuple(map(int, re.fullmatch(pattern, current).groups()))
+                if previous < boundary:
+                    return "other_article", prior
+            return None
     return None
 
 
@@ -721,6 +732,9 @@ def query_memory_context(repo: Path, state: Path, *, keys: list[str] | None = No
                               else "question_requires_source_scope")
                     result["unavailable"].append({"key": key, "reason": reason})
                 continue
+            if protected and authorized and source_id:
+                from .question_scope import review_withdrawn
+                authorized = not review_withdrawn(source_id, question_id, repo=repo)
             if protected and not authorized:
                 if exact:
                     result["unavailable"].append({"key": key, "reason": "protected"})
@@ -774,7 +788,7 @@ def query_memory_context(repo: Path, state: Path, *, keys: list[str] | None = No
                 elif (diagram and article_container_id and not question_id and method == "exact_key"
                       and key.startswith(("word:", "phrase:")) and not protected
                       and audit.get("status") == "verified"):
-                    match = _lexical_article(scoped, source_id, article_container_id)
+                    match = _lexical_article(scoped, source_id, article_container_id, unit_id)
                     if match:
                         episode["article_label"] = match[1]
                         (article_observations if match[0] == "same_article" else other_article_observations).append(episode)

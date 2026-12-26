@@ -22,6 +22,13 @@ TEACHING_OBJECT_BYTES = 12 * 1024
 EPISODE_BYTES = 12 * 1024
 OBSERVATION_ORDER_AMBIGUOUS = "observation_order_ambiguous"
 _MESSAGE_LOCATOR = re.compile(r"#?/?messages/(\d+)(?:/content)?")
+_PACKAGE = re.compile(r"EN-PKG-(\d{4})(\d{2})(\d{2})-[A-F0-9]{16}")
+_BACKFILL = "historical_evidence_backfill_not_new_learning"
+_UNOBSERVED = re.compile(
+    r"(?:尚?未观察(?:到)?(?:用户|本人|本句|本次)?(?:后续|再次)?(?:作答|复译|回答|表现|修订|复测)?"
+    r"|no (?:subsequent |later )?(?:user )?(?:follow[- ]up(?: (?:response|answer|attempt))?|response|answer|retest)"
+    r"(?: (?:was )?observed)?"
+    r"|unobserved|not[ _]observed)[。.]?", re.I)
 _FOLLOWUP_HINTS = {"not_observed": {"not_observed"}, "acknowledgment_only": {"not_observed"},
                    "prompted": {"hint", "explanation"}, "self_corrected": {"none"}, "independent": {"none"}}
 _ACK = re.compile(r"(?:懂了|我懂了|明白了|理解了|知道了|了解了|看懂了|学会了|好|好的|对|嗯+|收到|谢谢|原来如此|"
@@ -40,23 +47,130 @@ def _user_message_text(path: Path, locator: Any) -> str | None:
     return "\n\n".join(spans).strip() or None
 
 
-def _followup_index(episode: dict[str, Any]) -> int | None:
+def _followup_index(episode: dict[str, Any], *, new_observation: bool = False) -> int | None:
+    if new_observation and "first_attempt_hint_dependence" not in episode:
+        raise ValidationError("new original observations require first-attempt hint dependence")
     if ("first_attempt_hint_dependence" in episode
             and episode["first_attempt_hint_dependence"] not in ("none", "hint", "explanation", "not_observed")):
         raise ValidationError("first-attempt hint dependence is invalid")
     status = episode.get("followup_status")
     index = episode.get("followup_evidence_index")
     if status is None and index is None:  # Legacy observations keep their original semantics.
+        if new_observation and (episode.get("hint_dependence") not in (None, "not_observed")
+                                or not _UNOBSERVED.fullmatch(episode["later_observation"].strip())):
+            raise ValidationError("a claimed follow-up needs a status and exact original learner evidence")
         return None
-    if not isinstance(status, str) or status not in _FOLLOWUP_HINTS or episode.get("hint_dependence") not in _FOLLOWUP_HINTS[status]:
+    if (not isinstance(status, str) or status not in _FOLLOWUP_HINTS
+            or not isinstance(episode.get("hint_dependence"), str) or episode["hint_dependence"] not in _FOLLOWUP_HINTS[status]):
         raise ValidationError("follow-up status must agree with actual hint dependence")
     if status == "not_observed":
         if index is not None:
             raise ValidationError("unobserved follow-up cannot cite a user follow-up message")
+        if new_observation and not _UNOBSERVED.fullmatch(episode["later_observation"].strip()):
+            raise ValidationError("unobserved follow-up requires an explicit unobserved result")
         return None
     if type(index) is not int or not 0 <= index < len(episode["evidence"]):
         raise ValidationError("observed follow-up needs an exact evidence index")
     return index
+
+
+def _locators(ref: dict[str, Any]) -> list[str]:
+    values = [ref[k] for k in ("locator", "pointer") if k in ref]
+    for name in ("locators", "pointers"):
+        if name in ref:
+            if not isinstance(ref[name], list) or not ref[name]:
+                raise ValidationError("summary evidence locator group must be a nonempty list")
+            values.extend(ref[name])
+    if not values and "snapshot_pointer" in ref:
+        values.append(ref["snapshot_pointer"])
+    if not values or not all(isinstance(v, str) and v.strip() for v in values):
+        raise ValidationError("summary evidence requires exact text locators")
+    return values
+
+
+def _package_turns(episode: dict[str, Any], conversations: dict[str, list] | None = None
+                  ) -> tuple[tuple[str, int, int], ...]:
+    """One point owns one stable ID per package/turn range, including after archival."""
+    turns = {}
+    for ref in episode.get("evidence") or ():
+        if not isinstance(ref, dict):
+            continue
+        path = Path(str(ref.get("path", "")))
+        pid = ref.get("package_id", path.parent.name)
+        if ref.get("member", path.name) != "conversation.json" or not _PACKAGE.fullmatch(str(pid)):
+            continue
+        try:
+            locators = _locators(ref)
+        except ValidationError:
+            continue  # A retained legacy file-only reference has no message binding.
+        for locator in locators:
+            for item in re.split(r"[;；]", locator):
+                if match := _MESSAGE_LOCATOR.fullmatch(item.strip()):
+                    index = int(match[1])
+                    if conversations is not None:
+                        messages = conversations.get(ref.get("sha256"), ())
+                        if (index >= len(messages) or not isinstance(messages[index], dict)
+                                or messages[index].get("role") != "user"):
+                            continue
+                    turns.setdefault(pid, []).append(index)
+    return tuple(sorted((pid, min(items), max(items)) for pid, items in turns.items()))
+
+
+def _original_dates(document: Any, ref: dict[str, Any], episode: dict[str, Any],
+                    default_date: str | None = None) -> set[str]:
+    """Only the cited learner turns or original episodes can date an observation."""
+    from .memory_store import _pointer
+    dates = set()
+    if isinstance(document, dict):
+        if ref.get("snapshot_pointer") and any(k in ref for k in ("locator", "locators", "pointer", "pointers")):
+            document = _pointer(document, ref["snapshot_pointer"])
+        for locator in _locators(ref):
+            if match := _MESSAGE_LOCATOR.fullmatch(locator):
+                original = _pointer(document, f"/messages/{match[1]}")
+                if not isinstance(original, dict) or original.get("role") != "user":
+                    continue
+                date = original.get("created_at") or original.get("study_date") or default_date
+            elif match := re.fullmatch(r"#?/?((?:[^/]+/)*(?:episodes|observations)/\d+)(?:/.*)?", locator):
+                original = _pointer(document, "/" + match[1])
+                if not isinstance(original, dict) or not original.get("study_date"):
+                    raise ValidationError("original observation lacks a study date")
+                if episode.get("source_episode_id") and episode["source_episode_id"] != original.get("episode_id"):
+                    raise ValidationError("original observation locator does not name the source episode")
+                date = original["study_date"]
+            elif isinstance(document, dict) and document.get("episode_id") and document.get("study_date"):
+                if episode.get("source_episode_id") and episode["source_episode_id"] != document["episode_id"]:
+                    raise ValidationError("summary evidence belongs to another original observation")
+                date = document["study_date"]
+            else:
+                continue
+            if date:
+                try:
+                    dates.add(parse_iso_date(date))
+                except (ValueError, TypeError, AttributeError, OverflowError) as exc:
+                    raise ValidationError("invalid original source timestamp") from exc
+    if "study_date" in ref:
+        if not isinstance(ref["study_date"], str) or (dates and ref["study_date"] not in dates):
+            raise ValidationError("evidence date differs from its original observation")
+        dates.add(ref["study_date"])
+    return dates
+
+
+def _validate_new_date(episode: dict[str, Any], dates: set[str], previous: dict[str, Any] | None,
+                       *, structured: bool) -> None:
+    day = episode.get("study_date")
+    try:
+        if not isinstance(day, str) or parse_iso_date(day) != day or (dates and day not in dates):
+            raise ValidationError("summary requires the original study date")
+        for name in ("occurred_at", "observed_at"):
+            if episode.get(name) and parse_iso_date(episode[name]) != day:
+                raise ValidationError("observation timestamp conflicts with the original study date")
+    except (ValueError, TypeError, AttributeError, OverflowError) as exc:
+        raise ValidationError("invalid original study date or timestamp") from exc
+    if previous and structured:
+        bounds = _observation_bounds(episode)
+        if bounds and any((other := _observation_bounds(e)) and other[0] >= bounds[1]
+                          for e in previous["episodes"]) and episode.get("observation_status") != _BACKFILL:
+            raise ValidationError("an older observation must be marked as historical evidence backfill")
 
 
 def _validate_followup_text(episode: dict[str, Any], text: str | None) -> None:
@@ -230,7 +344,9 @@ def _validate_archive_evidence(repo: Path, state: Path, ref: dict[str, Any],
                                formal_receipt: dict[str, Any] | None, *,
                                attempt: str | None = None,
                                first_quote: tuple[dict, dict] | None = None,
-                               followup_text: list[str | None] | None = None) -> bool:
+                               followup_text: list[str | None] | None = None,
+                               observation_dates: set[str] | None = None,
+                               conversations: dict[str, list] | None = None) -> bool:
     """Use only the native receipt -> pointer -> original package authority."""
     required = {"package_id", "package_sha256", "member", "sha256", "locator"}
     writing_original = ref.get("kind") == "writing_original_v2"
@@ -312,6 +428,12 @@ def _validate_archive_evidence(repo: Path, state: Path, ref: dict[str, Any],
         if followup_text is not None and member == "conversation.json":
             followup_text.append(_user_message_text(target, ref["locator"]))
         user_node = _validate_archive_locator(target, ref["locator"], attempt=attempt)
+        if (observation_dates is not None or conversations is not None) and user_node and member == "conversation.json":
+            conversation = load_json(target)
+            if conversations is not None:
+                conversations[ref["sha256"]] = conversation["messages"]
+            if observation_dates is not None:
+                observation_dates.update(_original_dates(conversation, ref, {}, manifest.get("study_date", study_date)))
         return member == "conversation.json" and user_node
     except (OSError, ValueError, TypeError) as exc:
         raise ValidationError("archive summary evidence is unavailable or escapes its package") from exc
@@ -370,32 +492,45 @@ def publish_personal_summaries(repo: Path, state: Path, document: dict[str, Any]
         raise ValidationError("point summary input must contain explicit records")
     from .memory_lifecycle import completed_summary_replay
     replay = completed_summary_replay(state, document)
-    if replay is not None:
+    if replay is not None and source_review is None:
         return replay
+    root = state / "personal-summary"
     review = None
     if source_review is not None:
         if formal_receipt is not None or bootstrap_existing_formal:
             raise ValidationError("raw source review must not masquerade as formal intake or bootstrap")
         from .summary_source_review import SummarySourceReview
+        if replay is not None:
+            prior = SummarySourceReview.prior_report(root, source_review, document)
+            if prior is not None:
+                return {**replay, "source_review_path": str(prior)}
         review = SummarySourceReview(repo, source_review, document)
     from .reading_followups import review_for_publication, store_proof
     reading_check = review_for_publication(repo, state, formal_receipt, document)
-    root = state / "personal-summary"
     root.mkdir(parents=True, exist_ok=True)
     with exclusive_lock(root / ".publish.lock"):
         replay = completed_summary_replay(state, document)
-        if replay is not None:
+        if replay is not None and review is None:
             return replay
         index_path = root / "current.json"
         index = load_json(index_path) if index_path.exists() else {"schema_version": INDEX, "routes": {}}
         if index.get("schema_version") != INDEX:
             raise ValidationError("personal summary index version mismatch")
         routes = dict(index["routes"])
+        if replay is not None:
+            # A completed publication never rewinds current. A newly declared
+            # review of the same input must independently prove its coverage.
+            for supplied in document["records"]:
+                review.check_previous(root, routes.get(key_hash(supplied["key"])))
+                for episode in supplied.get("episodes", []):
+                    review.validate_episode(episode)
+            return {**replay, "source_review_path": str(review.store(root))}
         # A maintenance split may cite a previously published observation. Freeze
         # this set before the batch so pending/orphan/new objects cannot become
         # their own authority merely by being present in the object directory.
         published = {p["sha256"]: p for p in routes.values()}
         verified_parents = {}
+        source_audit = None
         reading_originals = {}
         updated = []
         prepared_records = {}
@@ -406,6 +541,8 @@ def publish_personal_summaries(repo: Path, state: Path, document: dict[str, Any]
                 validate_point_publication(repo,supplied,formal_receipt)
             pointer = routes.get(key_hash(canonical))
             old = _read_record(root, pointer) if pointer else None
+            if review is not None:
+                review.check_previous(root, pointer)
             if old and old["key"] != canonical:
                 raise ValidationError("canonical key collides with an existing alias")
             if review is not None and "expected_summary_sha256" in supplied:
@@ -435,13 +572,15 @@ def publish_personal_summaries(repo: Path, state: Path, document: dict[str, Any]
             if not record.get("teaching_hint") or not record.get("episodes"):
                 raise ValidationError("summary needs a teaching hint and actual observations")
             episodes = {e["episode_id"]: e for e in old["episodes"]} if old else {}
+            turn_ids = {binding: e["episode_id"] for e in episodes.values() if (binding := _package_turns(e))}
             new_ids = set()
             for episode in incoming_episodes:
                 for field in ("episode_id", "first_attempt", "correction", "later_observation", "evidence"):
-                    if not episode.get(field):
+                    if not isinstance(episode, dict) or not episode.get(field) or (
+                            field != "evidence" and (not isinstance(episode[field], str) or not episode[field].strip())):
                         raise ValidationError(f"summary episode requires {field}; explicitly mark unobserved results")
                 eid = episode["episode_id"]
-                if not isinstance(eid, str) or not eid.strip() or not isinstance(episode["evidence"], list):
+                if not isinstance(episode["evidence"], list) or not all(isinstance(r, dict) for r in episode["evidence"]):
                     raise ValidationError("summary episode requires a stable ID and evidence array")
                 unit_witness = (reading_check or {}).get("bindings", {}).get((canonical, eid))
                 if unit_witness:
@@ -455,19 +594,51 @@ def publish_personal_summaries(repo: Path, state: Path, document: dict[str, Any]
                     episode = episodes[eid]
                 if eid in episodes and episodes[eid] != episode:
                     raise IdempotencyConflict("existing observation cannot be silently rewritten")
-                if eid not in episodes:
+                new = eid not in episodes
+                if new:
+                    for ref in episode["evidence"]:
+                        _locators(ref)
+                        if not _is_archive_evidence(ref) and (
+                                not isinstance(ref.get("path"), str) or not ref["path"].strip()):
+                            raise ValidationError("summary evidence requires an original path")
+                writing = canonical.startswith("writing_skill:")
+                binding = _package_turns(episode)
+                # Historical imports may predate first-attempt and follow-up
+                # separation. Native writing observations have their own writer.
+                writing_refs = all(r.get("kind") == "writing_original_v2" for r in episode["evidence"])
+                structured = not writing and (
+                    any(k in episode for k in ("followup_status", "first_attempt_hint_dependence", "first_attempt_quote"))
+                    or bool((formal_receipt or {}).get("batch_id") and not writing_refs)
+                    or bool(review and (review.scope == "full" or binding))
+                    or any(_is_archive_evidence(r) and r.get("kind") != "writing_original_v2"
+                           for r in episode["evidence"]))
+                if new:
+                    if binding and not writing and turn_ids.setdefault(binding, eid) != eid:
+                        raise IdempotencyConflict("package message range already has a different observation ID")
                     if len(canonical_bytes(episode)) > EPISODE_BYTES:
                         raise ValidationError("one summary observation exceeds 12 KiB; retain the full source and cite it")
                     new_ids.add(eid)
                     if "writing_reuse" in episode:
                         from .reading_to_writing import validate_target
                         validate_target(repo, state, canonical, episode, formal_receipt, reading_originals)
-                follow_index = _followup_index(episode)
+                follow_index = _followup_index(episode, new_observation=new and structured)
+                dates = set()
+                conversations = {}
                 archive_refs = any(_is_archive_evidence(ref) for ref in episode["evidence"])
                 if (review is not None or bootstrap_existing_formal) and archive_refs:
                     raise ValidationError("archive summary evidence is available only after normal formal intake")
                 if review is not None:
                     review.validate_episode(episode)
+                    if new:
+                        for i, ref in enumerate(episode["evidence"]):
+                            target = (repo / ref["path"]).resolve(strict=True)
+                            if review.sources[target]["kind"] in {"learner_dialogue", "learner_record"}:
+                                if target in review.package_dates:
+                                    conversations[ref["sha256"]] = review.documents[target]["messages"]
+                                original = _original_dates(review.documents.get(target), ref, episode,
+                                    review.package_dates.get(target))
+                                if i != follow_index:
+                                    dates.update(original)
                 archive_user_evidence = False
                 followup_text = []
                 first_quote = episode.get("first_attempt_quote")
@@ -485,7 +656,9 @@ def publish_personal_summaries(repo: Path, state: Path, document: dict[str, Any]
                         archive_user_evidence |= _validate_archive_evidence(
                             repo, state, ref, formal_receipt, attempt=episode["first_attempt"],
                             first_quote=(episode, first_quote) if first_quote and i == first_quote["evidence_index"] else None,
-                            followup_text=followup_text if i == follow_index else None)
+                            followup_text=followup_text if i == follow_index else None,
+                            observation_dates=dates if new and not writing and i != follow_index else None,
+                            conversations=conversations if new and not writing else None)
                         continue
                     target = (repo / ref["path"]).resolve(strict=True)
                     relative = target.relative_to(repo.resolve())
@@ -506,8 +679,35 @@ def publish_personal_summaries(repo: Path, state: Path, document: dict[str, Any]
                             raise ValidationError("summary refinement must preserve the original study date")
                         if parent["visibility"] == "protected" and record["visibility"] != "protected":
                             raise ValidationError("summary refinement cannot remove source answer protection")
-                    if file_sha256(target) != ref["sha256"]:
+                    if file_sha256(target) != ref.get("sha256"):
                         raise ValidationError("summary evidence changed")
+                    if new:
+                        if source_audit is None:
+                            from .memory_store import _SourceAudit
+                            source_audit = _SourceAudit(repo, state, True)
+                        audit, _ = source_audit.audit(ref)
+                        # Historical snapshot imports retain the legacy audit's
+                        # distinction between unresolved labels and conflicts.
+                        legacy_snapshot = (bootstrap_existing_formal and not structured and "locators" in ref
+                                           and ref.get("snapshot_pointer"))
+                        if audit["status"] != "verified" or (not legacy_snapshot and audit["locator_status"] != "verified"):
+                            raise ValidationError("summary evidence requires a resolvable original locator")
+                        if legacy_snapshot:
+                            from .memory_store import _pointer
+                            try:
+                                _pointer(source_audit.files[str(target)].get("document"), ref["snapshot_pointer"])
+                            except (KeyError, IndexError, TypeError) as exc:
+                                raise ValidationError("legacy observation snapshot does not resolve") from exc
+                        else:
+                            day = None
+                            document_source = source_audit.files[str(target)].get("document")
+                            if target.name == "conversation.json" and (pid := _PACKAGE.fullmatch(target.parent.name)):
+                                day = "-".join(pid.groups())
+                                if isinstance(document_source, dict) and isinstance(document_source.get("messages"), list):
+                                    conversations[ref["sha256"]] = document_source["messages"]
+                            original = _original_dates(document_source, ref, episode, day)
+                            if i != follow_index:
+                                dates.update(original)
                     if i == follow_index:
                         followup_text.append(_user_message_text(target, ref.get("locator")) if target.suffix == ".json" else None)
                 if archive_refs and not archive_user_evidence:
@@ -519,6 +719,14 @@ def publish_personal_summaries(repo: Path, state: Path, document: dict[str, Any]
                         if ref.get("locator") in review.sources[target]["locators"] and target.suffix == ".json":
                             followup_text.append(_user_message_text(target, ref["locator"]))
                     _validate_followup_text(episode, next(iter(followup_text), None))
+                if new:
+                    # Compare only learner turns from the same verified bytes.
+                    # Adding assistant context cannot create a second attempt.
+                    if binding and conversations and not writing:
+                        primary = _package_turns(episode, conversations)
+                        if primary and any(_package_turns(e, conversations) == primary for e in episodes.values()):
+                            raise IdempotencyConflict("original learner range already has a different observation ID")
+                    _validate_new_date(episode, dates, old, structured=structured)
                 episodes[eid] = episode
             record["episodes"] = list(episodes.values())
             _validate_contrasts(record)
@@ -541,6 +749,12 @@ def publish_personal_summaries(repo: Path, state: Path, document: dict[str, Any]
                     record["latest_episode_id"] = old["latest_episode_id"]
                 if historical_head or (new_ids and not new_ids & group_ids):
                     record["teaching_hint"] = old["teaching_hint"]
+            if old and incoming_episodes and all(
+                    e.get("observation_status") == _BACKFILL and e["episode_id"] not in group_ids
+                    for e in incoming_episodes):
+                # The same backfill may be replayed with a pointer to the
+                # existing head. Its historical prose is still not current.
+                record["teaching_hint"] = old["teaching_hint"]
             # This proof is derived from original turns, never accepted from
             # the authored summary. Preserve a still applicable prior proof.
             record.pop("latest_episode_order", None)
@@ -589,6 +803,8 @@ def publish_personal_summaries(repo: Path, state: Path, document: dict[str, Any]
             formal_receipt=formal_receipt, review=review, bootstrap=bootstrap_existing_formal)
         if reading_check:
             store_proof(state, reading_check)
+        if review is not None:
+            review_path = review.store(root)
         stage_summary_memory(state, memory_plan)
         atomic_write_json(index_path, {"schema_version": INDEX, "routes": routes})
     from .memory_lifecycle import finish_summary_memory
@@ -596,6 +812,7 @@ def publish_personal_summaries(repo: Path, state: Path, document: dict[str, Any]
     return {"status": "FORMAL_COMMITTED_MEMORY_PENDING" if memory and memory.get("status") != "ready" else "published",
             "updated_keys": updated, "route_count": len(routes), "index_path": str(index_path),
             "formal_write_count": 0,
+            **({"source_review_path": str(review_path)} if review is not None else {}),
             **({"memory": memory, "pending_component": memory.get("pending_component")} if memory else {})}
 
 
