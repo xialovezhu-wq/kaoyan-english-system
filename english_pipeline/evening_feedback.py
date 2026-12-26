@@ -346,20 +346,43 @@ def rank_candidates(conn, sentences):
     return {kind: [r for r in ranked if r["kind"] == kind][:14] for kind in ("word", "phrase")}
 
 
+def _read_capture(state, path):
+    """Follow the native v1 receipt contract without opening other days' captures."""
+    from .events import LEGACY_EVENT_SCHEMA_VERSION, validate_event
+    from .migrations import migration_receipt_identity, validate_migration_receipt
+
+    event = load_json(path)
+    try:
+        validate_event(event)
+    except ValidationError:
+        candidates = event.get("candidates")
+        if (event.get("schema_version") != LEGACY_EVENT_SCHEMA_VERSION
+                or not isinstance(candidates, list) or not all(isinstance(c, dict) for c in candidates)):
+            raise
+        identity = migration_receipt_identity(event, file_sha256(path))
+        sealed = state / "migrations/event-v2" / (identity["migration_id"] + ".json")
+        if not sealed.is_file():
+            raise
+        receipt = load_json(sealed)
+        if receipt.get("migration_id") != sealed.stem:
+            raise ValidationError("daily capture migration identity changed")
+        return validate_migration_receipt(receipt, source_event=event, source_path=path)
+    return event
+
+
 def _day_card_readback(repo, state, day):
     """Read effective captures and current, answer-free observations for this study date.
 
     This is a delivery prerequisite. It grants no package, print or publication rights.
     Retain only counts and a digest, never a duplicate of personal text.
     """
-    from .events import effective_sentence_events, validate_event
+    from .events import effective_sentence_events
     from .review_history import history_page
     from .views import quick_capture_projection_binding
 
     events = []
     for path in sorted((state / "events" / day).glob("*.json")):
-        event = load_json(path)
-        validate_event(event)
+        event = _read_capture(state, path)
         if event["event_id"] != path.stem or parse_iso_date(event["occurred_at"]) != day:
             raise ValidationError("daily capture identity or date changed")
         events.append(event)
@@ -415,20 +438,25 @@ def article_groups(repo, state, day, *, candidates=False):
     return scope, groups
 
 
-def _quote(messages, ref, sentence, *, writing=False, bound_sentence=False):
+def _quote(messages, ref, sentence, *, writing=False, bound_sentence=False, followup=False):
+    from .archive import _protected_message_content
+
     pos = ref.get("message")
     if type(pos) is not int or not 0 <= pos < len(messages):
         raise ValidationError("feedback quote has no exact message")
     msg = messages[pos]
-    quote = public_text(ref.get("quote"), maximum=8000 if writing else 650)
+    quote = public_text(ref.get("quote"), maximum=8000 if writing or followup else 650)
     body = msg.get("content", "")
     if msg.get("role") != "user" or not isinstance(body, str):
         raise ValidationError("feedback observation must cite the learner")
+    if _protected_message_content(msg):
+        raise ValidationError("a protected turn cannot become a public observation")
     if not writing and not bound_sentence and sentence and sentence.casefold() not in body.casefold():
         prompt = ref.get("prompt_message")
         if (
             type(prompt) is not int
             or not 0 <= prompt < pos
+            or _protected_message_content(messages[prompt])
             or sentence.casefold() not in str(messages[prompt].get("content", "")).casefold()
         ):
             raise ValidationError("bind the exact source prompt or a frozen single-sentence unit")
@@ -558,27 +586,55 @@ def _glosses(conn, sentence, supplied=None):
     return [glosses[i] for i in sorted(glosses)]
 
 
+class _UnreadableOriginal(ValidationError):
+    """A source verification failure cannot be fixed by editing the author draft."""
+
+
 def _check_semantics(repo, state, group, entry, conn, roots, *, restoring=False):
     if not isinstance(entry, dict):
         raise ValidationError("each feedback group must be an object")
     parts = group["packages"]
     by_pid = {p["package_id"]: p for p in parts}
 
-    def original(ref):
+    def require_public_source(source):
+        from .current_unit import capture_identity_issue
+
+        if (source.get("source_kind") not in {"article", "user_provided"}
+                or source.get("answer_exposure") != "answer_free"
+                or source.get("question_id") is not None or capture_identity_issue(source)):
+            raise ValidationError("a public reading card requires answer-free evidence")
+
+    def original(ref, *, reading=False):
+        if not isinstance(ref, dict):
+            raise ValidationError("evidence must identify a learning package")
         p = by_pid.get(ref.get("package_id"))
         if not p:
             raise ValidationError("source from a different learning unit")
+        if reading:
+            require_public_source(p)
         if p.get("withdrawn_episodes"):
             raise ValidationError("personal evidence for this package needs renewed scope review")
         pid = p["package_id"]
         if pid not in roots:
-            root = package_root(repo, state, pid, p["sha256"])
-            roots[pid] = (
-                load_json(root / "conversation.json")["messages"],
-                load_json(root / "source.json")["identity"],
-            )
+            from .archive import _protected_message_sequences
+            try:
+                root = package_root(repo, state, pid, p["sha256"])
+                messages = load_json(root / "conversation.json")["messages"]
+                attachments = load_json(root / "manifest.json").get("attachments", [])
+                origin = load_json(root / "source.json")["identity"]
+            except _READ_ERRORS as exc:
+                raise _UnreadableOriginal("missing or mismatched feedback original") from exc
+            withheld = _protected_message_sequences(messages, attachments)
+            messages = [dict(m, content="") if m.get("sequence") in withheld else m for m in messages]
+            roots[pid] = (messages, origin)
+        if reading:
+            require_public_source(roots[pid][1])
         return roots[pid]
 
+    for field in ("cards", "terms", "patterns", "writing"):
+        rows = entry.get(field, [])
+        if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+            raise ValidationError("each feedback collection must list objects")
     title = public_text(entry.get("title"), maximum=90)
     mode = entry.get("mode")
     if mode not in {"reading", "writing", "language", "protected"}:
@@ -607,7 +663,7 @@ def _check_semantics(repo, state, group, entry, conn, roots, *, restoring=False)
                 or p["answer_exposure"] != "answer_free"
             ):
                 continue
-            _, src = original(p)
+            _, src = original(p, reading=True)
             if not src.get("question_id"):
                 source_units[p["unit_id"]] = public_text(src["source_sentence"], maximum=18000)
     cards = entry.get("cards", [])
@@ -616,6 +672,9 @@ def _check_semantics(repo, state, group, entry, conn, roots, *, restoring=False)
             raise ValidationError("writing feedback requires a real draft")
         for item in entry["writing"]:
             msgs, src = original(item)
+            if any(row.get("question_id") is not None or row.get("source_kind") in {"question", "option"}
+                   for row in (src, by_pid[item["package_id"]])):
+                raise ValidationError("a reading question cannot become a writing draft")
             # A protected writing critique can yield a short author-reviewed draft span only.
             identity = " ".join(
                 str(src.get(k, "")) for k in ("unit_id", "source_id", "reference_id", "title")
@@ -692,12 +751,14 @@ def _check_semantics(repo, state, group, entry, conn, roots, *, restoring=False)
             row["focus"] = spans
         if card.get("observation"):
             ref = card["observation"]
-            msgs, origin = original(ref)
+            msgs, origin = original(ref, reading=True)
             later = None
             if ref.get("followup"):
                 followup = ref["followup"]
                 if (
-                    followup.get("package_id") != ref.get("package_id")
+                    not isinstance(followup, dict)
+                    or type(ref.get("message")) is not int
+                    or followup.get("package_id") != ref.get("package_id")
                     or type(followup.get("message")) is not int
                     or followup["message"] <= ref["message"]
                 ):
@@ -707,7 +768,7 @@ def _check_semantics(repo, state, group, entry, conn, roots, *, restoring=False)
                     raise ValidationError(
                         "unsupported follow-up evidence; use native history for independent transfer"
                     )
-                later = f"{status} · " + _quote(msgs, followup, sentence, writing=True)
+                later = f"{status} · " + _quote(msgs, followup, sentence, bound_sentence=True, followup=True)
             exact = origin.get("source_sentence", "").strip() == sentence and not origin.get(
                 "question_id"
             )
@@ -740,9 +801,10 @@ def _check_semantics(repo, state, group, entry, conn, roots, *, restoring=False)
             matches = [card["observation"] for card in result["cards"]
                        if card["unit"] == unit and card.get("observation")
                        and quote in card["observation"]["quote"]]
-            if len(matches) != 1:
+            if len(matches) != 1 or matches[0]["quote"].count(quote) != 1:
                 raise ValidationError("term comparison must cite one verified translation of its own sentence")
             row["user_translation"] = quote
+            row["comparison_context"] = matches[0]["quote"]
         if " " in item:
             row["parts"] = _glosses(conn, form, term.get("parts"))
             if "parts" in term and not term["parts"]:
@@ -829,6 +891,8 @@ def checked_reference(conn, item, form):
 
 
 def check_example(conn, e, item=None):
+    if not isinstance(e, dict):
+        raise ValidationError("each exam example requires a source object")
     loc = public_text(e.get("locator"), maximum=250)
     quote = public_text(e.get("quote"))
     row = conn.execute(
@@ -856,12 +920,9 @@ def reference_basis(repo):
                           file_sha256(Path(__file__)), file_sha256(Path(__file__).with_name("evening_render.py"))])
 
 
-def _publish(repo, state, day, document, scope, groups, *, restoring=False):
-    from .evening_render import render
-
-    destination = repo / "review/personalized" / day
+def _compile_feedback(repo, state, day, document, scope, groups, *, restoring=False):
     if (
-        not groups
+        not groups or not isinstance(document, dict)
         or document.get("schema_version") != SCHEMA
         or document.get("study_date") != day
         or document.get("scope_sha256") != scope["scope_sha256"]
@@ -878,19 +939,11 @@ def _publish(repo, state, day, document, scope, groups, *, restoring=False):
     with closing(connect(repo / LEXICON_DB)) as conn:
         content = [_check_semantics(repo, state, groups[v["id"]], v, conn, roots, restoring=restoring)
                    for v in entries]
-    plan = _review_plan(document.get("review_plan"))
-    day_state = state / "evening-feedback" / day
-    path = destination / "index.html"
-    stage = day_state / "author.json"
-    # A validated draft survives a renderer/interrupted-write failure. No writer is replayed.
-    atomic_write_json(stage, document)
-    page = render(day, content, {**scope, "review_plan": plan,
-                                 "history_available": (repo / "review/personalized/history/index.html").is_file()})
-    if (collect_day(repo, state, day)["scope_sha256"] != scope["scope_sha256"]
-            or _day_card_readback(repo, state, day) != scope["card_readback"]):
-        raise ValidationError("day scope changed during rendering")
-    atomic_write_bytes(path, page.encode())
-    result = dict(
+    return content, _review_plan(document.get("review_plan"))
+
+
+def _delivery_receipt(repo, day, document, scope, content, path, digest):
+    return dict(
         status="READY",
         study_date=day,
         scope_sha256=scope["scope_sha256"],
@@ -900,7 +953,7 @@ def _publish(repo, state, day, document, scope, groups, *, restoring=False):
         completed_packages=len(scope["packages"]),
         pending=scope["pending"],
         page=str(path),
-        page_sha256=text_sha256(page),
+        page_sha256=digest,
         author_sha256=object_sha256(document),
         reference_basis=reference_basis(repo),
         brief=[
@@ -915,6 +968,31 @@ def _publish(repo, state, day, document, scope, groups, *, restoring=False):
         ],
         formal_write_count=0,
     )
+
+
+def _render_feedback(repo, day, scope, compiled):
+    from .evening_render import render
+
+    content, plan = compiled
+    return render(day, content, {**scope, "review_plan": plan,
+                                 "history_available": (repo / "review/personalized/history/index.html").is_file()})
+
+
+def _verify_current_day(repo, state, day, scope):
+    if (collect_day(repo, state, day)["scope_sha256"] != scope["scope_sha256"]
+            or _day_card_readback(repo, state, day) != scope["card_readback"]):
+        raise ValidationError("day scope changed during rendering")
+
+
+def _publish(repo, state, day, document, scope, compiled, *, rendered=None):
+    day_state = state / "evening-feedback" / day
+    path = repo / "review/personalized" / day / "index.html"
+    # A validated draft survives a renderer/interrupted-write failure. No writer is replayed.
+    atomic_write_json(day_state / "author.json", document)
+    page = _render_feedback(repo, day, scope, compiled) if rendered is None else rendered
+    _verify_current_day(repo, state, day, scope)
+    atomic_write_bytes(path, page.encode())
+    result = _delivery_receipt(repo, day, document, scope, compiled[0], path, text_sha256(page))
     atomic_write_json(day_state / "current.json", result)
     return result
 
@@ -923,7 +1001,8 @@ def publish_day(repo, state, day, document):
     valid_date(day)
     with exclusive_lock(state / "locks" / f"evening-{day}.lock"):
         scope, groups = article_groups(repo, state, day)
-        return with_paper_entry(_publish(repo, state, day, document, scope, groups))
+        compiled = _compile_feedback(repo, state, day, document, scope, groups)
+        return with_paper_entry(_publish(repo, state, day, document, scope, compiled))
 
 
 def with_paper_entry(result):
@@ -954,39 +1033,47 @@ def _resume_day(repo, state, day):
             return {**base, "status": "NO_COMPLETED_UNITS"}
         day_state = state / "evening-feedback" / day
         author_path, receipt_path = day_state / "author.json", day_state / "current.json"
-        draft = load_json(author_path) if author_path.is_file() else {}
+        required = {
+            **base,
+            "status": "AUTHORING_REQUIRED",
+            "next_action": "prepare-evening-feedback",
+            "groups": list(groups),
+            "prior_draft": str(author_path) if author_path.is_file() else None,
+        }
+        try:
+            draft = load_json(author_path) if author_path.is_file() else {}
+        except ValueError:
+            return {**required, "reason": "invalid_author_document"}
         if draft.get("scope_sha256") != scope["scope_sha256"]:
-            return {
-                **base,
-                "status": "AUTHORING_REQUIRED",
-                "next_action": "prepare-evening-feedback",
-                "groups": list(groups),
-                "prior_draft": str(author_path) if draft else None,
-            }
-        receipt = load_json(receipt_path) if receipt_path.is_file() else {}
-        page = repo / "review/personalized" / day / "index.html"
-        if (
-            receipt.get("status") == "READY"
-            and receipt.get("study_date") == day
-            and receipt.get("writer_receipts") == scope["receipts"]
-            and receipt.get("card_readback") == scope["card_readback"]
-            and type(receipt.get("groups")) is int and receipt["groups"] == len(groups)
-            and type(receipt.get("completed_packages")) is int
-            and receipt["completed_packages"] == len(scope["packages"])
-            and receipt.get("scope_sha256") == scope["scope_sha256"]
-            and receipt.get("author_sha256") == object_sha256(draft)
-            and receipt.get("reference_basis") == reference_basis(repo)
-            and receipt.get("page") == str(page)
-            and page.is_file()
-            and file_sha256(page) == receipt.get("page_sha256")
-        ):
-            return with_paper_entry({**receipt, **base})
+            return required
+        try:
+            receipt = load_json(receipt_path) if receipt_path.is_file() else {}
+        except ValueError:
+            receipt = {}
         # Older, already published v1 cards did not carry phrase component
         # meanings. Only the exact recorded draft qualifies for that fallback.
         restoring = (receipt.get("status") == "READY" and receipt.get("study_date") == day
                      and receipt.get("scope_sha256") == scope["scope_sha256"]
                      and receipt.get("author_sha256") == object_sha256(draft))
-        return with_paper_entry(_publish(repo, state, day, draft, scope, groups, restoring=restoring))
+        try:
+            compiled = _compile_feedback(repo, state, day, draft, scope, groups, restoring=restoring)
+        except _UnreadableOriginal:
+            raise
+        except (ValidationError, TypeError, KeyError):
+            return {**required, "reason": "review_author_content"}
+        page = repo / "review/personalized" / day / "index.html"
+        rendered = None
+        if restoring and page.is_file():
+            # Rebuild the public summary from the checked author document.
+            # Never echo unverified receipt fields. Pending reasons are live.
+            rendered = _render_feedback(repo, day, scope, compiled)
+            expected = _delivery_receipt(repo, day, draft, scope, compiled[0], page, text_sha256(rendered))
+            cached = {k: receipt.get(k) for k in expected}
+            cached["pending"] = scope["pending"]
+            if object_sha256(cached) == object_sha256(expected) and file_sha256(page) == expected["page_sha256"]:
+                _verify_current_day(repo, state, day, scope)
+                return with_paper_entry(expected)
+        return with_paper_entry(_publish(repo, state, day, draft, scope, compiled, rendered=rendered))
 
 
 _READ_ERRORS = (OSError, ValueError, KeyError, TypeError, sqlite3.Error, PipelineError)

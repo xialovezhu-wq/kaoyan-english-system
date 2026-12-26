@@ -13,7 +13,7 @@ from english_pipeline import evening_feedback as feedback, evening_render, exam_
 from english_pipeline.errors import ValidationError
 from english_pipeline.memory_store import build_memory_projection
 from english_pipeline.packages import create_conversation_package
-from english_pipeline.util import atomic_write_json, object_sha256, sentence_sha256
+from english_pipeline.util import atomic_write_json, file_sha256, load_json, object_sha256, sentence_sha256
 from tests.english_pipeline.test_memory_store import MemoryFixture
 
 DAY = "2026-09-01"
@@ -43,6 +43,91 @@ def write_event(state, n, supersedes=None):
 
 
 class FeedbackReadbackTests(MemoryFixture):
+    def published_day(self):
+        from tests.english_pipeline import test_evening_coverage as coverage
+
+        case = coverage.EveningCoverageTests()
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        document = case.prepare()
+        ready = feedback.publish_day(case.repo, case.state, coverage.DAY, document)
+        return case, document, ready
+
+    def test_incompatible_author_draft_returns_to_authoring_without_replacing_files(self):
+        case, document, ready = self.published_day()
+        author, current = case.day_state / "author.json", case.day_state / "current.json"
+        page = Path(ready["page"])
+        existing = page.read_bytes()
+        for card in [None, dict(unit="S01", zh="见解析"), dict(unit="S01", zh="纸船漂浮。",
+                     nodes=[dict(en="float", zh="drift", role="verb", relation="predicate")])]:
+            with self.subTest(card=card):
+                draft = deepcopy(document)
+                draft["groups"][0]["cards"] = [card]
+                atomic_write_json(author, draft)
+                atomic_write_json(current, dict(ready, author_sha256=object_sha256(draft), reference_basis="old"))
+                prior = (author.read_bytes(), current.read_bytes())
+                result = case.resume("AUTHORING_REQUIRED")
+                self.assertEqual(result["next_action"], "prepare-evening-feedback")
+                self.assertEqual(result["prior_draft"], str(author))
+                self.assertEqual((author.read_bytes(), current.read_bytes(), page.read_bytes()), (*prior, existing))
+
+    def test_cached_brief_is_bound_to_current_checked_content(self):
+        case, _, ready = self.published_day()
+        current = case.day_state / "current.json"
+        for i, field, value in [(0, "title", "Q31: D"), (1, "first_action", "PROTECTED-LEAK")]:
+            with self.subTest(field=field):
+                bad = deepcopy(ready)
+                bad["brief"][i][field] = value
+                bad["unreviewed_text"] = "PROTECTED-LEAK"
+                atomic_write_json(current, bad)
+                self.assertEqual(case.resume("READY"), ready)
+                self.assertEqual(load_json(current)["brief"], ready["brief"])
+
+    def test_stale_page_and_matching_receipt_cannot_replace_the_checked_render(self):
+        case, _, ready = self.published_day()
+        page = Path(ready["page"])
+        original = page.read_bytes()
+        page.write_bytes(original.replace(b"Paper boats float.", b"Other text."))
+        atomic_write_json(case.day_state / "current.json", dict(ready, page_sha256=file_sha256(page)))
+        self.assertEqual(case.resume("READY"), ready)
+        self.assertEqual(page.read_bytes(), original)
+
+    def test_readback_accepts_only_the_bound_legacy_capture_receipt_for_that_day(self):
+        from english_pipeline.events import load_events
+        from english_pipeline.migrations import write_migration_receipt
+        from english_pipeline.views import quick_capture_projection_binding
+
+        eid = write_event(self.state, 1)
+        path = self.state / "events" / DAY / (eid + ".json")
+        legacy = load_json(path)
+        legacy["candidates"] = [dict(item="birds", candidate_type="单词", meaning="鸟", decision="长期库候选")]
+        atomic_write_json(path, legacy)
+        original = path.read_bytes()
+        store = self.state / "migrations/event-v2"
+        self.assertEqual(feedback.resume_day(self.repo, self.state, DAY)["status"], "FEEDBACK_PENDING")
+        self.assertFalse(store.exists())
+        receipt_path, receipt = write_migration_receipt(path, store)
+        seal = receipt_path.read_bytes()
+        expected, = load_events(self.state)
+        self.assertEqual(expected["candidates"][0]["decision"], "long_term_candidate")
+        captures = quick_capture_projection_binding([expected], article_id=None, study_date=DAY)
+        # Neither the event nor a content-addressed receipt from a different day is a dependency.
+        atomic_write_json(self.state / "events/2026-09-02/unrelated.json", {"unrelated": True})
+        atomic_write_json(store / "EN-MIG-000000000000000000000000.json", {"unrelated": True})
+        current = feedback.resume_day(self.repo, self.state, DAY)
+        self.assertEqual(current["status"], "NO_COMPLETED_UNITS")
+        self.assertEqual(current["card_readback"]["captures"], 1)
+        self.assertEqual(current["card_readback"]["sha256"], object_sha256([captures, [], 0]))
+        self.assertEqual(current, feedback.after_formal(
+            self.repo, self.state, {"authorization": {"study_date": DAY}}, {"status": "VERIFIED_CURRENT"}))
+        self.assertEqual((path.read_bytes(), receipt_path.read_bytes()), (original, seal))
+        for changes in (dict(source_event_id=eid + "-other"), dict(effective_event_sha256="0" * 64),
+                        dict(migration_id="EN-MIG-000000000000000000000000"), dict(formal_write_count=1)):
+            with self.subTest(changes=changes):
+                atomic_write_json(receipt_path, {**receipt, **changes})
+                self.assertEqual(feedback.resume_day(self.repo, self.state, DAY)["status"], "FEEDBACK_PENDING")
+        self.assertEqual(path.read_bytes(), original)
+
     def test_missing_original_does_not_hide_other_verified_identities(self):
         ids = [f"EN-PKG-20260901-{i:016X}" for i in range(5)]
         directory = self.state / "receipts/nightly" / DAY
@@ -165,14 +250,27 @@ class FeedbackReadbackTests(MemoryFixture):
         self.assertEqual(ready["scope_sha256"], scope["scope_sha256"])
         self.assertIn("30 分钟复盘", Path(ready["page"]).read_text(encoding="utf-8"))
         self.assertEqual(ready, feedback.resume_day(self.repo, self.state, DAY))
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute("UPDATE entries SET data=? WHERE item='flock'", (json.dumps(dict(translations=["一群飞鸟"])),))
+        history = self.repo / "review/personalized/history/index.html"
+        history.parent.mkdir()
+        history.write_text("Synthetic history", encoding="utf-8")
+        with patch.object(evening_render, "render", wraps=render) as renderer:
+            refreshed = feedback.resume_day(self.repo, self.state, DAY)
+            self.assertEqual(renderer.call_count, 1)
+        self.assertNotEqual(ready["page_sha256"], refreshed["page_sha256"])
+        page = Path(refreshed["page"]).read_text(encoding="utf-8")
+        self.assertIn("词典义 · 一群飞鸟", page)
+        self.assertIn('../history/index.html', page)
         write_event(self.state, 10)
         self.assertEqual(feedback.resume_day(self.repo, self.state, DAY)["card_readback"]["captures"], 2)
 
 
 def fixture():
-    group = dict(id="g", packages=[dict(package_id="p", sentence_id="S01", unit_id="S01")],
+    identity = dict(source_kind="article", answer_exposure="answer_free")
+    group = dict(id="g", packages=[dict(package_id="p", sentence_id="S01", unit_id="S01", **identity)],
                  units={"S01": SOURCE}, prepared_article=True)
-    roots = {"p": ([dict(role="user", content="稀有的鸟被脱下。")], dict(source_sentence=SOURCE))}
+    roots = {"p": ([dict(role="user", content="稀有的鸟被脱下。")], dict(source_sentence=SOURCE, **identity))}
     nodes = [dict(id="outer", en="that pilots who fly here admire", zh="飞行员欣赏的", role="定语从句",
                   relation="修饰 birds"),
              dict(id="inner", parent="outer", en="who fly here", zh="飞到此地的", role="定语从句",
@@ -243,7 +341,7 @@ class FeedbackSemanticsTests(unittest.TestCase):
     def test_exact_translation_and_phrase_parts_bind_one_source(self):
         term = self.entry["terms"][1]
         page = evening_render.render(DAY, [self.checked()], dict(pending={}))
-        self.assertIn("我的原译「脱下」 → 此处「起飞」", page)
+        self.assertIn("原话摘录「稀有的鸟被<mark>脱下</mark>。」 · 本句义「起飞」", page)
         self.assertIn("组内义 · 离开地面", page)
         for fields in [dict(user_translation="虚构"), dict(parts=[]), dict(parts=term["parts"][:1]),
                        dict(parts=[dict(form="here", meaning="此地")])]:
@@ -253,6 +351,59 @@ class FeedbackSemanticsTests(unittest.TestCase):
         term["unit"] = "S02"
         with self.assertRaisesRegex(ValidationError, "verified translation"):
             self.checked()
+
+    def test_mixed_article_cannot_publish_protected_personal_evidence(self):
+        secret = "这句话含有仅限本题使用的内容。"
+        private = dict(question_id="Q31", unit_id="Q31", answer_exposure="protected", source_kind="question")
+        public = dict(unit_id="S01", answer_exposure="answer_free", source_kind="article")
+        self.entry["cards"][0]["observation"].update(
+            package_id="q", message=1, prompt_message=0, quote=secret)
+        self.entry["terms"][1]["user_translation"] = "仅限本题"
+        for frozen, source in [(private, private), (private, public), (public, private),
+                               (public, dict(public, unit_id="Q31-A"))]:
+            self.group["packages"] = self.group["packages"][:1] + [dict(package_id="q", **frozen)]
+            self.roots["q"] = ([dict(role="assistant", content=SOURCE), dict(role="user", content=secret)],
+                               dict(source, source_sentence="Different question."))
+            with self.subTest(frozen=frozen, source=source), self.assertRaises(ValidationError):
+                self.checked()
+        self.roots["q"] = ([dict(role="assistant", content=SOURCE),
+                            dict(role="user", content=secret, metadata={"protected": True})],
+                           dict(public, source_sentence=SOURCE))
+        with self.assertRaises(ValidationError):
+            self.checked()
+
+    def test_later_reply_and_negation_keep_their_full_quoted_context(self):
+        reply = "不是“脱下”，这里是起飞。"
+        self.roots["p"][0].extend([dict(role="assistant", content="What is the subject?"),
+                                   dict(role="user", content=reply)])
+        self.entry["cards"][0]["observation"].update(message=2, quote=reply)
+        page = evening_render.render(DAY, [self.checked()], dict(pending={}))
+        self.assertIn("不是“<mark>脱下</mark>”，这里是起飞。", page)
+        self.assertNotIn("首译", page)
+        self.assertNotIn("我的原译", page)
+
+    def test_writing_title_cannot_override_question_or_protected_message_identity(self):
+        draft = "A synthetic draft about bird migration."
+        group = dict(id="writing", units={}, prepared_article=False)
+        entry = dict(mode="writing", title="Draft", writing=[
+            dict(package_id="q", message=0, quote=draft, stage="原稿", feedback="请明确主语。")])
+        question = dict(unit_id="Q31", question_id="Q31", source_kind="question",
+                        answer_exposure="protected", title="Article on writing technology")
+        task = dict(task_id="essay-unit")
+        essay = dict(unit_id=task["task_id"], source_hash=object_sha256(task),
+                     source_id="WRUNIT-" + object_sha256(task)[:32], source_kind="explanation",
+                     answer_exposure="protected", writing_session=dict(schema="english-writing-session/2", task=task))
+        for frozen, source, protected in [(question, question, False), (question, essay, False),
+                                           (essay, question, False), (essay, essay, True), (essay, essay, False)]:
+            with self.subTest(frozen=frozen["unit_id"], source=source["unit_id"], protected=protected):
+                group["packages"] = [dict(package_id="q", **frozen)]
+                roots = {"q": ([dict(role="user", content=draft, metadata={"protected": protected})], source)}
+                if frozen is essay and source is essay and not protected:
+                    accepted = checked(self.repo, self.db, group, entry, roots)
+                    self.assertEqual(accepted["writing"][0]["quote"], draft)
+                else:
+                    with self.assertRaises(ValidationError):
+                        checked(self.repo, self.db, group, entry, roots)
 
     def test_glosses_bind_occurrences_and_do_not_cross_examples(self):
         phrase = next(row for row in self.checked()["terms"] if row["item"] == "take off")

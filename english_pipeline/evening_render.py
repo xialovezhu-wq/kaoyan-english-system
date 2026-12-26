@@ -186,7 +186,7 @@ def card(row, anchor):
         parts.append('<p class="reading-cue">' + h(row["action"]) + '</p>')
     obs = row.get("observation")
     if obs:
-        parts.append('<details data-observation><summary>对照我的首译</summary><blockquote>' + h(obs["quote"]) + '</blockquote>')
+        parts.append('<details data-observation><summary>对照我的原话</summary><blockquote>' + h(obs["quote"]) + '</blockquote>')
         if obs["feedback"] not in (row["action"],row["zh"],obs["quote"]):
             parts.append('<p>' + h(obs["feedback"]) + '</p>')
         if obs.get("later"):
@@ -209,8 +209,9 @@ def term(row, source_anchor):
         + h(row.get("form", row["item"])) + '</span> · ' + h(row["collocation"]) + '</p>',
     ]
     if row.get("user_translation"):
-        parts.append('<p class="callout" data-comparison>我的原译「' + h(row["user_translation"])
-                     + '」 → 此处「' + h(row["meaning"]) + '」</p>')
+        before, span, after = row["comparison_context"].partition(row["user_translation"])
+        parts.append('<p class="callout" data-comparison>原话摘录「' + h(before)
+                     + '<mark>' + h(span) + '</mark>' + h(after) + '」 · 本句义「' + h(row["meaning"]) + '」</p>')
     if row.get("parts"):
         parts.append('<ul data-phrase-parts>' + ''.join(
             '<li><span lang="en">' + h(p["form"]) + '</span> · '
