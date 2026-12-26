@@ -234,7 +234,7 @@ def _source(repo: Path, state: Path, record: dict[str, Any], checked: dict) -> t
     if identity["source_kind"] == "article":
         key = ("prepared", sid)
         if key not in checked:
-            prepared = read_unit(repo / DEFAULT_OUTPUT, source_id=sid)
+            prepared = read_unit(repo / DEFAULT_OUTPUT, repo_root=repo, source_id=sid)
             canonical = (repo / prepared["canonical_path"]).resolve(strict=True)
             if not canonical.is_relative_to(repo):
                 raise ValidationError("canonical practice source escapes the English repository")

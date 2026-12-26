@@ -4,13 +4,16 @@ from __future__ import annotations
 import io
 import json
 import os
+import sqlite3
 import tempfile
 from collections import defaultdict
+from contextlib import closing
 import re
 from pathlib import Path
 from typing import Any
 
 from .errors import ValidationError
+from .exam_lexicon import LEXICON_DB, WORD, connect, key
 from .sources import build_source_catalog, resolve_article_source, plain_practice_text
 from .util import atomic_write_json, bytes_sha256, canonical_bytes, exclusive_lock, file_sha256, load_json, object_sha256, text_sha256
 
@@ -19,6 +22,15 @@ SCHEMA = "english_reading_preparation_v1"
 DEFAULT_OUTPUT = Path("intake/reading-preparation")
 _END = re.compile(r"[.!?][\"'’”)]*(?=\s+(?:[\"'‘“(]*[A-Z0-9]))")
 _INITIAL = re.compile(r"\b[A-Z]\.")
+# Keep numeric facts, dates, signs and units in their original positions. Only
+# well-formed thousands groups may lose their typographic separators.
+_GROUPED_NUMBER = re.compile(r"(?<![\d.,])\d{1,3}([, \u00a0\u2009\u202f])\d{3}(?:\1\d{3})*(?!\d)")
+# WORD deliberately excludes a letter after a digit. For source comparison,
+# attached and spaced units must both survive, including case-sensitive SI prefixes.
+_PAPER_TOKEN = re.compile(
+    r"(?<=\d)\s*(?P<suffix>[aApP]\.[mM]\.?|[A-Za-zµμ]+)|" + WORD.pattern
+    + r"|\d+(?:\.\d+)?|\.\d+|[%‰$£€¥°]|[+-](?=\s*\d)|(?<=\d)[/:](?=\d)"
+)
 _NON_ENDINGS = (
     "Mr.", "Mrs.", "Ms.", "Dr.", "Prof.", "Sr.", "Jr.", "St.", "vs.",
     "e.g.", "i.e.", "U.S.", "U.K.", "No.", "Fig.",
@@ -444,6 +456,88 @@ class UnknownReadingSource(ValidationError):
     """The available preparation index has no such ID or alias."""
 
 
+def _check_2025_reading(repo, record):
+    """Bind just this English I text to its original and its Part A lexicon rows."""
+    ref = record.get("reference_id") or ""
+    match = re.fullmatch(r"EXAM-READING-2025-T([1-4])", ref)
+    canonical = record["canonical_path"]
+    corpus = re.fullmatch(r"raw/articles/exam-reading-corpus/2025/text-([1-4])\.json", canonical)
+    if not (corpus or ref.startswith("EXAM-READING-2025-")):
+        return
+    if (not match or repo is None
+            or (canonical.startswith("raw/articles/exam-reading-corpus/") and (not corpus or corpus[1] != match[1]))):
+        raise ValidationError("2025 English I requires an exact local Part A text binding")
+    number = int(match[1])
+    try:
+        original = load_json(repo / canonical) if corpus else {}
+        if corpus and (original.get("reference_id") != ref or original.get("source_id") != record["source_id"]
+                       or original.get("year", 2025) != 2025 or original.get("text_no", number) != number
+                       or original.get("visibility") != "practice_safe"):
+            raise ValidationError("2025 English I text differs from its local original")
+        # Legacy handoffs have a pinned canonical practice page and no PDF field.
+        manifest = repo / "raw/reference_sources/exam_pdf_manifest.json"
+        authorities = [s for s in load_json(manifest)["sources"]
+                       if s["year"] == 2025 and s["role"] == "exam_paper_authority"] if manifest.is_file() else []
+        extraction = original.get("truth_extraction", {})
+        mirror = isinstance(extraction, dict) and extraction.get("passage") == "registered_paper_mirror"
+        # A mirror-backed passage may also point at a supplementary booklet.
+        # Enforce every registered paper, but do not require a nonexistent PDF
+        # registration for text explicitly sourced from a verified page mirror.
+        if authorities or (original.get("truth_pdf") and not mirror):
+            if len(authorities) != 1:
+                raise ValidationError("2025 English I paper authority is missing or ambiguous")
+            paper, = authorities
+            path = repo / paper["external_path"]
+            if ((original.get("truth_pdf") and (repo / original["truth_pdf"]).resolve() != path.resolve())
+                    or file_sha256(path) != paper["sha256"]):
+                raise ValidationError("2025 English I paper differs from its registered original")
+        prefix = f"2025-I:p-section2-part-a-{number}-"
+        with closing(connect(repo / LEXICON_DB)) as db:
+            papers = db.execute("SELECT id FROM papers WHERE series='I' AND year=2025").fetchall()
+            if len(papers) != 1:
+                raise ValidationError("2025 English I paper is missing or ambiguous in the lexicon")
+            if mirror:
+                paper_id = papers[0][0]
+                raw = db.execute("SELECT source FROM papers WHERE id=?", (paper_id,)).fetchone()
+                page = json.loads(raw[0]) if raw else None
+                if (not isinstance(page, dict) or page.get("role") != "original_question_page_mirror"
+                        or (page.get("year"), page.get("series")) != (2025, "I")
+                        or not (original.get("paper_id") == page.get("paper_id") == paper_id)
+                        or original.get("module_id") != f"mod-section2-part-a-{number}"
+                        or not isinstance(page.get("path"), str)
+                        or not (original.get("mirror_sha256") == page.get("sha256")
+                                == file_sha256(repo / page["path"]))):
+                    raise ValidationError("original paper mirror does not match the selected passage")
+            rows = db.execute("""SELECT id,text FROM units WHERE paper_id=? AND kind='passage'
+                AND scope='main' AND id LIKE ?""", (papers[0][0], prefix + "%")).fetchall()
+        paragraphs = {}
+        for uid, text in rows:
+            suffix = uid.removeprefix(prefix)
+            if not re.fullmatch(r"[1-9][0-9]*", suffix) or int(suffix) in paragraphs:
+                raise ValidationError("2025 English I Part A paragraph identity is ambiguous")
+            paragraphs[int(suffix)] = text
+        # Paragraph boundaries may differ between the two transcriptions.
+        def words(parts):
+            text = _GROUPED_NUMBER.sub(lambda m: re.sub(r"\D", "", m[0]), " ".join(parts))
+            tokens = []
+            for token in _PAPER_TOKEN.finditer(text.replace("−", "-")):
+                suffix = token["suffix"]
+                if suffix is None:
+                    tokens.append(key(token[0]))
+                else:
+                    clock = suffix.replace(".", "").casefold()
+                    tokens.append(clock if clock in ("am", "pm") else suffix.replace("µ", "μ"))
+            return tokens
+
+        expected = words(p["text"] for p in record["paragraphs"])
+        if (not expected or expected != words(paragraphs[i] for i in sorted(paragraphs))
+                or expected != words(u["text"] for u in record["units"] if u["kind"] == "article")
+                or (corpus and expected != words(original["passage_paragraphs"]))):
+            raise ValidationError("2025 English I Part A text does not match the lexicon")
+    except (OSError, sqlite3.DatabaseError, TypeError, KeyError, ValueError) as exc:
+        raise ValidationError("unable to verify the local 2025 English I Part A source") from exc
+
+
 def query(output: Path, *, source_id: str, unit_id: str | None = None, paragraph_id: str | None = None,
           repo_root: Path | None = None, source_hash: str | None = None,
           record_sha256: str | None = None) -> dict[str, Any]:
@@ -511,6 +605,7 @@ def query(output: Path, *, source_id: str, unit_id: str | None = None, paragraph
                         or corpus.get("article_path") != record["source_article"]
                         or any(corpus.get(key) != record[key] for key in ("source_id", "reference_id"))):
                     raise ValidationError("reading preparation exam reference has no matching corpus source")
+    _check_2025_reading(repo_root, record)
     scope = {"schema_version": SCHEMA, "source_id": record["source_id"], "source_hash": record["source_hash"],
              "reference_id": record["reference_id"], "source_article": record["source_article"],
              "record_sha256": record["record_sha256"], "canonical_path": record["canonical_path"],

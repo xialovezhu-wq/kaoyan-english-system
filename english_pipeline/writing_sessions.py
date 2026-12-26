@@ -8,11 +8,13 @@ from pathlib import Path
 import mimetypes
 import os
 import re
+import sqlite3
 from tempfile import TemporaryDirectory
 
 from .current_unit import collect_attachments
 from .packages import create_conversation_package, unit_binding_path
 from .constants import REPO_ROOT
+from .errors import PipelineError, ValidationError
 from .util import (LOCAL_ZONE, atomic_write_json, bytes_sha256, canonical_bytes, exclusive_lock,
                    file_sha256, load_json, object_sha256, text_sha256)
 from .web_review import package_root
@@ -22,6 +24,97 @@ SCHEMA = "english-writing-session/2"
 STAGES = {"first_draft","question","feedback","revision","transfer","switch","end","resume","reference","acknowledgment","preference","adoption"}
 LEARNER_STAGES = {"first_draft","question","revision","transfer","acknowledgment","preference","adoption"}
 SOURCE = "WRUNIT-"
+
+def essay_pair_path(repo, day, tasks):
+    from .writing_practice_evidence import runtime_for
+    dated = sorted((item["part"],item["year"]) for item in tasks)
+    valid([part for part,_ in dated]==["A","B"] and all(type(year) is int for _,year in dated),
+          "整篇任务须分别指定大、小作文卷年")
+    return runtime_for(repo)/"writing/essay-pairs"/(object_sha256([day,dated])+".json")
+
+
+class EssayEvidenceUnavailable(ValidationError):
+    """A scheduling read could not establish the original prompt and learner draft."""
+
+
+def _checked_essay_pair(repo, day, tasks, pair):
+    from .evening_feedback import writing_prompt
+    from .personal_summary import _ACK
+    from .util import learner_quote_at
+    from .writing_sources import read_source, uuid
+
+    opened, submissions = pair.get("opened"), pair.get("submissions")
+    valid(isinstance(opened, dict) and isinstance(submissions, dict)
+          and submissions.keys() <= opened.keys() <= {"A", "B"}, "invalid essay pair record")
+    if not submissions:
+        return {}
+    # Only the current local conversation may supply a learner original. A
+    # receipt must never select an arbitrary conversation or a remote source.
+    thread = uuid(os.environ.get("CODEX_THREAD_ID"))
+    transcript = read_source(thread)
+    valid(transcript.native == thread and not transcript.gaps, "unverified native writing conversation")
+    messages = row_by_id(transcript)
+    book = read_book(directory(repo / "intake", transcript), transcript)
+    scope = scope_rows(book, transcript)
+    years = {task["part"]: task["year"] for task in tasks}
+    for part, ref in submissions.items():
+        prompt = writing_prompt(repo, years[part], part, "I")
+        if prompt.get("image"):
+            prompt = {**prompt, "image_sha256":file_sha256(Path(prompt["image"]))}
+        original = opened[part]
+        valid(isinstance(original, dict) and isinstance(ref, dict)
+              and original.get("question_id") == ref.get("question_id") == prompt["question_id"]
+              and original.get("prompt_sha256") == ref.get("prompt_sha256") == object_sha256(prompt)
+              and isinstance(ref.get("at"), str) and original.get("at") == ref["at"]
+              and ref.get("session") == transcript.session
+              and ref.get("complete") is True and ref.get("hint_dependence") == "none"
+              and ref.get("receipt_sha256") == object_sha256([day, part, {k:v for k,v in ref.items() if k != "receipt_sha256"}]),
+              "first draft and scheduled original do not match")
+        row = messages.get(ref.get("message_id"))
+        opened_at = datetime.fromisoformat(ref["at"].replace("Z", "+00:00"))
+        valid(row and row["role"] == "user" and digest_message(row) == ref.get("original_sha256")
+              and not row["content"].lstrip().startswith(META) and not CLOSE.fullmatch(row["content"])
+              and opened_at.tzinfo and datetime.fromisoformat(row["created_at"].replace("Z", "+00:00")) >= opened_at,
+              "unverified learner message")
+        # A self-consistent pair receipt does not establish why a learner sent
+        # a message. Require the course writer's own question and stage binding.
+        mid = row["message_id"]
+        mark, unit = book["annotations"].get(mid), scope.get(mid)
+        valid(isinstance(mark, dict) and mark.get("stage") == "first_draft" and mark.get("role") == "user"
+              and mark.get("original_sha256") == ref["original_sha256"] and unit
+              and object_sha256(unit["task"]) == unit["sha256"], "unverified first-draft annotation")
+        task = unit["task"]
+        origin = task.get("origin")
+        question = origin.get("question_id") if isinstance(origin, dict) else None
+        valid((question or task["task_id"]) == prompt["question_id"], "draft belongs to another question")
+        offset, length = ref.get("offset"), ref.get("length")
+        # The stage annotation covers one whole message. A selected excerpt
+        # or an attachment needs its own binding before we can count it.
+        valid(type(offset) is int and offset == 0 and type(length) is int and length > 0
+              and length == len(row["content"]), "unverified draft span")
+        quote = row["content"][offset:offset + length]
+        valid(quote.strip() and not _ACK.fullmatch(quote.strip().rstrip("。.!！"))
+              and learner_quote_at(row, prompt.get("directions", ""), quote, offset)
+              and text_sha256(quote) == ref.get("draft_sha256"), "unverified draft text")
+    if len(submissions) == 2:
+        a, b = submissions["A"], submissions["B"]
+        valid(a["draft_sha256"] != b["draft_sha256"]
+              and (a["original_sha256"] != b["original_sha256"]
+                   or a["offset"] + a["length"] <= b["offset"] or b["offset"] + b["length"] <= a["offset"]),
+              "the same draft cannot complete both essay parts")
+    return submissions
+
+
+def essay_submissions(repo, day, tasks):
+    """Return verified first-draft references for scheduling only. Never release feedback."""
+    path = essay_pair_path(repo, day, tasks)
+    if not path.is_file():
+        return {}
+    try:
+        return _checked_essay_pair(repo, day, tasks, load_json(path))
+    except (OSError, ValueError, TypeError, KeyError, sqlite3.Error, PipelineError) as exc:
+        raise EssayEvidenceUnavailable("The original essay prompt or submission could not be verified.") from exc
+
 
 def directory(state, transcript):
     return state/"writing-sessions"/object_sha256(transcript.key)

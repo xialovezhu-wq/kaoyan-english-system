@@ -193,6 +193,8 @@ def run(args):
                 saved.get("micro",{}).get("task",{}).get("mode")=="open" or (saved.get("practice") or {}).get("phase")=="transfer")
             if (repo/PLAN).is_file() or not (open_task or resume_guided):
                 plan=current_plan(repo)
+                if plan.get("essay_status") == "unverified":
+                    return plan
                 paper_day=bool(plan.get("practice_parts") and (plan.get("essay_start_rule")=="fixed_date"
                                or (plan.get("essay_start_rule")=="after_course" and not plan.get("study_course"))))
                 if plan.get("essay_start_rule")=="after_course" and plan.get("study_course"):
@@ -208,11 +210,19 @@ def run(args):
     follow_course = bool(plan and plan["status"]=="planned" and (
         plan["writing"]["mode"]=="course" or (
             plan.get("essay_start_rule")=="after_course" and plan["study_course"])))
+    assignment=None
+    if plan and plan["status"]=="planned" and not follow_course:
+        from english_pipeline.writing_plan import due_essay_progress
+        from english_pipeline.writing_sessions import EssayEvidenceUnavailable
+        try:
+            assignment=due_essay_progress(repo,plan)
+        except EssayEvidenceUnavailable:
+            return dict(status="pending", date=plan["date"], essay_status="unverified", formal_write_count=0)
     if native_lesson:
         from english_pipeline.writing_workflow import active_context
         current = saved if args.action in {"start-today","resume"} else (
             ws.current(root,key) if (ws.folder(root,key)/"current.json").is_file() else {})
-        protected = (paper_day or (current.get("micro") or {}).get("task",{}).get("mode")=="open"
+        protected = (assignment is not None or paper_day or (current.get("micro") or {}).get("task",{}).get("mode")=="open"
                      or (current.get("practice") or {}).get("phase")=="transfer")
         coaching["lesson_context"]=active_context(repo,repo/"intake",phase="open_assessment" if protected else "before_attempt",
             sentence_practice=plan is None or follow_course)
@@ -224,14 +234,25 @@ def run(args):
     if args.action=="start-today":
         if plan["status"]!="planned":return {**coaching,**plan}
         if not follow_course:
-            writing=plan["writing"]
-            tasks=writing.get("tasks") or [{"part":part,"year":writing["year"]} for part in ("B","A")]
-            first=args.part or "B"
+            day,writing,pending,essay_status=assignment
+            if writing["mode"]=="complete":
+                # The last overdue pair may have been turned in between planning and opening.
+                return {**coaching,"status":"post_course_complete","date":plan["date"],
+                        "essay_status":essay_status,"practice_parts":[],"formal_write_count":0}
+            from english_pipeline.writing_plan import essay_parts
+            tasks=essay_parts(writing)
+            missing=[t["part"] for t in pending]
+            coaching["assessment"]={"date":day,"missing_parts":missing,"feedback_allowed":False}
+            coaching.update(date=plan["date"],writing_date=day,essay_status=essay_status)
+            requested=getattr(args,"part",None)
+            if not missing and not requested:
+                return {**coaching,"status":"drafts_submitted","writing":writing,"formal_write_count":0}
+            first=requested or missing[0]
             if native_lesson:
                 from english_pipeline.evening_feedback import writing_prompt
                 task=next(t for t in tasks if t["part"]==first)
                 coaching["current_prompt"]=writing_prompt(repo,task["year"],first,"I")
-                if plan.get("essay_start_rule")=="after_course" and not plan["practice_starts"]:
+                if missing and plan.get("essay_start_rule")=="after_course" and not plan["practice_starts"]:
                     from english_pipeline.writing_plan import record_essay_open
                     record_essay_open(repo, plan["date"])
             if plan.get("large_essay_themes"):

@@ -7,7 +7,11 @@ from uuid import uuid4
 from .answer_safety import contains_answer_signal
 from .article_source import offered_article
 from .errors import ValidationError
-from .question_scope import feedback_withheld, language_scope
+from .question_scope import (
+    _DECLINED_HINT, _EN_LANGUAGE_REQUEST, _HINT_ONLY, _HINT_WORD, _INDEPENDENT, _TOKEN, _asks_only_point,
+    attempt_in_scope, feedback_withheld, labelled_glosses, language_scope, named_questions, request_text, requested_tabs,
+    require_translation_attempt, stated_choice, _publishing_review,
+)
 from .expression_comparison import _excerpt, render_comparison
 from .personal_summary import _validate_followup_text
 from .reading_preparation import DEFAULT_OUTPUT, query_review
@@ -49,16 +53,55 @@ def evidence(convo, change, original, *, min_line):
 
 
 def question_language_text(message):
-    text = message["content"]
-    appshot, found, request = text.partition("\n## My request:")
-    if (found and appshot.lstrip().startswith("# Applications mentioned by the user:")
-            and "</appshot>" in appshot):
-        return request
-    return text
+    return request_text(message)
 
 
-def question_language_request(ctx, change, original, min_line, tab, active_unit):
-    request = evidence(ctx, change, original, min_line=min_line)
+_RESUME_EXPLANATION = re.compile(
+    r"(?:^|[.!?。！？;；,，\n])\s*(?:"
+    r"(?:接下来|现在|请|直接|继续|逐句|给我|帮我){1,4}(?:讲解|讲|解释|翻译)(?:整句|全句|这句(?:话)?|我贴的原文|原文)?"
+    r"|(?:(?:please|now|could you|can you)\s+){0,2}"
+    r"(?:(?:explain|translate)\s+(?:it|this|directly|(?:this|the|each|every)\s+(?:(?:whole|entire|next|full)\s+)?sentence)"
+    r"|(?:give|show)\s+me\s+(?:the\s+)?full\s+(?:translation|explanation))"
+    r"(?:\s+(?:now|directly|in full|please))?)(?=\s*(?:[.?!。！？]|$))", re.I)
+
+
+def _original_request(ctx, state, section, change, original):
+    """The pasted source can identify a request, never the learner's own work."""
+    current = ctx.current_user()
+    ref = change.get("evidence")
+    if (not isinstance(ref, dict) or not original or change["unit"] not in (state.get("originals") or ())
+            or ref.get("message_id") != current["message_id"] or ref.get("quote") != original
+            or question_language_text(current).strip() != original or not re.search(r"[A-Za-z]", original)
+            or ("since_line" in section and not section.get("direct_request")
+                and not first(section, "question_language"))):
+        return False
+    # Respect the most recent explicit lesson instruction, including one made
+    # on the previous turn. A fresh request can still override a prior hold.
+    for row in reversed(ctx.messages):
+        if row["role"] != "user" or row["metadata"]["rollout_line"] >= current["metadata"]["rollout_line"]:
+            continue
+        if row["metadata"]["rollout_line"] < state["start_line"]:
+            break
+        body = question_language_text(row).strip()
+        if body.startswith(("<environment_context>", "# AGENTS.md instructions")):
+            continue
+        addressed = named_questions(body)
+        if addressed and change["unit"] not in addressed:
+            continue
+        directive = _DECLINED_HINT.sub("", body)
+        if (_INDEPENDENT.search(directive) or feedback_withheld(body, body)
+                or (_asks_only_point(body, original) and re.search(r"只|仅|\b(?:only|just)\b", body, re.I))):
+            return False
+        if _RESUME_EXPLANATION.search(directive) and not _asks_only_point(body, original):
+            break
+        if directive != body:
+            return False
+    return True
+
+
+def question_language_request(ctx, change, original, min_line, tab, active_unit, *, allow_original=False,
+                              batch=False):
+    request = evidence(ctx, change, "" if allow_original else original, min_line=min_line)
     current = ctx.current_user()
     source = current
     if request["message_id"] != current["message_id"]:
@@ -87,11 +130,19 @@ def question_language_request(ctx, change, original, min_line, tab, active_unit)
     quote = request["text"]
     if quote not in full:
         raise ValidationError("language_request_outside_user_text")
-    if not language_scope(full, quote, change["unit"], tab):
+    if allow_original and quote == original == full.strip() and source is current:
+        return request
+    if _INDEPENDENT.search(_DECLINED_HINT.sub("", full)) and not feedback_withheld(full, quote):
+        raise ValidationError("language_feedback_withheld")
+    if not language_scope(full, quote, change["unit"], tab, batch=batch):
         if feedback_withheld(full, quote):
             raise ValidationError("language_feedback_withheld")
         raise ValidationError("language_request_required")
-    explicit = re.search(r"翻译|解释|意思|词义|语言|结构|讲解|怎么(?:看懂|读|译|翻|理解)|讲.{0,5}(?:句|词|选项)", quote)
+    glosses = labelled_glosses(full).get(tab, ())
+    if glosses and quote.strip() not in glosses:
+        raise ValidationError("exact_labelled_language_gloss_required")
+    explicit = re.search(r"翻译|解释|意思|词义|语言|结构|讲解|怎么(?:看懂|读|译|翻|理解)|讲.{0,5}(?:句|词|选项)"
+                         r"|\b(?:explain|translate|meaning|tense|grammar)\b", quote, re.I)
     states_choice = re.search(r"(?:我选(?:择)?|答案是|应该选)\s*[A-D]", full, re.I)
     doubt = (re.search(r"(?:没|不)(?:太|大|怎么)?(?:读懂|看懂|理解|翻(?:译)?出来)", quote)
              or (not states_choice and re.search(r"是.{1,45}(?:对吧|吗|么)[？?]?", quote)))
@@ -115,9 +166,177 @@ def question_language_request(ctx, change, original, min_line, tab, active_unit)
             labelled[1],
         ):
             paraphrase = True
-    if not (explicit or doubt or (paraphrase and not states_choice)):
+    if not (explicit or doubt or (not states_choice and (paraphrase or quote.strip() in glosses))):
         raise ValidationError("language_request_required")
     return request
+
+
+def validate_patch(ctx, state, article, changes, changed):
+    """Check one quoted request against all its panels before committing the revision."""
+    submitted = {}
+    for change in changes:
+        unit = change["unit"]
+        if (change["role"] == "direct_request" and change.get("extent", "sentence") == "sentence"
+                and change["evidence"]["quote"] == article["sections"][unit].get("text")):
+            # An exact paste is a shortcut for this lesson, not a standing
+            # authorization that another turn can consume later.
+            _validate_pasted_lesson(ctx, unit, article["sections"][unit]["text"], changes, changed[unit])
+        if change["role"] == "question_language":
+            pair = (change["unit"], change["evidence"]["message_id"])
+            submitted.setdefault(pair, set()).add(change["tab"])
+    for (unit, message_id), tabs in submitted.items():
+        message = next(m for m in ctx.messages if m["role"] == "user" and m["message_id"] == message_id)
+        body = question_language_text(message)
+        original = article["sections"][unit]["tabs"]
+        requested = {tab for tab in tabs if original[tab] == body.strip()} or requested_tabs(body)
+        if requested and tabs != requested:
+            raise ValidationError("requested_language_tabs_must_match_patch")
+        delivered = {b["tab"] for b in changed[unit]["blocks"]
+                     if b["role"] == "question_language" and b.get("figure")}
+        if not tabs <= delivered:
+            raise ValidationError("question_language_diagram_required")
+
+
+def _validate_pasted_lesson(ctx, unit, original, changes, section):
+    import json
+    from .article_figures import read_figure, SENTENCE_PAYLOAD
+
+    submitted = {c.get("block_id", "figure") for c in changes if c["unit"] == unit
+                 and c["role"] == "figure" and c.get("kind", "diagram") == "diagram"}
+    for block in section["blocks"]:
+        if block["role"] != "figure" or block["id"] not in submitted or not visible_block(section, block):
+            continue
+        models = SENTENCE_PAYLOAD.findall(read_figure(ctx.root, block["figure"]).decode())
+        if len(models) != 1:
+            continue
+        model = json.loads(models[0])
+        if model.get("sentence") == original and _complete_panel(model):
+            return
+    raise ValidationError("complete_sentence_diagram_required")
+
+
+def _bilingual_panel(ctx, diagram):
+    from .article_figures import native_renderer
+    if not isinstance(diagram, dict):
+        raise ValidationError("question_language_diagram_required")
+    model = native_renderer(ctx.repo).normalize(diagram)
+    if not _complete_panel(model):
+        raise ValidationError("bilingual_question_diagram_required")
+
+
+def _complete_panel(model):
+    nodes = model.get("nodes")
+    if not model.get("translation") or not isinstance(nodes, list) or not nodes:
+        return False
+    if len(nodes) > 1 and not model.get("edges"):
+        return False
+    for node in nodes:
+        if not isinstance(node, dict) or not node.get("translation"):
+            return False
+        parts = node.get("parts")
+        if (not isinstance(parts, list) or not parts
+                or any(not isinstance(part, dict) or not part.get("translation") for part in parts)):
+            return False
+    return True
+
+
+def visible_block(section, block):
+    """Old, unrestricted content cannot be reused when the current view is local."""
+    if block["role"] == "review_figure":
+        return block.get("tab") in {"STEM", "A", "B", "C", "D"}
+    if section.get("stage") == "direct_explanation" and section.get("extent") == "point":
+        witness = (section.get("direct_request") or {}).get("message_id")
+        return bool(witness and block.get("point_request") == witness)
+    return True
+
+
+_CUE = re.compile(
+    r"(?:先|请|试着|注意|看看|看|找|想想|留意|观察|回看|判断|检查|对照|比较|圈出|找出|抓住|"
+    r"look at\b|notice\b|check\b|find\b|watch\b|focus on\b|try\b|consider\b)", re.I)
+
+
+def _local_phrase(phrase, original, request):
+    words = _TOKEN.findall(phrase)
+    if (not words or phrase not in original or words == _TOKEN.findall(original)
+            or not re.search(r"(?<![A-Za-z])" + re.escape(phrase) + r"(?![A-Za-z])", original)):
+        raise ValidationError("exact_language_point_required")
+    named = set(_TOKEN.findall(original.lower())) & set(_TOKEN.findall(request.lower()))
+    named_phrase = re.search(r"(?<![A-Za-z])" + re.escape(phrase) + r"(?![A-Za-z])", request, re.I)
+    if not named_phrase and (named or len(words) * 2 > len(_TOKEN.findall(original))):
+        raise ValidationError("point_outside_requested_phrase")
+
+
+def _short_gloss(text, phrase):
+    # Free prose, sentence boundaries and embedded explanations are not a gloss.
+    if not isinstance(text, str):
+        return False
+    text = text.strip().rstrip("。.")
+    size = max(1, len(_TOKEN.findall(phrase)))
+    return (0 < len(text) <= 16 * size and not re.search(r"[\r\n。？！；，：:;,.!?]", text)
+            and len(re.findall(r"[\u3400-\u9fff]", text)) <= 6 * size
+            and len(_TOKEN.findall(text)) <= 3 * size)
+
+
+def _check_point(ctx, section, change, original):
+    """Keep an unanswered sentence to a single cue or a bounded source phrase.
+
+    The learner's authorization limits every embedded field. A short gloss still
+    needs the tutor to judge whether it would reveal the intended answer.
+    """
+    request = section["direct_request"]
+    role, text = change["role"], plain(change.get("text")).strip()
+    message = next((m for m in ctx.messages
+                    if m["role"] == "user" and m["message_id"] == request["message_id"]), None)
+    if message is None:
+        raise ValidationError("current_direct_request_required")
+    quote = question_language_text(message)
+    if any(b.get("point_request") == request["message_id"] and b["id"] != change.get("block_id", role)
+           for b in section["blocks"]):
+        raise ValidationError("one_local_point_required")
+    if role == "hint":
+        anchors = set(_TOKEN.findall(original.lower())) & set(_TOKEN.findall(text.lower()))
+        # The article in “a hint” is not a named source word.
+        named = set(_TOKEN.findall(original.lower())) & set(_TOKEN.findall(_HINT_ONLY.sub("", quote).lower()))
+        grammar = re.search(r"主语|谓语|宾语|从句|指代|时态|语态|主干|修饰|连接词|转折"
+                            r"|\b(?:clause|subject|verb|object|tense|modifier|pronoun|connector)\b", text, re.I)
+        if (_DECLINED_HINT.search(quote) or not _CUE.match(text) or not (anchors or grammar)
+                or len(_TOKEN.findall(text)) > 14 or len(re.findall(r"[\u3400-\u9fff]", text)) > 18
+                or re.search(r"[。.!?！？；;:：\r\n]", text[:-1])
+                or original.rstrip(".!?") in text or (named and not named.intersection(anchors))):
+            raise ValidationError("one_local_hint_required")
+        return
+    if role != "vocabulary" or _INDEPENDENT.search(_DECLINED_HINT.sub("", quote)):
+        raise ValidationError("only_requested_language_point_is_open")
+    diagram = change.get("diagram")
+    if not isinstance(diagram, dict) or not isinstance(diagram.get("sentence"), str):
+        raise ValidationError("exact_language_point_required")
+    phrase = diagram["sentence"]
+    _local_phrase(phrase, original, quote)
+    if any(k in change for k in ("context", "exam_usages", "reading_points", "reading_evidence")):
+        raise ValidationError("point_only_diagram_required")
+    from .article_figures import native_renderer
+    model = native_renderer(ctx.repo).normalize(diagram)
+    gloss = model.get("translation")
+    if not _short_gloss(gloss, phrase) or not model.get("nodes"):
+        raise ValidationError("point_only_diagram_required")
+    # A local diagram should not carry a second explanation in the ordinary
+    # block text or in optional notes, comparisons, lookup entries or examples.
+    detail = text.replace(phrase, "").strip(" =＝:：、.。")
+    if detail and not _short_gloss(detail, phrase):
+        raise ValidationError("point_only_diagram_required")
+    for node in model["nodes"]:
+        if (not isinstance(node, dict) or any(node.get(k) for k in
+                ("note", "breakdown", "comparisons", "vocabulary", "memory_ref"))):
+            raise ValidationError("point_only_diagram_required")
+        for part in [node, *node.get("parts", [])]:
+            if (not isinstance(part, dict) or not isinstance(part.get("text"), str)
+                    or part["text"] not in phrase or part.get("sense_cue")
+                    or not _short_gloss(part.get("translation"), part["text"])
+                    or not _short_gloss(part.get("role"), part["text"])):
+                raise ValidationError("point_only_diagram_required")
+    if any(not isinstance(edge, dict) or not _short_gloss(edge.get("label"), phrase)
+           for edge in model.get("edges", [])):
+        raise ValidationError("point_only_diagram_required")
 
 
 def add_figure(ctx, state, section, change, block, *, src, config, reading):
@@ -243,18 +462,27 @@ def prepare_block(ctx, state, section, change, article):
         return
     first_try = first(section, "first_attempt")
     original = src.get("text", "")
+    pasted = role == "direct_request" and not question and _original_request(ctx, state, section, change, original)
     block = dict(role=role, actor="assistant", turn=ctx.turn_id)
     if role in USER_ROLES:
-        block.update(evidence(ctx, change, original,
+        block.update(evidence(ctx, change, "" if pasted else original,
                               min_line=max(state["start_line"], section.get("since_line", 0))))
     if question:
         if role == "question_attempt":
             if first(section, role):
                 raise ValidationError("first_answer_is_immutable")
+            row = next(m for m in ctx.messages if m["role"] == "user" and m["message_id"] == block["message_id"])
+            authored = question_language_text(row).strip()
+            if (block["text"] not in authored or block["text"].strip() in src["tabs"].values()
+                    or authored in src["tabs"].values()):
+                raise ValidationError("original_is_not_a_question_attempt")
+            if not attempt_in_scope(authored, block["text"], unit):
+                raise ValidationError("different_question_named")
             # Only a verified stated choice can be used for verdict-only feedback.
-            choice = re.fullmatch(r"(?:第?\d+题[，,：: ]*)?(?:(?:我选(?:择)?|我的答案[是为：:]?)\s*)?([A-D])[。.!！]?", block["text"], re.I)
-            block["choice"] = choice[1].upper() if choice else None
+            block["choice"] = stated_choice(authored, block["text"], unit)
         elif role == "question_request":
+            if block["line"] <= section.get("since_line", -1):
+                raise ValidationError("new_question_request_after_protection_required")
             if change.get("unlocked_question") != binding["source_id"] + "/" + unit:
                 raise ValidationError("exact_question_binding_required")
             permission = change.get("permission")
@@ -282,26 +510,47 @@ def prepare_block(ctx, state, section, change, article):
             grant = section.get("grant") or {}
             if grant.get("permission") != "review" or grant.get("source_binding") != binding or grant.get("unit") != unit:
                 raise ValidationError("exact_review_grant_required")
+            review = change.get("review")
+            tab = review.get("tab") if isinstance(review, dict) else None
+            tab = "STEM" if tab == "stem" else tab
+            if not isinstance(tab, str) or tab not in src["tabs"]:
+                raise ValidationError("exact_review_tab_required")
             from .article_figures import review_figure
-            block.update(figure=review_figure(ctx, binding, unit, change["review"]), grant=object_sha256(grant))
+            identity = (ctx.repo.resolve(), binding["source_id"], unit, binding["source_hash"], binding["record_sha256"])
+            current = grant.get("message_id") == ctx.current_user()["message_id"]
+            token = _publishing_review.set(identity if current else None)
+            try:
+                figure = review_figure(ctx, binding, unit, review)
+            finally:
+                _publishing_review.reset(token)
+            block.update(tab=tab, figure=figure, grant=object_sha256(grant))
         elif role == "question_language":
             tab = change.get("tab")
-            if tab not in src["tabs"]:
+            if not isinstance(tab, str) or tab not in src["tabs"]:
                 raise ValidationError("exact_question_tab_required")
+            original = src["tabs"][tab]
+            pasted = (list(src["tabs"].values()).count(original) == 1
+                      and _original_request(ctx, state, section, change, original))
             request = question_language_request(ctx, change, src["tabs"][tab],
-                        max(state["start_line"], section.get("since_line", 0)), tab, state["active_unit_id"])
+                        max(state["start_line"], section.get("since_line", 0)), tab, state["active_unit_id"],
+                        allow_original=pasted, batch=True)
             block.update(tab=tab, text=plain(change.get("text")), request=request["message_id"])
             if "diagram" in change:
+                _bilingual_panel(ctx, change["diagram"])
                 figure_input = {"kind":"diagram","data":change["diagram"]}
                 if "context" in change:
                     figure_input["context"] = change["context"]
                 add_figure(ctx, state, section, change, block, src={"text": src["tabs"][tab]},
-                           config=figure_input, reading=request)
+                           config=figure_input, reading=None if pasted else request)
+            # The complete patch, including any later block of this tab, must
+            # supply a current diagram. validate_patch enforces that at commit.
         else:
             raise ValidationError("question_role_requires_exact_scope")
     elif role == "first_attempt":
         if first_try:
             raise ValidationError("first_translation_is_immutable")
+        row = next(m for m in ctx.messages if m["role"] == "user" and m["message_id"] == block["message_id"])
+        require_translation_attempt(row, block["text"], original)
         attempted = re.sub(r"^(?:第[一二三四五六七八九十0-9]+句|这句|这一句)[，,：: ]*", "", block["text"])
         _validate_followup_text({"followup_status":"prompted"}, attempted)
         dependence = change.get("hint_dependence", "not_observed")
@@ -314,17 +563,28 @@ def prepare_block(ctx, state, section, change, article):
     elif role == "direct_request":
         if block["message_id"] != ctx.current_user()["message_id"]:
             raise ValidationError("current_direct_request_required")
-        extent = change.get("extent", "point")
-        request = ctx.current_user()["content"]
+        extent = change.get("extent", "sentence" if pasted else "point")
+        request = question_language_text(ctx.current_user())
         quote = block["text"]
+        directive = _DECLINED_HINT.sub("", request)
+        limited = _INDEPENDENT.search(directive) or feedback_withheld(request, quote)
+        asks_hint = extent == "point" and _HINT_WORD.search(quote) and _HINT_WORD.search(directive)
         words = set(re.findall(r"[a-z]+", original.lower()))
         named_point = (extent == "point" and words.intersection(re.findall(r"[a-z]+", quote.lower()))
                        and re.search(r"没读懂|看不懂|什么意思|是不是|是.{1,45}(?:对吧|吗)", quote))
-        if (not (named_point or re.search(r"翻译|译文|怎么译|怎么翻|讲[一解讲下]|解[释析]|意思|词义|提示|结构|时态|比较|怎么理解|translate|explain|mean", quote, re.I))
-                or (extent == "sentence" and re.search(r"别翻译|不(?:要|用|必)(?:给|说|讲|翻|译)|先让我|先自己|只(?:看|问|讲|解释).{0,8}(?:词|短语|时态)", request))):
+        explicit_english = _EN_LANGUAGE_REQUEST.search(request) and _EN_LANGUAGE_REQUEST.search(quote)
+        if (quote not in request or not (pasted or named_point or asks_hint or explicit_english or re.search(
+                r"翻译|译文|怎么译|怎么翻|讲[一解讲下]|解[释析]|意思|词义|结构|时态|比较|怎么理解", quote))
+                or (extent == "point" and limited and not (asks_hint or _asks_only_point(request, original)))
+                or (extent == "sentence" and not pasted and (
+                    limited or _asks_only_point(request, original) or
+                    re.search(r"别翻译|不(?:要|用|必)(?:给|说|讲|翻|译)|先让我|先自己", request)))):
             raise ValidationError("explicit_language_request_required")
         if extent not in {"point", "sentence"}:
             raise ValidationError("invalid_request_extent")
+        if extent == "point" and section.get("extent") == "sentence" and not limited:
+            # A local follow-up does not withdraw an earlier full-sentence explanation.
+            return
         if not first_try:
             section["stage"] = "direct_explanation"
             section["extent"] = extent
@@ -349,9 +609,9 @@ def prepare_block(ctx, state, section, change, article):
     elif role in TEACHING:
         if section["stage"] == "before_translation":
             raise ValidationError("sentence_is_protected")
-        if (section["stage"] == "direct_explanation" and section.get("extent") == "point"
-                and role in {"translation", "comparison", "figure"}):
-            raise ValidationError("only_requested_language_point_is_open")
+        if section["stage"] == "direct_explanation" and section.get("extent") == "point":
+            _check_point(ctx, section, change, original)
+            block["point_request"] = section["direct_request"]["message_id"]
         if role == "comparison":
             source = {**binding, "unit_id": unit}
             if binding["source_id"].startswith("TEMP-"):
@@ -397,6 +657,8 @@ def prepare_block(ctx, state, section, change, article):
         if before["id"] == block_id:
             if before["role"] != block["role"] or (before["actor"] == "user" and block != before):
                 raise ValidationError("block_identity_conflict")
+            if role == "question_language" and "figure" not in block and before.get("figure"):
+                block["figure"] = before["figure"]
             section["blocks"][i] = block
             break
     else:
