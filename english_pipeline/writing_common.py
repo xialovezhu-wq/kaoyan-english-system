@@ -12,7 +12,7 @@ import tempfile
 
 from .errors import ValidationError
 from .exam_lexicon import LEXICON_DB, WORD, connect, key
-from .util import exclusive_lock
+from .util import exclusive_lock, object_sha256
 
 TABLE = LEXICON_DB.parent / "writing-common-i.sqlite3"
 MIN_HITS = 3
@@ -31,7 +31,7 @@ def _reading_paragraphs(source):
     """):
         # In the source edition the first 2026 text has paragraph-only identifiers.
         match = READING_PARAGRAPH.fullmatch(uid)
-        if not match or (not match[2] and year != 2026):
+        if not match or int(match[1]) != year or int(match[3]) < 1 or (not match[2] and year != 2026):
             raise ValidationError("未能绑定阅读正文的篇号：" + uid)
         passage = (year, int(match[2] or 1))
         passages.add(passage)
@@ -53,7 +53,7 @@ def _reading_index(paragraphs, *, exact):
     return runs, lemmas
 
 
-def _count_matches(runs, lemmas, forms, *, exact, all_contexts, by_year=False):
+def _count_matches(runs, lemmas, forms, *, exact, all_contexts, by_year=False, witnesses=None):
     starts = defaultdict(set)
     patterns, evidence = {}, {}
     for form in sorted(set(forms)):
@@ -84,6 +84,8 @@ def _count_matches(runs, lemmas, forms, *, exact, all_contexts, by_year=False):
                     include_paragraph = (not row[2] or row[2][-1] != uid) if all_contexts else (passage not in row[1] and len(row[2]) < 2)
                     if include_paragraph:
                         row[2].append(uid)
+                        if witnesses is not None:
+                            witnesses[form, uid] = " ".join(s for s, _ in pairs[i:i+len(pattern)])
                     row[1].add(passage)
     result = {}
     for form, (hits, texts, locators, years) in evidence.items():
@@ -100,7 +102,7 @@ def reading_counts(source, forms, *, exact=False, all_contexts=False, by_year=Fa
     return _count_matches(runs, lemmas, forms, exact=exact, all_contexts=all_contexts, by_year=by_year)
 
 
-def _evidence_counts(source, forms, all_contexts):
+def _evidence_counts(source, forms, all_contexts, witnesses=None):
     # The original exact pass checked every paragraph and run boundary before aligning lemma tokens.
     paragraphs = []
     for row in _reading_paragraphs(source):
@@ -108,8 +110,10 @@ def _evidence_counts(source, forms, all_contexts):
             pass
         paragraphs.append(row)
     runs, lemmas = _reading_index(paragraphs, exact=False)
-    return (_count_matches(runs, lemmas, forms, exact=True, all_contexts=all_contexts),
-            _count_matches(runs, lemmas, forms, exact=False, all_contexts=all_contexts))
+    return (_count_matches(runs, lemmas, forms, exact=True, all_contexts=all_contexts,
+                           witnesses=witnesses["exact"] if witnesses is not None else None),
+            _count_matches(runs, lemmas, forms, exact=False, all_contexts=all_contexts,
+                           witnesses=witnesses["with_word_forms"] if witnesses is not None else None))
 
 
 def source_version(source):
@@ -126,13 +130,39 @@ def reading_surface_frequency(repo, value):
     return {"form": form, "hits": row["hits"], "texts": row["texts"], "years": row["years"]}
 
 
-def reading_evidence(repo, items, *, all_contexts=False):
+def _quote(text, matched):
+    """Return a short, intact window from the original. Never reconstruct it from lemmas."""
+    if not isinstance(text, str):
+        return None
+    spans = list(WORD.finditer(text))
+    words = matched.split()
+    for i in range(len(spans) - len(words) + 1):
+        end = i + len(words)
+        window = text[spans[i].start():spans[end - 1].end()]
+        if len(window) <= 200 and key(window) == matched:
+            return text[spans[max(0, i - 5)].start():spans[min(len(spans), end + 5) - 1].end()]
+    return None
+
+
+def _core_form(whole, core):
+    form = key(core)
+    if " ".join(WORD.findall(form)) != form or f" {form} " not in f" {whole} ":
+        raise ValidationError("核心搭配须是整组中的连续词块")
+    return form
+
+
+def reading_evidence(repo, items, *, all_contexts=False, core=None):
     """Return body-only counts and the original paragraphs that support them."""
     forms = list(dict.fromkeys(key(item) for item in items))
     if not forms or any(" ".join(WORD.findall(form)) != form for form in forms):
         raise ValidationError("用 --item 逐项提交要核对的英文单词或连续词组")
+    if core is not None:
+        if len(forms) != 1:
+            raise ValidationError("请逐组指定要核对的整组和核心搭配")
+        core = _core_form(forms[0], core)
+    witnesses = {"exact": {}, "with_word_forms": {}}
     with closing(connect(repo / LEXICON_DB)) as source:
-        exact, with_word_forms = _evidence_counts(source, forms, all_contexts)
+        exact, with_word_forms = _evidence_counts(source, [*forms, *([core] if core else [])], all_contexts, witnesses)
         locators = sorted({uid for counts in (exact, with_word_forms)
                            for row in counts.values() for uid in row["examples"]})
         paragraphs = {}
@@ -142,10 +172,91 @@ def reading_evidence(repo, items, *, all_contexts=False):
                 year, text_number, paragraph = READING_PARAGRAPH.fullmatch(uid).groups()
                 paragraphs[uid] = {"year": int(year), "text_number": int(text_number or 1),
                                    "paragraph_number": int(paragraph), "text": text}
+        def evidence(form):
+            row = {"form": form, "exact": exact[form], "with_word_forms": with_word_forms[form],
+                   "source": None, "status": "not_found"}
+            basis = "exact" if row["exact"]["hits"] else "with_word_forms"
+            for uid in row[basis]["examples"]:
+                paragraph = paragraphs[uid]
+                matched = witnesses[basis][form, uid]
+                quote = _quote(paragraph["text"], matched)
+                if not quote:
+                    row["status"] = "unverified_source"
+                    continue
+                row["source"] = {k: v for k, v in paragraph.items() if k != "text"} | {
+                    "locator": uid, "quote": quote, "basis": basis, "matched_form": matched}
+                row["status"] = "exact" if basis == "exact" else "word_forms_only"
+                break
+            return row
+        rows = [evidence(form) for form in forms]
+        if core:
+            rows[0]["core"] = evidence(core)
         return {"scope": READING_SCOPE, "corpus_version": source_version(source),
-                "items": [{"form": form, "exact": exact[form], "with_word_forms": with_word_forms[form]}
-                          for form in forms],
-                "source_paragraphs": paragraphs}
+                "items": rows, "source_paragraphs": paragraphs}
+
+
+def _continuous_form(text):
+    if not isinstance(text, str) or not 0 < len(text.strip()) <= 200:
+        return None
+    form = key(text.strip())
+    if " ".join(WORD.findall(form)) == form:
+        return form
+    # Preserve the submitted string on the receipt, but allow terminal sentence punctuation.
+    literal = text.strip().rstrip(".,?!;:")
+    if literal:
+        form = key(literal)
+        if " ".join(WORD.findall(form)) == form:
+            return form
+    return None
+
+
+def correction_evidence(repo, corrections, *, turn):
+    """Re-read all candidates in one corpus snapshot before committing this revision."""
+    if not turn:
+        raise ValidationError("作文改句需绑定本轮修订")
+    requests, forms = [], {}
+    for change in corrections:
+        original, replacement = change["original"], change["replacement"]
+        form = _continuous_form(replacement)
+        core = change.get("core")
+        if core is not None:
+            core = _continuous_form(core)
+            if not form or not core:
+                raise ValidationError("请为连续替换词块标出其中的核心搭配")
+            core = _core_form(form, core)
+        candidates = change.get("candidates", [])
+        if not isinstance(candidates, list) or not all(_continuous_form(c) for c in candidates):
+            raise ValidationError("同义候选需要逐项填写连续英文词块")
+        candidates = list(dict.fromkeys(_continuous_form(c) for c in candidates))
+        prior = _continuous_form(original)
+        requests.append((original, replacement, prior, form, core, candidates))
+        forms.update(dict.fromkeys(f for f in (prior, form, core, *candidates) if f))
+    result = {"turn": turn, "scope": READING_SCOPE, "corpus_version": None, "items": [],
+              "status": "not_applicable"}
+    if forms:
+        try:
+            evidence = reading_evidence(repo, forms, all_contexts=True)
+        except (OSError, sqlite3.Error, ValueError, ValidationError, KeyError, TypeError):
+            result.update(status="unavailable")
+        else:
+            result.update(status="ready", corpus_version=evidence["corpus_version"])
+            # The private read covers every hit. Keep the revision receipt compact.
+            for row in evidence["items"]:
+                for basis in ("exact", "with_word_forms"):
+                    row[basis]["examples"] = row[basis]["examples"][:2]
+            forms.update({row["form"]:row for row in evidence["items"]})
+    def item(form):
+        row = forms.get(form)
+        if row:
+            return row
+        return {"form": form, "exact": None, "with_word_forms": None, "source": None,
+                "status": "unavailable" if form else "not_applicable"}
+    for original, replacement, prior, form, core, candidates in requests:
+        result["items"].append({**item(form), "original":original, "replacement":replacement,
+                                "original_evidence":item(prior), "core":item(core) if core else None,
+                                "candidates":[item(c) for c in candidates]})
+    result["receipt_sha256"] = object_sha256(result)
+    return result
 
 
 @contextmanager
@@ -350,13 +461,14 @@ def main(repo, argv):
     p=argparse.ArgumentParser(description=SCOPE)
     p.add_argument("action",choices=("prepare","status","lookup","check","personal","reading"))
     p.add_argument("--item",action="append",default=[])
+    p.add_argument("--core",help="另核本次 reading 整组中的一处核心搭配")
     p.add_argument("--all-contexts", action="store_true", help="在 reading 查询中读回全部命中段落，以便核对具体义项和句法位置")
     p.add_argument("--mode",choices=("surface","lemma"),default="lemma")
     args=p.parse_args(argv)
     if args.action=="prepare":
         return build(repo)
     if args.action=="reading":
-        return reading_evidence(repo,args.item,all_contexts=args.all_contexts)
+        return reading_evidence(repo,args.item,all_contexts=args.all_contexts,core=args.core)
     if args.action=="personal":
         from .reading_to_writing import reading_targets
         return reading_targets(repo,repo/"intake",common_only=True,include_article_counts=True)
