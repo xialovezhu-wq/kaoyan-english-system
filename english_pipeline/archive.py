@@ -28,6 +28,7 @@ from .sentence_support import (
 from .util import (
     atomic_write_json,
     atomic_write_text,
+    bytes_sha256,
     file_sha256,
     load_json,
     object_sha256,
@@ -41,6 +42,7 @@ SENTINEL_RELATIVE_PATH = Path("00_迁移管理/状态/volume-sentinel.json")
 T9_SENTINEL_SHA256 = os.environ.get("ENGLISH_ARCHIVE_SENTINEL_SHA256", "0" * 64)
 T9_VOLUME_NAME = "T9-Data"
 T9_VOLUME_UUID = os.environ.get("ENGLISH_ARCHIVE_VOLUME_UUID", "00000000-0000-0000-0000-000000000000")
+_LOCATOR_POLICY = "include_unit_id_v1"
 
 
 @dataclass(frozen=True)
@@ -353,6 +355,8 @@ def _formal_ids_by_package(
 def _retrieval_keys_for_package(
     package_root: Path,
     formal_ids: list[str],
+    *,
+    include_unit_id: bool = True,
 ) -> list[str]:
     manifest = validate_conversation_package(package_root)
     source = load_json(package_root / "source.json").get("identity", {})
@@ -365,7 +369,6 @@ def _retrieval_keys_for_package(
         for field in (
             "source_id",
             "article_id",
-            "unit_id",
             "paragraph_id",
             "sentence_id",
             "knowledge_point_id",
@@ -374,7 +377,29 @@ def _retrieval_keys_for_package(
             value = source.get(field)
             if isinstance(value, str) and value.strip():
                 values.add(value.strip())
+        unit = source.get("unit_id")
+        if include_unit_id and isinstance(unit, str) and unit.strip():
+            values.add(unit.strip())
     return sorted(values)
+
+
+def _package_locator(
+    repo: Path, archived: Path, *, binding: dict[str, Any], resume_legacy: bool,
+) -> tuple[Path, str, list[str]]:
+    """Reuse an exact pre-receipt locator only for an already verified older copy."""
+    keys = _retrieval_keys_for_package(archived, binding["formal_ids"])
+    if resume_legacy:
+        path = repo.resolve() / "wiki/raw_archives" / (binding["package_id"] + ".md")
+        if path.is_file() and not path.is_symlink():
+            previous = _retrieval_keys_for_package(archived, binding["formal_ids"], include_unit_id=False)
+            expected = _render_locator(**binding, retrieval_keys=previous).encode("utf-8")
+            if previous != keys and path.read_bytes() == expected:
+                proof = validate_archive_locator_binding(
+                    path, **binding, retrieval_keys=previous, expected_locator_sha256=bytes_sha256(expected),
+                )
+                return path, proof["locator_sha256"], previous
+    path, digest = write_and_verify_locator(repo, **binding, retrieval_keys=keys)
+    return path, digest, keys
 
 
 def resolve_archived_package_from_pointer(
@@ -543,6 +568,8 @@ def _archive_intent(
         existing = load_json(path)
         comparable = {key: value for key, value in existing.items() if key != "verified_at"}
         comparable_binding = dict(binding)
+        if "locator_policy" in existing:
+            comparable_binding["locator_policy"] = _LOCATOR_POLICY
         if sentence_support_status == "legacy_support_not_required":
             for key in (
                 "sentence_support_status",
@@ -554,7 +581,7 @@ def _archive_intent(
         if comparable != comparable_binding:
             raise IdempotencyConflict("archive intent already binds different committed evidence")
         return path, existing
-    intent = {**binding, "verified_at": utc_now()}
+    intent = {**binding, "locator_policy": _LOCATOR_POLICY, "verified_at": utc_now()}
     atomic_write_json(path, intent)
     reopened = load_json(path)
     if reopened != intent:
@@ -1139,18 +1166,19 @@ def archive_committed_batch(
                 fault_at=fault_at,
             )
             archive_relpath = final_root.relative_to(volume["archive_root"]).as_posix()
-            locator_path, locator_sha = write_and_verify_locator(
-                repo_root,
-                package_id=record["package_id"],
-                formal_ids=formal_ids[record["package_id"]],
-                archive_relative_path=archive_relpath,
-                manifest_sha256=file_sha256(final_root / "manifest.json"),
-                package_sha256=record["package_sha256"],
-                verified_at=verified_at,
-                retrieval_keys=_retrieval_keys_for_package(
-                    final_root,
-                    formal_ids[record["package_id"]],
-                ),
+            locator_path, locator_sha, retrieval_keys = _package_locator(
+                repo_root, final_root,
+                binding={
+                    "package_id": record["package_id"],
+                    "formal_ids": formal_ids[record["package_id"]],
+                    "archive_relative_path": archive_relpath,
+                    "manifest_sha256": file_sha256(final_root / "manifest.json"),
+                    "package_sha256": record["package_sha256"],
+                    "verified_at": verified_at,
+                },
+                resume_legacy=("locator_policy" not in archive_intent
+                               and copy_status == "idempotent_noop"
+                               and not archive_intent_path.is_symlink()),
             )
             package_results.append(
                 {
@@ -1163,10 +1191,7 @@ def archive_committed_batch(
                     "locator_path": str(locator_path),
                     "locator_sha256": locator_sha,
                     "formal_ids": formal_ids[record["package_id"]],
-                    "retrieval_keys": _retrieval_keys_for_package(
-                        final_root,
-                        formal_ids[record["package_id"]],
-                    ),
+                    "retrieval_keys": retrieval_keys,
                     "display_asset_closure": display_closures[record["package_id"]],
                     "sentence_support_status": sentence_support_status,
                     "sentence_support_closure": sentence_support_closures.get(record["package_id"]),
