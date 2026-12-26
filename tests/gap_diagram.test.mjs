@@ -49,7 +49,14 @@ class Element {
     for (const handler of this.listeners.click ?? []) handler();
     if (this.tagName === 'SUMMARY') this.parentElement.open = !this.parentElement.open;
   }
+  closest(selector) {
+    for (let node = this; node; node = node.parentElement) {
+      if (node.matches(selector)) return node;
+    }
+    return null;
+  }
   matches(selector) {
+    if (selector.startsWith('#')) return (this.id || this.attrs.id) === selector.slice(1);
     if (selector.startsWith('.')) return this.classList.contains(selector.slice(1));
     if (selector.startsWith('[')) return selector.slice(1, -1) in this.attrs;
     return this.tagName === selector.toUpperCase();
@@ -100,6 +107,17 @@ function mount(node, extra = {}) {
   code.runInContext(context);
   return root;
 }
+
+test('regular reading diagrams never acquire a writing review layout listener', () => {
+  const root = mount(block('Reading sample', '阅读例句'));
+  const tile = root.querySelector('.viz-tile');
+  assert.equal(tile.closest('#synthetic'), root);
+  assert.equal(tile.closest('#review-analysis'), null);
+  assert.equal(root.listeners['writing-review-layout'], undefined);
+  for (const diagram of root.querySelectorAll('.sentence-map')) {
+    assert.equal(diagram.listeners['writing-review-layout'], undefined);
+  }
+});
 
 function block(text, translation, extra = {}) {
   return {id:'n', text, translation, role:'phrase', row:0, column:0, span:6,
