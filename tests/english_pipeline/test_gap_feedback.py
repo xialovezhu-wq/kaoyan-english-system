@@ -1,0 +1,370 @@
+"""Offline, synthetic day receipts and a browser-independent evening page fixture."""
+from contextlib import closing
+from copy import deepcopy
+from html.parser import HTMLParser
+import json
+from pathlib import Path
+import sqlite3
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+from english_pipeline import evening_feedback as feedback, evening_render, exam_lexicon
+from english_pipeline.errors import ValidationError
+from english_pipeline.memory_store import build_memory_projection
+from english_pipeline.packages import create_conversation_package
+from english_pipeline.util import atomic_write_json, object_sha256, sentence_sha256
+from tests.english_pipeline.test_memory_store import MemoryFixture
+
+DAY = "2026-09-01"
+SOURCE = "Rare birds that pilots who fly here admire take off."
+EXAMPLE = "A flock will take off."
+LOCATOR = "2022-I:p-section2-part-a-2-3"
+TRANSLATION = "一群鸟将飞起。"
+PLAN = dict(minutes=30, tasks=[dict(label="读句", minutes=12), dict(label="回忆", minutes=18)])
+
+
+def write_event(state, n, supersedes=None):
+    eid = f"EVT-20260901-{n:016X}"
+    sentence = "The birds fly."
+    event = dict(schema_version="english_capture_event_v1", event_id=eid, event_type="sentence_captured",
+                 idempotency_key=eid, request_sha256="a" * 64, occurred_at=DAY + "T08:00:00+08:00",
+                 article=dict(article_id="A", source_id="A", source_hash="a" * 64, source_article="test.md"),
+                 source=dict(source_sentence=sentence, sentence_id="S1", sentence_hash=sentence_sha256(sentence),
+                             source_kind="article"),
+                 learning=dict(first_translation="合成隐私", user_evidence_verbatim=None, evidence_states=[],
+                               evidence_origin="synthetic_fixture", user_evidence=[]),
+                 candidates=[], producer=dict(role="foreground_producer", name="tests", version="1"),
+                 formal_write_count=0, formal_writeback="none")
+    if supersedes:
+        event.update(event_type="sentence_correction", supersedes_event_id=supersedes, correction_reason="fixture")
+    atomic_write_json(state / "events" / DAY / f"{eid}.json", event)
+    return eid
+
+
+class FeedbackReadbackTests(MemoryFixture):
+    def test_missing_original_does_not_hide_other_verified_identities(self):
+        ids = [f"EN-PKG-20260901-{i:016X}" for i in range(5)]
+        directory = self.state / "receipts/nightly" / DAY
+        for i, selected in enumerate((ids[:2], ids[2:3], ids[3:4], ids[4:])):
+            receipt = dict(mode="apply" if i != 3 else "dry_run", status="APPLIED", receipt_id=f"receipt-{i}",
+                           package_ids=selected, package_sha256s=["a" * 64] * len(selected),
+                           package_dispositions={p: "completed" for p in selected})
+            atomic_write_json(directory / f"{i}.json", receipt)
+
+        def batch(repo, state, day, path, receipt):
+            if receipt["receipt_id"] == "receipt-0":
+                raise FileNotFoundError("sensitive original text")
+            return receipt, {}, "native_readback" if receipt["receipt_id"] == "receipt-2" else None
+
+        def original(repo, state, pid, digest):
+            if pid == ids[1]:
+                raise FileNotFoundError("sensitive original text")
+            self.assertEqual(digest, "a" * 64)
+            return self.repo
+
+        invocation = (self.repo, self.state, {"authorization": {"study_date": DAY}}, {"status": "VERIFIED_CURRENT"})
+        with patch.object(feedback, "_writer_batch", side_effect=batch), \
+                patch.object(feedback, "package_root", side_effect=original):
+            result = feedback.after_formal(*invocation)
+            self.assertEqual(result, feedback.after_formal(*invocation))
+            self.assertEqual(result, feedback.resume_day(self.repo, self.state, DAY))
+        self.assertEqual(result["status"], "FEEDBACK_PENDING")
+        self.assertEqual(result["formal_write_count"], 0)
+        self.assertEqual(result["verified_receipts"], ["receipt-1", "receipt-2"])
+        self.assertEqual(result["unverified_receipt_count"], 1)
+        self.assertEqual([x["package_id"] for x in result["verified_completed"]], [ids[2]])
+        self.assertEqual([x["package_id"] for x in result["readable_originals"]], [ids[0], *ids[2:4]])
+        self.assertEqual([x["package_id"] for x in result["unavailable_originals"]], [ids[1]])
+        self.assertNotIn("sensitive", str(result))
+        self.assertNotIn(ids[4], str(result))
+        self.assertFalse((self.state / "evening-feedback").exists())
+
+    def test_unsealed_batch_still_verifies_real_fixture_packages_individually(self):
+        originals = []
+        for name in ("good", "broken"):
+            root, package = create_conversation_package(self.state, dict(
+                segment_key=name, idempotency_key=name, thread_ref=name, occurred_at=DAY + "T08:00:00+08:00",
+                source=dict(source_kind="article", answer_exposure="answer_free", sentence_id="S01",
+                            source_id="SYN", source_hash="a" * 64, source_sentence=SOURCE),
+                conversation=[dict(role="user", content="Private synthetic response.")]))
+            originals.append(dict(package_id=package["package_id"], sha256=package["package_sha256"]))
+        # Simulate an unreadable hot original. Both directories stay local.
+        (root / "conversation.json").write_text("{", encoding="utf-8")
+        atomic_write_json(self.state / "receipts/nightly" / DAY / "missing-manifest.json", dict(
+            mode="apply", status="APPLIED", batch_id="EN-BATCH-20260901-123456789012",
+            package_ids=[p["package_id"] for p in originals], package_sha256s=[p["sha256"] for p in originals]))
+        result = feedback.resume_day(self.repo, self.state, DAY)
+        self.assertEqual(result["readable_originals"], originals[:1])
+        self.assertEqual(result["unavailable_originals"], originals[1:])
+        self.assertEqual(result["verified_completed"], [])
+        self.assertNotIn("Private", str(result))
+
+    def test_day_cards_follow_native_budget_and_keep_protected_text_out(self):
+        self.record["episodes"] = [{**self.record["episodes"][0], "episode_id": f"E-{i:02}",
+                                    "first_attempt": "较长的合成首译" * 75} for i in range(16)]
+        self.record["episodes"].append({**self.record["episodes"][0], "episode_id": "E-OTHER",
+                                        "study_date": "2026-09-02"})
+        self.publish()
+        private = deepcopy(self.record)
+        private.update(key="syntax:secret", aliases=[], visibility="protected")
+        private["episodes"] = [{**private["episodes"][0], "episode_id": "E-SECRET"}]
+        self.publish(private)
+        build_memory_projection(self.repo, self.state)
+        eid = write_event(self.state, 1)
+        write_event(self.state, 2, eid)
+        write_event(self.state, 3)
+        atomic_write_json(self.state / "events/2026-09-02/unrelated.json", {"no": "other day scan"})
+        result = feedback.resume_day(self.repo, self.state, DAY)
+        self.assertEqual(result["status"], "NO_COMPLETED_UNITS")
+        proof = result["card_readback"]
+        self.assertEqual((proof["captures"], proof["observations"]), (2, 16))
+        self.assertEqual(len(proof["sha256"]), 64)
+        self.assertNotIn("secret", str(result))
+        self.assertNotIn("合成", str(result))
+        self.assertEqual(result, feedback.resume_day(self.repo, self.state, DAY))
+        write_event(self.state, 4)
+        self.assertNotEqual(proof["sha256"], feedback.resume_day(self.repo, self.state, DAY)["card_readback"]["sha256"])
+
+    def test_unreadable_summary_is_not_reported_as_an_empty_day(self):
+        self.publish()
+        result = feedback.resume_day(self.repo, self.state, DAY)
+        self.assertEqual(result["card_readback"]["status"], "summary_index_unavailable")
+        self.assertIsNone(result["card_readback"]["observations"])
+
+    def test_card_change_during_render_cannot_seal_a_stale_ready_page(self):
+        group, entry, _ = fixture()
+        entry["cards"][0].pop("observation")
+        entry["terms"][1].pop("user_translation")
+        path = self.repo / exam_lexicon.LEXICON_DB
+        path.parent.mkdir(parents=True)
+        with closing(sqlite3.connect(path)) as db, db:
+            lexicon(db)
+            db.execute("CREATE TABLE meta(name,value)")
+            db.executemany("INSERT INTO meta VALUES (?,?)", [("schema", json.dumps(exam_lexicon.SCHEMA)),
+                                                              ("manifest", "{}")])
+        scope = dict(study_date=DAY, receipts=["fixture"], pending={}, packages=group["packages"])
+        scope["scope_sha256"] = object_sha256(scope)
+        self.enterContext(patch.object(feedback, "collect_day", return_value=scope))
+        self.enterContext(patch.object(feedback, "sources_for_day", return_value={"g": group}))
+        document = dict(schema_version=feedback.SCHEMA, study_date=DAY, groups=[entry],
+                        scope_sha256=scope["scope_sha256"], reviewed_visibility="answer_free", review_plan=PLAN)
+        render = evening_render.render
+
+        def interrupted(*args):
+            write_event(self.state, 9)
+            return render(*args)
+
+        with patch.object(evening_render, "render", side_effect=interrupted), \
+                self.assertRaisesRegex(ValidationError, "day scope changed"):
+            feedback.publish_day(self.repo, self.state, DAY, document)
+        self.assertFalse((self.state / "evening-feedback" / DAY / "current.json").exists())
+        ready = feedback.resume_day(self.repo, self.state, DAY)
+        self.assertEqual(ready["status"], "READY")
+        self.assertEqual(ready["card_readback"]["captures"], 1)
+        self.assertEqual(ready["scope_sha256"], scope["scope_sha256"])
+        self.assertIn("30 分钟复盘", Path(ready["page"]).read_text(encoding="utf-8"))
+        self.assertEqual(ready, feedback.resume_day(self.repo, self.state, DAY))
+        write_event(self.state, 10)
+        self.assertEqual(feedback.resume_day(self.repo, self.state, DAY)["card_readback"]["captures"], 2)
+
+
+def fixture():
+    group = dict(id="g", packages=[dict(package_id="p", sentence_id="S01", unit_id="S01")],
+                 units={"S01": SOURCE}, prepared_article=True)
+    roots = {"p": ([dict(role="user", content="稀有的鸟被脱下。")], dict(source_sentence=SOURCE))}
+    nodes = [dict(id="outer", en="that pilots who fly here admire", zh="飞行员欣赏的", role="定语从句",
+                  relation="修饰 birds"),
+             dict(id="inner", parent="outer", en="who fly here", zh="飞到此地的", role="定语从句",
+                  relation="修饰 pilots", parts=[dict(en="who", zh="那些人", role="主语"),
+                                               dict(en="fly here", zh="飞到这里", role="谓语与状语")])]
+    card = dict(unit="S01", zh="在这里飞行的飞行员欣赏的珍稀鸟类起飞了。", nodes=nodes,
+                observation=dict(package_id="p", message=0, quote="稀有的鸟被脱下。", feedback="这里在说鸟起飞。"))
+    exam = dict(locator=LOCATOR, quote=EXAMPLE, translation=TRANSLATION,
+                glosses=[dict(form="flock", meaning="鸟群")])
+    phrase = dict(unit="S01", item="take off", form="take off", pos="v.", meaning="起飞",
+                  collocation="birds take off", translation=card["zh"], user_translation="脱下",
+                  parts=[dict(form="take", meaning="与 off 构成动词短语"), dict(form="off", meaning="离开地面")],
+                  exam_example=exam, writing="可用于描述突然增长。", example="Sales take off.",
+                  example_zh="销量激增。", other_uses=[
+                      dict(example="A flock may take off.", meaning="起飞", translation="一群鸟可能飞起来。",
+                           glosses=[dict(form="flock", meaning="一群鸟")]),
+                      dict(example=EXAMPLE, meaning="起飞", kind="exam", locator=LOCATOR, translation=TRANSLATION)])
+    word = dict(unit="S01", item="rare", form="Rare", pos="adj.", meaning="稀有的",
+                collocation="rare birds", translation=card["zh"])
+    entry = dict(id="g", mode="reading", title="Flight", cards=[card], terms=[word, phrase],
+                 patterns=[dict(unit="S01", title="动词短语", relation="take off 表示离地。", examples=[exam])])
+    return group, entry, roots
+
+
+def lexicon(conn):
+    conn.row_factory = sqlite3.Row
+    conn.executescript("""
+        CREATE TABLE counts(item,mode,scope,series,year,n);
+        CREATE TABLE phrase_cache(item);
+        INSERT INTO phrase_cache VALUES ('take off');
+        CREATE TABLE papers(id,year,series);
+        INSERT INTO papers VALUES ('2022-I',2022,'I');
+        CREATE TABLE units(id,paper_id,text,kind,scope);
+        CREATE TABLE entries(item,data);
+    """)
+    conn.execute("INSERT INTO units VALUES (?,?,?,?,?)", (LOCATOR, "2022-I", EXAMPLE, "passage", "main"))
+    conn.executemany("INSERT INTO entries VALUES (?,?)", [
+        (item, json.dumps(dict(translations=[meaning]))) for item, meaning in
+        (("flock", "一群"), ("sales", "销量"), ("may", "见解析"), ("will", "正确答案是 A"))])
+
+
+def checked(repo, conn, group, entry, roots):
+    return feedback._check_semantics(repo, repo / "intake", group, entry, conn, roots)
+
+
+class FeedbackSemanticsTests(unittest.TestCase):
+    def setUp(self):
+        self.repo = Path(self.enterContext(TemporaryDirectory()))
+        self.db = self.enterContext(closing(sqlite3.connect(":memory:")))
+        lexicon(self.db)
+        self.group, self.entry, self.roots = fixture()
+
+    def checked(self):
+        return checked(self.repo, self.db, self.group, self.entry, self.roots)
+
+    def test_mixed_other_uses_require_exact_sources_and_per_example_labels(self):
+        page = evening_render.render(DAY, [self.checked()], dict(pending={}))
+        self.assertEqual(page.count("真题 · " + LOCATOR), 3)
+        self.assertEqual(page.count("教学变式"), 2)
+        self.assertNotIn("正确答案", page)
+        self.assertNotIn("见解析", page)
+        alternate = self.entry["terms"][1]["other_uses"][1]
+        for fields in [dict(locator="other"), dict(example="The wrong passage."), dict(kind="teaching_variant"),
+                       dict(kind="exam", locator=None), dict(kind="official")]:
+            with self.subTest(fields=fields), patch.dict(alternate, fields), self.assertRaises(ValidationError):
+                self.checked()
+
+    def test_exact_translation_and_phrase_parts_bind_one_source(self):
+        term = self.entry["terms"][1]
+        page = evening_render.render(DAY, [self.checked()], dict(pending={}))
+        self.assertIn("我的原译「脱下」 → 此处「起飞」", page)
+        self.assertIn("组内义 · 离开地面", page)
+        for fields in [dict(user_translation="虚构"), dict(parts=[]), dict(parts=term["parts"][:1]),
+                       dict(parts=[dict(form="here", meaning="此地")])]:
+            with self.subTest(fields=fields), patch.dict(term, fields), self.assertRaises(ValidationError):
+                self.checked()
+        self.group["units"]["S02"] = "The birds take off."
+        term["unit"] = "S02"
+        with self.assertRaisesRegex(ValidationError, "verified translation"):
+            self.checked()
+
+    def test_glosses_bind_occurrences_and_do_not_cross_examples(self):
+        phrase = next(row for row in self.checked()["terms"] if row["item"] == "take off")
+        self.assertEqual([r["glosses"][0]["meaning"] for r in phrase["other_uses"]], ["一群鸟", "一群"])
+        self.assertEqual(phrase["exam_example"]["glosses"][0]["meaning"], "鸟群")
+        self.assertEqual(phrase["glosses"][0]["meaning"], "销量")
+        self.assertEqual(len(phrase["exam_example"]["glosses"]), 1)
+        text = "A flock and a flock."
+        one = dict(form="flock", meaning="鸟群")
+        for case in [[one], [dict(one, offset=0)], [dict(one, form="lock")],
+                     [dict(one, offset=2), dict(one, offset=2)]]:
+            with self.subTest(case=case), self.assertRaises(ValidationError):
+                feedback._glosses(self.db, text, case)
+        words = feedback._glosses(self.db, text, [dict(one, offset=text.rindex("flock"))])
+        self.assertEqual([row["meaning"] for row in words], ["一群", "鸟群"])
+
+    def test_dictionary_fallback_handles_inflections_without_inventing_context(self):
+        self.db.executescript("""
+            CREATE TABLE occurrences(surface,lemma,scope,lemma_status);
+            INSERT INTO occurrences VALUES ('flocks','flock','main','verified');
+        """)
+        words = feedback._glosses(self.db, "Two flocks.")
+        self.assertEqual(words, [dict(form="flocks", offset=4, meaning="一群", source="dictionary")])
+        self.db.execute("INSERT INTO occurrences VALUES ('flocks','flocking','main','verified')")
+        self.assertEqual(feedback._glosses(self.db, "Two flocks."), [])
+
+    def test_phrase_cannot_silently_lose_a_word_on_a_new_publication(self):
+        self.entry["terms"][1].pop("parts")
+        with self.assertRaisesRegex(ValidationError, "each word"):
+            self.checked()
+        old = feedback._check_semantics(self.repo, self.repo / "intake", self.group, self.entry,
+                                        self.db, self.roots, restoring=True)
+        self.assertIn("词组整体 · 起飞", evening_render.render(DAY, [old], dict(pending={})))
+        self.db.executemany("INSERT INTO entries VALUES (?,?)", [
+            ("take", json.dumps(dict(translations=["拿"]))), ("off", json.dumps(dict(translations=["离开"])))])
+        page = evening_render.render(DAY, [self.checked()], dict(pending={}))
+        self.assertIn("词典义 · 拿", page)
+        self.assertNotIn("组内义 · 拿", page)
+
+    def test_chinese_required_for_glosses_and_translations_only(self):
+        card = self.entry["cards"][0]
+        phrase = self.entry["terms"][1]
+        for target, field in [(card, "zh"), (card["nodes"][0], "zh"), (phrase, "meaning"),
+                              (phrase, "translation"), (phrase["parts"][0], "meaning"), (phrase, "example_zh"),
+                              (phrase["exam_example"], "translation"), (phrase["other_uses"][0], "meaning"),
+                              (phrase["exam_example"]["glosses"][0], "meaning")]:
+            for text in (" ", "English only", "详见解析。", "take off · 见解析", "同上", "选项 A",
+                         "中文释义：English only", "请见下方解析。"):
+                with self.subTest(field=field, text=text), patch.dict(target, {field: text}), \
+                        self.assertRaises(ValidationError):
+                    self.checked()
+        self.assertEqual(self.checked()["title"], "Flight")
+        self.assertEqual(feedback.chinese_text("take off 在此指起飞。"), "take off 在此指起飞。")
+        self.assertEqual(feedback.chinese_text("飞"), "飞")
+
+    def test_nested_nodes_resolve_both_directions_and_reject_broken_parts(self):
+        nodes = self.entry["cards"][0]["nodes"]
+        compiled = self.checked()["cards"][0]["nodes"]
+        self.assertEqual([row["depth"] for row in compiled], [0, 1])
+        self.assertEqual(compiled[1]["parts"][1]["zh"], "飞到这里")
+        for target, fields in [(nodes[0], dict(parent="inner")), (nodes[1], dict(parent="unknown")),
+                               (nodes[1], dict(id="outer")), (nodes[1], dict(parts=[])),
+                               (nodes[1], dict(parts=nodes[1]["parts"][:1])),
+                               (nodes[1], dict(parts=nodes[1]["parts"][::-1]))]:
+            with self.subTest(fields=fields), patch.dict(target, fields), self.assertRaises(ValidationError):
+                self.checked()
+        for n in nodes:
+            for field in ("id", "parent", "parts"):
+                n.pop(field, None)
+        self.assertEqual(self.checked()["cards"][0]["nodes"][1]["parent"], "n0")
+        self.assertIn('data-parts lang="en">who · fly · here', evening_render.card(self.checked()["cards"][0], "s"))
+
+    def test_timed_review_is_optional_and_cannot_silently_change_the_total(self):
+        self.assertIsNone(feedback._review_plan(None))
+        self.assertEqual(feedback._review_plan(PLAN), PLAN)
+        for plan in (dict(PLAN, minutes=29), dict(minutes=30, tasks=[]),
+                     dict(minutes=1, tasks=[dict(label="Task", minutes=True)]),
+                     dict(minutes=-1, tasks=[dict(label="Task", minutes=-1)]),
+                     dict(minutes=12, tasks=[dict(label="Q21", minutes=12)])):
+            with self.subTest(plan=plan), self.assertRaises(ValidationError):
+                feedback._review_plan(plan)
+
+
+class Tree(HTMLParser):
+    """Feed the exact offline HTML and inline script to the Node interaction checks."""
+    def __init__(self):
+        super().__init__()
+        self.root = dict(tag="root", attrs={}, children=[])
+        self.stack = [self.root]
+
+    def handle_starttag(self, tag, attrs):
+        node = dict(tag=tag, attrs=dict(attrs), children=[])
+        self.stack[-1]["children"].append(node)
+        if tag != "meta":
+            self.stack.append(node)
+
+    def handle_endtag(self, tag):
+        if tag != self.stack.pop()["tag"]:
+            raise ValueError("mismatched HTML close tag")
+
+    def handle_data(self, data):
+        self.stack[-1]["children"].append(data)
+
+
+def offline_page():
+    with TemporaryDirectory() as root, closing(sqlite3.connect(":memory:")) as conn:
+        lexicon(conn)
+        group = checked(Path(root), conn, *fixture())
+        page = evening_render.render(DAY, [group], dict(pending={}, review_plan=feedback._review_plan(PLAN)))
+        tree = Tree()
+        tree.feed(page)
+        tree.close()
+        if len(tree.stack) != 1:
+            raise ValueError("incomplete HTML")
+        return dict(html=page, root=tree.root)
