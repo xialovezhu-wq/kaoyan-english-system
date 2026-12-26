@@ -22,10 +22,19 @@
     "batch_id": {"type": "string"},
     "study_date": {"type": "string", "format": "date"},
     "manifest": {"type": "string"},
+    "local_review_id": {"type": "string", "pattern": "^EN-LOCAL-REVIEW-[A-F0-9]{24}$", "maxLength": 40},
+    "next_action": {"const": "author-local-day"},
     "package_count": {"type": "integer", "minimum": 0},
     "package_ids": {"type": "array", "uniqueItems": true, "items": {"type": "string"}},
     "package_sha256s": {"type": "array", "uniqueItems": true, "items": {"type": "string", "pattern": "^[a-f0-9]{64}$"}},
     "formal_write_count": {"const": 0},
     "formal_writeback": {"const": "none"}
+  },
+  "dependentRequired": {
+    "local_review_id": ["next_action"],
+    "next_action": ["local_review_id"]
+  },
+  "dependentSchemas": {
+    "local_review_id": {"properties": {"status": {"const": "frozen"}}}
   }
 }

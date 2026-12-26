@@ -19,23 +19,28 @@ class ReturnOutputTests(unittest.TestCase):
         self.root = Path(temp.name)
         self.subdir = self.root / "other"
         self.subdir.mkdir()
-        binding = {"bundle_id": "sample", "source_commit": "a" * 40}
+        binding = {"bundle_id": "EN-BUNDLE-" + "A" * 24, "source_commit": "a" * 40}
+        package = {"package_id": "one", "package_sha256": "c" * 64, "source_id": "sample",
+                   "study_date": "2026-08-27", "formal_status": "awaiting_review"}
         study = io.BytesIO()
         with zipfile.ZipFile(study, "w") as archive:
             archive.writestr("manifest.json", json.dumps({
-                "bundle_id": binding["bundle_id"], "snapshot": binding,
-                "packages": [{"package_id": "one"}],
+                "schema_version": "english_web_bundle_v1", "contract_version": "english-web-review-v1",
+                "subject": "english", "bundle_id": binding["bundle_id"], "snapshot": binding,
+                "packages": [package], "files": [],
             }))
         self.paths = {}
         self.payloads = {
             "study.zip": study.getvalue(),
-            "advice.json": json.dumps(binding).encode(),
+            "advice.json": json.dumps(dict(binding, schema_version="english_web_advice_v1", items=[
+                dict(package, decision="skip", actions=[], reason="Reviewed")])).encode(),
             "web_conversation.json": b'{"messages":[]}',
         }
-        for name, schema in (("personal-summary", "english_personal_summary_draft_v1"),
-                             ("vocab-export", "english_vocab_export_draft_v1")):
+        for name, schema, field in (("personal-summary", "english_personal_summary_draft_v1", "records"),
+                                    ("vocab-export", "english_vocab_export_draft_v1", "items")):
             data = dict(binding, schema_version=schema, package_ids=["one"],
                         package_coverage=[{"package_id": "one", "status": "no_change", "reason": "Reviewed"}])
+            data[field] = []
             self.payloads[name + "-draft.json"] = json.dumps(data).encode()
         for name, content in self.payloads.items():
             path = self.root / name

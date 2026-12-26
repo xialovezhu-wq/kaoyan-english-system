@@ -29,6 +29,7 @@ from typing import Any, Iterable
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+from english_pipeline.formal import SP_ID_PATTERN
 from english_pipeline.review_status import effective_mastered_norms, effective_mastered_ids, effective_review_status, load_review_status_ledger
 from english_pipeline.util import normalize_item
 
@@ -282,7 +283,7 @@ def read_csv_rows(path: Path, expected_fields: list[str]) -> list[dict[str, str]
 
 def parse_sentence_patterns(path: Path) -> list[dict[str, Any]]:
     text = path.read_text(encoding="utf-8")
-    matches = list(re.finditer(r"^## (SP-\d{3})[｜|](.+)$", text, flags=re.MULTILINE))
+    matches = list(re.finditer(rf"^## ({SP_ID_PATTERN})[｜|](.+)$", text, flags=re.MULTILINE))
     cards: list[dict[str, Any]] = []
     for index, match in enumerate(matches):
         end = matches[index + 1].start() if index + 1 < len(matches) else len(text)

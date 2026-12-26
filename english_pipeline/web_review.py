@@ -13,25 +13,27 @@ import io
 import json
 import os
 import re
-import stat
 import sys
 import tempfile
 import zipfile
 from datetime import datetime
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
+
+from scripts.build_english_web_return import (ADVICE_SCHEMA, BUNDLE_SCHEMA, CONTRACT, DRAFTS, RETURN_SCHEMA,
+                                              inventory, read_archive, validate_return)
 
 from .errors import PipelineError, ValidationError, IdempotencyConflict
 from .cold_storage import cold_artifacts, cold_directory, guard_write
 from .runtime_paths import REPO_ROOT, bridge_root
+from .transport_contracts import ENHANCEMENT, transport_files
 from .packages import (validate_conversation_package, processed_package_sha256s,
                        create_conversation_package, validate_evidence_refs,
                        whole_article_unit_id)
-from .util import (canonical_bytes, file_sha256, bytes_sha256, object_sha256,
+from .util import (LOCAL_ZONE, canonical_bytes, file_sha256, bytes_sha256, object_sha256,
                    load_json, atomic_write_json, utc_now, exclusive_lock)
 
-CONTRACT = "english-web-review-v1"
 PACKAGE_ID = re.compile(r"^EN-PKG-(\d{8})-[A-F0-9]{16}$")
 SHA = re.compile(r"^[a-f0-9]{64}$")
 BRIDGE = bridge_root()
@@ -110,30 +112,11 @@ def zipped(files: dict[str, bytes]) -> bytes:
     return buffer.getvalue()
 
 
-def inventory(files: dict[str, bytes]) -> list[dict[str, Any]]:
-    return [{"path": k, "size": len(v), "sha256": bytes_sha256(v)} for k, v in sorted(files.items())]
-
-
 def checked_zip(path: Path) -> tuple[dict[str, Any], dict[str, bytes]]:
-    with zipfile.ZipFile(path) as archive:
-        infos = archive.infolist()
-        if len(infos) > 20000 or sum(i.file_size for i in infos) > 512 * 1024 * 1024:
-            raise ValidationError("web ZIP exceeds the bounded archive size")
-        files = {}
-        for info in infos:
-            p = PurePosixPath(info.filename)
-            if (info.is_dir() or p.is_absolute() or ".." in p.parts or "\\" in info.filename
-                    or str(p) != info.filename or info.filename in files
-                    or stat.S_ISLNK(info.external_attr >> 16) or info.flag_bits & 1):
-                raise ValidationError("web ZIP contains an unsafe or duplicate member")
-            files[info.filename] = archive.read(info)
-    if "manifest.json" not in files:
-        raise ValidationError("web ZIP is missing its root manifest.json")
-    manifest = json.loads(files["manifest.json"])
-    listed = manifest.get("files", [])
-    if not isinstance(listed, list) or listed != inventory({k: v for k, v in files.items() if k != "manifest.json"}):
-        raise ValidationError("web ZIP file inventory or actual hash differs")
-    return manifest, files
+    try:
+        return read_archive(path)
+    except ValueError as exc:
+        raise ValidationError(str(exc)) from exc
 
 
 @cold_artifacts("segment_zip")
@@ -172,17 +155,27 @@ def empty_support(root: Path) -> dict[str, Any]:
             "vocabulary_candidates": []}
 
 
+def _capture_order(row: dict[str, Any]):
+    created = datetime.fromisoformat(row["created_at"].replace("Z", "+00:00"))
+    if created.tzinfo is None:
+        created = created.replace(tzinfo=LOCAL_ZONE)
+    return row["study_date"], created, row["package_id"]
+
+
 def select_bundle_roots(repo: Path, state: Path, *, date: str | None = None, source_id: str | None = None,
                         package_ids: list[str] | None = None):
     requested_date = date
     date = day(date)
-    ids = set(package_ids or [])
+    ids = list(dict.fromkeys(package_ids or []))
     if not ids:
         date_pattern = requested_date or "*"
-        ids = {p.parent.name for p in (state / "packages").glob(date_pattern + "/*/manifest.json")}
-        ids |= {p.stem for p in (state / "archive-pointers").glob(date_pattern + "/*.json")}
-    roots = []
-    for pid in sorted(ids):
+        # A sealed package with a damaged manifest must still reach native validation.
+        pending = {p.parent.name for p in (state / "packages").glob(date_pattern + "/*/manifest.json")}
+        pending.update(p.parent.name for p in (state / "packages").glob(date_pattern + "/EN-PKG-*/receipt.json"))
+        pending.update(p.stem for p in (state / "archive-pointers").glob(date_pattern + "/*.json"))
+        ids = sorted(pending)
+    roots, order = [], {}
+    for pid in ids:
         if not package_ids:
             from .backlog import _trusted_consumed_pointer
             match = PACKAGE_ID.fullmatch(pid)
@@ -199,6 +192,10 @@ def select_bundle_roots(repo: Path, state: Path, *, date: str | None = None, sou
         if source_id and m["source_identity"].get("source_id") != source_id:
             continue
         roots.append(root)
+        if not package_ids:
+            order[root] = _capture_order(m)
+    if not package_ids:
+        roots.sort(key=order.__getitem__)
     legacy = list((state / "events").glob((requested_date or "*") + "/*.json"))
     return date, roots, legacy
 
@@ -295,25 +292,7 @@ def _web_teaching_context(state: Path) -> dict[str, bytes]:
 
 def web_reference_files(repo: Path, state: Path) -> dict[str, bytes]:
     """Freeze the instructions and existing point notes once for every part."""
-    paths = {
-        "contracts/typed-actions.md": "codex-skill-sources/kaoyan-english-daily-intake-curation/references/typed-actions-contract.md",
-        "contracts/sentence-support.schema.json": "schema/english_pipeline/sentence-support-proposal-v1.schema.json",
-        "contracts/formal-fields.json": "schema/english_pipeline/web-formal-fields.json",
-        "contracts/learning-event.schema.json": "schema/english_pipeline/learning-event-v1.schema.json",
-        "contracts/enhancement-deliverables.md": "web-projects/english/ENHANCEMENT_DELIVERABLES.md",
-        "contracts/point-personal-summary.md": "codex-skill-sources/kaoyan-english-intensive-reading/references/point-personal-summary.md",
-        "contracts/abc-priority-rules.md": "codex-skill-sources/kaoyan-english-vocab-export/references/abc-priority-rules.md",
-        "contracts/bbdc-export-format.md": "codex-skill-sources/kaoyan-english-vocab-export/references/bbdc-export-format.md",
-        "contracts/reference-grounded-examples.md": "schema/reference_grounded_examples.md",
-        "WEB_INSTRUCTIONS.txt": "web-projects/english/PROJECT_INSTRUCTIONS.txt",
-        "build_return.py": "scripts/build_english_web_return.py",
-    }
-    files = {name: (repo / path).read_bytes() for name, path in paths.items() if (repo / path).is_file()}
-    for member, template in (("WEB_INSTRUCTIONS.txt", "PROJECT_INSTRUCTIONS.txt"),
-                             ("contracts/enhancement-deliverables.md", "ENHANCEMENT_DELIVERABLES.md")):
-        default = repo / "schema/web-transport" / template
-        if member not in files and default.is_file():
-            files[member] = default.read_bytes()
+    files = transport_files(repo)
     files.update(_web_teaching_context(state))
     return files
 
@@ -322,7 +301,8 @@ def web_reference_files(repo: Path, state: Path) -> dict[str, bytes]:
 def bundle(repo: Path, state: Path, *, date: str | None = None, source_id: str | None = None,
            package_ids: list[str] | None = None, snapshot: dict[str, Any] | None = None,
            part_prompt: str | None = None, reference_files: dict[str, bytes] | None = None) -> dict[str, Any]:
-    requested_date = date
+    # An exact partition's date pins the ZIP identity, not a second study-day filter.
+    requested_date = None if package_ids and part_prompt is not None else date
     date, roots, legacy = select_bundle_roots(repo, state, date=date, source_id=source_id, package_ids=package_ids)
     if not roots:
         return {"status": "NOOP", "date": date,
@@ -352,22 +332,19 @@ def bundle(repo: Path, state: Path, *, date: str | None = None, source_id: str |
     files.update(web_reference_files(repo, state) if reference_files is None else reference_files)
     if part_prompt is not None:
         files["PART_PROMPT.txt"] = part_prompt.encode("utf-8")
-    core = {"schema_version": "english_web_bundle_v1", "contract_version": CONTRACT,
+    core = {"schema_version": BUNDLE_SCHEMA, "contract_version": CONTRACT,
             "subject": "english", "date": date, "timezone": "Asia/Shanghai",
             "selection": "exact_packages" if package_ids else "date_pending" if requested_date else "source_pending" if source_id else "all_pending",
             "study_date_filter": requested_date,
             "snapshot": snapshot, "packages": rows, "source_id_filter": source_id,
             "original_files": inventory(files)}
     bid = "EN-BUNDLE-" + object_sha256(core)[:24].upper()
-    template = {"schema_version": "english_web_advice_v1", "bundle_id": bid,
+    template = {"schema_version": ADVICE_SCHEMA, "bundle_id": bid,
                 "source_commit": snapshot["source_commit"], "items": items}
     files["advice.template.json"] = canonical_bytes(template)
     required_return_files = []
-    if "contracts/enhancement-deliverables.md" in files:
-        for name, schema, field in (
-            ("personal-summary", "english_personal_summary_draft_v1", "records"),
-            ("vocab-export", "english_vocab_export_draft_v1", "items"),
-        ):
+    if ENHANCEMENT in files:
+        for name, schema, field in DRAFTS:
             files[name + ".template.json"] = canonical_bytes({
                 "schema_version": schema, "bundle_id": bid,
                 "source_commit": snapshot["source_commit"],
@@ -422,7 +399,21 @@ def bundle_parts(repo: Path, state: Path, *, date: str | None = None, source_id:
                      "study_date": m["study_date"], "created_at": m["created_at"],
                      "text_bytes": sum(len(v) for k,v in content.items() if Path(k).suffix.lower() in {".json", ".txt", ".md", ".csv", ".jsonl"}),
                      "bytes": sum(map(len, content.values())), "attachments": len(m.get("attachments", []))})
+    budgets = {"max_packages": max_packages, "max_text_bytes": max_text_bytes,
+               "max_attachments": max_attachments, "max_bytes": max_bytes}
+    references = web_reference_files(repo, state)
+    collections = state / "web-review/collections"
+    # Old collections grouped by timestamp text but packed each ZIP in ID order.
+    # Only resume that layout for an existing frozen or partially written collection.
     rows.sort(key=lambda r: (r["source_id"], r["study_date"], r["created_at"], r["package_id"]))
+    identity = {"snapshot": snapshot, "budgets": budgets, "packing_date": packing_date,
+                "reference_files": inventory(references)}
+    collection_id = "EN-PARTS-" + object_sha256({**identity, "rows": rows})[:24].upper()
+    legacy_order = (collections / collection_id).is_dir()
+    if not legacy_order:
+        rows.sort(key=lambda r: (r["source_id"], _capture_order(r)))
+        ordered = {**identity, "rows": rows, "package_order": "capture_time_v1"}
+        collection_id = "EN-PARTS-" + object_sha256(ordered)[:24].upper()
     groups, current = [], []
     def oversized(group):
         return (len(group) > max_packages or sum(r["text_bytes"] for r in group) > max_text_bytes
@@ -435,35 +426,31 @@ def bundle_parts(repo: Path, state: Path, *, date: str | None = None, source_id:
         current.append(row)
     if current:
         groups.append(current)
-    budgets = {"max_packages": max_packages, "max_text_bytes": max_text_bytes,
-               "max_attachments": max_attachments, "max_bytes": max_bytes}
-    references = web_reference_files(repo, state)
-    collection_id = "EN-PARTS-" + object_sha256({"rows": rows, "snapshot": snapshot, "budgets": budgets,
-        "packing_date": packing_date, "reference_files": inventory(references)})[:24].upper()
-    destination = cold_directory(state / "web-review/collections" / collection_id, "collections", collection_id)
+    destination = cold_directory(collections / collection_id, "collections", collection_id)
     parts = []
     for number, group in enumerate(groups, 1):
-        prompt = (f"这是英语审阅集合 {collection_id} 的第 {number}/{len(groups)} 部分。\n"
-                  f"只处理本 ZIP manifest 中的 {len(group)} 个 capture；不要获取其他部分或扫描无关全库。\n"
-                  f"固定 Study Library 快照 {snapshot['source_commit']}，按本 ZIP 的 WEB_INSTRUCTIONS.txt 审阅。\n"
-                  "本 ZIP 的 PART_PROMPT.txt 和 WEB_INSTRUCTIONS.txt 优先于项目来源旧版规则。本批固定版本变为历史版时，允许 allow_historical=true 读取同版，不能切换版本。\n"
-                  "其他部分会在独立网页会话并行处理；每个 capture 只由所属部分负责。保留原始学习日期和证据。\n"
-                  "按本片词条、句式和文章来源查询必要历史。未命中时标未知，继续处理有原件依据的项。\n"
-                  "完整交付三项加强：advice.json 正式入库成稿、personal-summary-draft.json 按点个人摘要增量、vocab-export-draft.json 不背单词 A/B/C 导出成稿建议。\n"
-                  "分别填写三个模板并覆盖本片全部 capture；读取 contracts/enhancement-deliverables.md。现有个人摘要在 context/personal-summary/，只读相关点，不重复计作新学习。\n"
-                  "新增词条不分配正式 ID；对于已有词条/句式，给出当前部分证据支持的修改，不覆盖未读历史。\n"
-                  f"本部分独立返回 advice-part-{number:03d}.zip，保留自己的 bundle_id、input_zip_sha256 与 source_commit。\n"
-                  "使用包内 build_return.py 构建返回包。本地将串行核验和入库，网页不能直接写库。\n")
-        result = bundle(repo, state, package_ids=[r["package_id"] for r in group], snapshot=snapshot,
-                        part_prompt=prompt, reference_files=references)
+        prompt = (f"{collection_id} 第 {number}/{len(groups)} 部分\n"
+                  f"source_commit={snapshot['source_commit']} scope=manifest.packages count={len(group)}\n"
+                  f"protocol=WEB_INSTRUCTIONS.txt return=advice-part-{number:03d}.zip\n")
         prompt_path = destination / f"part-{number:03d}-prompt.txt"
         jwrite_path = destination / f"part-{number:03d}.zip"
+        group_ids = [r["package_id"] for r in group]
+        part_date = packing_date
+        if legacy_order and jwrite_path.is_file():
+            previous, frozen = checked_zip(jwrite_path)
+            if (previous.get("snapshot") != snapshot or "PART_PROMPT.txt" not in frozen
+                    or [r["package_id"] for r in previous["packages"]] != sorted(group_ids)):
+                raise IdempotencyConflict("frozen web part differs from selected packages or snapshot")
+            part_date = previous["date"]
+            prompt = frozen["PART_PROMPT.txt"].decode("utf-8")
+        result = bundle(repo, state, date=part_date, package_ids=sorted(group_ids) if legacy_order else group_ids,
+                        snapshot=snapshot, part_prompt=prompt, reference_files=references)
         # A copy preserves the exact input ZIP hash used by the native return contract.
         immutable(jwrite_path, Path(result["zip_path"]).read_bytes())
         immutable(prompt_path, prompt.encode("utf-8"))
         parts.append({"part": number, "bundle_id": result["bundle_id"], "zip_path": str(jwrite_path),
                       "zip_sha256": result["zip_sha256"], "prompt_path": str(prompt_path), "prompt": prompt,
-                      "source_id": group[0]["source_id"], "package_ids": [r["package_id"] for r in group],
+                      "source_id": group[0]["source_id"], "package_ids": group_ids,
                       "study_dates": sorted({r["study_date"] for r in group}),
                       "raw_text_bytes": sum(r["text_bytes"] for r in group),
                       "oversized_single_capture": oversized(group)})
@@ -476,42 +463,31 @@ def bundle_parts(repo: Path, state: Path, *, date: str | None = None, source_id:
               "package_count": len(actual), "part_count": len(parts), "parts": parts,
               "legacy_event_count": len(legacy), "formal_write_count": 0}
     jwrite(destination / "manifest.json", result)
-    return {**result, "manifest_path": str(destination / "manifest.json")}
+    return {**result, "manifest_path": str(destination / "manifest.json"),
+            "web_project_url": os.environ.get("ENGLISH_WEB_PROJECT_URL")}
 
 
 @cold_artifacts("prepare_return")
 def prepare_return(repo: Path, state: Path, path: Path) -> dict[str, Any]:
     manifest, files = checked_zip(path)
-    if (manifest.get("schema_version") != "english_web_return_v1"
+    if (manifest.get("schema_version") != RETURN_SCHEMA
             or manifest.get("subject") != "english" or manifest.get("contract_version") != CONTRACT):
         raise ValidationError("not an English web-review return ZIP")
     bid = manifest.get("bundle_id", "")
-    if not re.fullmatch(r"EN-BUNDLE-[A-F0-9]{24}", bid):
+    if not isinstance(bid, str) or not re.fullmatch(r"EN-BUNDLE-[A-F0-9]{24}", bid):
         raise ValidationError("invalid original bundle ID")
     original_path = state / "web-review/bundles" / bid / "study.zip"
-    original, original_files = checked_zip(original_path)
+    original = checked_zip(original_path)[0]
     if manifest.get("input_zip_sha256") != file_sha256(original_path):
         raise ValidationError("return ZIP does not bind the original study ZIP bytes")
+    if original.get("bundle_id") != bid:
+        raise ValidationError("original bundle ID differs")
+    try:
+        items = validate_return(original, files)
+    except ValueError as exc:
+        raise ValidationError(str(exc)) from exc
     if manifest.get("source_commit") != original["snapshot"]["source_commit"]:
         raise ValidationError("return uses a different MCP snapshot")
-    advice = json.loads(files.get("advice.json", b"null"))
-    if (not isinstance(advice, dict) or advice.get("schema_version") != "english_web_advice_v1"
-            or advice.get("bundle_id") != bid or advice.get("source_commit") != manifest["source_commit"]):
-        raise ValidationError("advice identity or version differs")
-    bindings = {r["package_id"]: r for r in original["packages"]}
-    items = advice.get("items")
-    if not isinstance(items, list) or len(items) != len(bindings) or {i.get("package_id") for i in items} != set(bindings):
-        raise ValidationError("advice must cover the exact input package set once")
-    for item in items:
-        if item.get("package_sha256") != bindings[item["package_id"]]["package_sha256"]:
-            raise ValidationError("advice package hash differs")
-        for key in ("study_date", "source_id", "formal_status"):
-            if item.get(key) != bindings[item["package_id"]].get(key):
-                raise ValidationError("advice changed an original package identity or formal status")
-        if item.get("decision") not in {"propose", "skip", "needs_context", "already_formal"}:
-            raise ValidationError("invalid web item decision")
-        if not isinstance(item.get("actions"), list) or not isinstance(item.get("reason"), str):
-            raise ValidationError("advice actions/reason are missing")
     rid = "EN-RETURN-" + file_sha256(path)[:24].upper()
     target = cold_directory(state / "web-review/returns" / rid, "returns", rid)
     immutable(target / "return.zip", path.read_bytes())

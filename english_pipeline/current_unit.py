@@ -17,6 +17,7 @@ from urllib.parse import unquote, urlparse
 from zoneinfo import ZoneInfo
 
 from .constants import REPO_ROOT
+from .display_assets import PROTECTED_ROLES
 from .errors import IdempotencyConflict, PipelineError, SourceHashMismatch, ValidationError
 from .packages import _ATTACHMENT_ROLES, create_conversation_package, unit_binding_path
 from .reading_preparation import DEFAULT_OUTPUT, SCHEMA as READING_SCHEMA, UnknownReadingSource, query
@@ -231,7 +232,43 @@ def _sent_unit(args, trace, start, end):
     return readings[-1]
 
 
-def source_for(args, observed=None) -> dict:
+def _question_unit(value):
+    return re.match(r"^(Q\d+)(?:-|$)", value.strip(), re.I) if isinstance(value, str) else None
+
+
+def capture_identity_issue(source, attachments=None) -> str | None:
+    """Check structured evidence only. Historical readers can preserve the sealed bytes and fail closed."""
+    question = source.get("question_id")
+    if question is not None and (not isinstance(question, str) or not question.strip()):
+        return "question_id must be a nonempty string when supplied"
+    if (not question and source.get("source_kind") in ("article", "user_provided")
+            and any(_question_unit(source.get(field)) for field in ("unit_id", "sentence_id"))):
+        return "a question unit cannot be an ordinary article sentence"
+    if source.get("answer_exposure") != "protected":
+        if source.get("source_kind") == "explanation":
+            return "an explanation must preserve protected answer exposure"
+        if isinstance(attachments, list) and any(
+                isinstance(a, dict) and isinstance(a.get("role"), str) and a["role"] in PROTECTED_ROLES
+                for a in attachments):
+            return "a solution or explanation image requires protected answer exposure"
+    return None
+
+
+def _message_origin(message: dict, session_id: str) -> tuple[str, str | int] | None:
+    """Use exact message IDs or the two native exports' original line locators."""
+    mid = message.get("message_id")
+    metadata = message.get("metadata") or {}
+    line = metadata.get("rollout_line")
+    turn = metadata.get("turn_id")
+    if type(line) is int and line > 0 and (
+            not mid or mid == f"{session_id}:line-{line}" or (turn and mid == f"{turn}:line-{line}")):
+        return ("line", line)
+    if isinstance(mid, str) and mid.strip():
+        return ("id", mid)
+    return None
+
+
+def source_for(args, observed=None, *, selected=None) -> dict:
     source = {"review_route": args.review_route or "local", "source_kind": args.source_kind,
               "answer_exposure": args.answer_exposure, "unit_id": args.unit_id}
     if args.source_id:
@@ -279,7 +316,7 @@ def source_for(args, observed=None) -> dict:
                 raise ValidationError("source kind conflicts with the exact prepared unit")
             source["source_sentence"] = unit["text"]
             for key in ("sentence_id", "paragraph_id", "question_id"):
-                if unit.get(key):
+                if unit.get(key) or (key == "question_id" and unit.get(key) is not None):
                     source[key] = unit[key]
             if unit.get("paragraph_id") and record["paragraphs"]:
                 source["paragraph_context"] = next(p["text"] for p in record["paragraphs"] if p["paragraph_id"] == unit["paragraph_id"])
@@ -294,17 +331,17 @@ def source_for(args, observed=None) -> dict:
                           source_sentence="\n".join(unit["text"] for unit in questions[0]["units"]))
         else:
             raise ValidationError("unit is not present in the named prepared article")
-        if source.get("question_id") and record["questions"]:
-            source["question_context"] = next(q for q in record["questions"] if q["question_id"] == source["question_id"])
     else:
         if args.source_hash:
             source["source_hash"] = args.source_hash.removeprefix("sha256:")
         source["sentence_id"] = args.unit_id
-        question = re.match(r"^(Q\d+)(?:-|$)", args.unit_id)
-        if question:
-            if args.source_kind in {"article", "user_provided"}:
-                raise ValidationError("a question unit cannot be an ordinary article sentence")
-            source["question_id"] = question.group(1)
+        question = _question_unit(args.unit_id)
+        if question and args.source_kind not in {"article", "user_provided"}:
+            source["question_id"] = question.group(1).upper()
+    if issue := capture_identity_issue(source):
+        raise ValidationError(issue)
+    if record is not None and source.get("question_id") and record["questions"]:
+        source["question_context"] = next(q for q in record["questions"] if q["question_id"] == source["question_id"])
     supplied = args.source_text_file.read_bytes().decode("utf-8") if args.source_text_file else args.source_text
     if supplied is not None:
         if source.get("source_sentence") and source["source_sentence"] != supplied:
@@ -312,22 +349,28 @@ def source_for(args, observed=None) -> dict:
         source["source_sentence"] = supplied
     if source.get("source_sentence"):
         source["sentence_sha256"] = sentence_sha256(source["source_sentence"])
-    if args.source_kind == "explanation" and args.answer_exposure != "protected":
-        raise ValidationError("an explanation must preserve protected answer exposure")
     if args.supplement_of:
         if any(not re.fullmatch(r"EN-PKG-[0-9]{8}-[A-F0-9]{16}", pid) for pid in args.supplement_of):
             raise ValidationError("supplement-of must be an exact existing package ID")
         state = (args.state_dir or args.repo_root / "intake").resolve()
         hashes = {}
+        origins = {_message_origin(message, args.session_id) for message in selected or ()}
+        origins.discard(None)
         for pid in dict.fromkeys(args.supplement_of):
             date_token = pid.split("-")[2]
             day = f"{date_token[:4]}-{date_token[4:6]}-{date_token[6:]}"
             if not ((state / "packages" / day / pid).is_dir()
                     or (state / "archive-pointers" / day / f"{pid}.json").is_file()):
                 raise ValidationError("supplement-of has no existing package or archive pointer")
-            receipt = load_json(package_root(state, args.repo_root, pid) / "receipt.json")
+            root = package_root(state, args.repo_root, pid)
+            receipt = load_json(root / "receipt.json")
             if receipt["package_id"] != pid:
                 raise ValidationError("supplement-of package identity mismatch")
+            if origins and receipt.get("thread_ref_sha256") == text_sha256("codex-thread:" + args.session_id):
+                prior = load_json(root / "conversation.json")["messages"]
+                if any(_message_origin(message, args.session_id) in origins for message in prior):
+                    raise IdempotencyConflict(
+                        f"supplement overlaps original messages in {pid}; select only new events")
             hashes[pid] = receipt["package_sha256"]
         source["prior_package_ids"] = args.supplement_of
         source["prior_package_sha256s"] = hashes
@@ -359,10 +402,10 @@ def parser() -> argparse.ArgumentParser:
     return p
 
 
-def _source_for_save(args, state: Path, thread_ref: str, key: str, day: str, trace, start, end) -> dict:
+def _source_for_save(args, state: Path, thread_ref: str, key: str, day: str, trace, start, end, selected) -> dict:
     binding_path = unit_binding_path(state, text_sha256(thread_ref), key)
     if not binding_path.exists():
-        return source_for(args, _sent_unit(args, trace, start, end))
+        return source_for(args, _sent_unit(args, trace, start, end), selected=selected)
     binding = load_json(binding_path)
     pid = binding.get("package_id", "")
     if (not re.fullmatch(r"EN-PKG-[0-9]{8}-[A-F0-9]{16}", pid)
@@ -372,10 +415,18 @@ def _source_for_save(args, state: Path, thread_ref: str, key: str, day: str, tra
     if not ((state / "packages" / day / pid).exists()
             or (state / "archive-pointers" / day / f"{pid}.json").exists()):
         # A crash after reserving the key can leave no sealed source yet.
-        return source_for(args, _sent_unit(args, trace, start, end))
+        return source_for(args, _sent_unit(args, trace, start, end), selected=selected)
     root = package_root(state, args.repo_root, pid)
     if load_json(root / "receipt.json").get("request_sha256") != binding.get("request_sha256"):
         raise ValidationError("the sealed source is not bound to this unit receipt")
+    if pid in args.supplement_of:
+        raise IdempotencyConflict(f"supplement overlaps its own sealed unit {pid}; select only new events")
+    if args.supplement_of:
+        # An exact retry can use the sealed unit even if a parent has since moved.
+        prior = load_json(root / "conversation.json")["messages"]
+        if ([_message_origin(m, args.session_id) for m in prior]
+                != [_message_origin(m, args.session_id) for m in selected]):
+            raise IdempotencyConflict(f"supplement selection differs from sealed unit {pid}; select only new events")
     frozen = load_json(root / "source.json")["identity"]
     requested = {"unit_id": args.unit_id, "source_kind": args.source_kind,
                  "answer_exposure": args.answer_exposure,
@@ -452,7 +503,7 @@ def run(args) -> dict:
     start = selected[0]["metadata"]["rollout_line"]
     key = "EN-UNIT-" + object_sha256([args.session_id, start])[:24].upper()
     thread_ref = "codex-thread:" + args.session_id
-    source = _source_for_save(args, state, thread_ref, key, min(dates), trace, start, end)
+    source = _source_for_save(args, state, thread_ref, key, min(dates), trace, start, end, selected)
     with tempfile.TemporaryDirectory(prefix="english-unit-") as temporary:
         attachments, missing = collect_attachments(selected, args.image_role, Path(temporary),
             explicit_paths={path.resolve() for _, path in args.attachment})
@@ -479,8 +530,8 @@ def run(args) -> dict:
                 missing.append(f"attachments.{role}.{path.name}.original_unavailable")
             elif not any(Path(a["path"]).resolve() == path.resolve() and a["role"] == role for a in attachments):
                 attachments.append(_attachment_input(path, role))
-        if any(a["role"] == "explanation_image" for a in attachments) and args.answer_exposure != "protected":
-            raise ValidationError("an explanation image requires protected answer exposure")
+        if issue := capture_identity_issue(source, attachments):
+            raise ValidationError(issue)
         if not source.get("source_sentence"):
             missing.append("source.source_sentence")
         if source.get("source_read"):

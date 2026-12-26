@@ -18,6 +18,7 @@
     "formal_files_changed": {"type": "boolean"}, "formal_write_count": {"type": "integer", "minimum": 0},
     "archive_status": {"enum": ["not_started", "pending"]},
     "workflow_status": {"type": "string"},
+    "local_quality_policy": {"const": "native_teaching_readback_v1"},
     "support_preflight_receipt_id": {"type": "string"},
     "support_preflight_receipt_path": {"type": "string"},
     "support_preflight_receipt_sha256": {"$ref": "#/$defs/sha256"},
@@ -34,6 +35,9 @@
     "action_results": {"type": "array", "items": {"$ref": "#/$defs/actionResult"}},
     "package_dispositions": {"type": "object", "additionalProperties": {"enum": ["completed", "needs_user", "incomplete"]}},
     "validation": {"type": "object"}, "error": {"type": "string"}
+  },
+  "dependentSchemas": {
+    "local_quality_policy": {"properties": {"mode": {"const": "apply"}}}
   },
   "$defs": {
     "sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},

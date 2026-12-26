@@ -18,6 +18,48 @@ from english_pipeline.runtime_paths import (
 from english_pipeline.errors import PipelineError
 
 
+RESOURCES = (
+    "kaoyan-english-intensive-reading/scripts/english_skill.py",
+    "kaoyan-english-intensive-reading/scripts/render_sentence_diagram.py",
+    "kaoyan-english-intensive-reading/assets/sentence-diagram.html",
+    "kaoyan-english-intensive-reading/assets/question-diagram.html",
+    "kaoyan-english-intensive-reading/assets/reading-evidence.html",
+    "kaoyan-english-intensive-reading/references/LICENSE-baoyu-format-markdown.txt",
+)
+
+
+def direct_path(path: Path) -> bool:
+    """Reject redirected roots or parents, allowing Darwin's normal temp directories."""
+    for part in [path, *path.parents]:
+        if not part.is_symlink():
+            continue
+        if (sys.platform == "darwin" and str(part) in ("/var", "/tmp")
+                and os.readlink(part) in ("private/" + part.name, "/private/" + part.name)):
+            continue
+        return False
+    return True
+
+
+def check_installed_resources(source: Path, installed: Path) -> dict:
+    """Verify the executable assets independently of the user's installed-only skill text."""
+    from english_pipeline.util import file_sha256
+
+    differences = []
+    for relative in RESOURCES:
+        try:
+            left, right = source / relative, installed / relative
+            for base, member in ((source, left), (installed, right)):
+                if (not direct_path(base) or member.resolve() != base.resolve() / relative or not member.is_file()
+                        or member.stat().st_size == 0):
+                    raise ValueError("missing or indirect resource")
+            if file_sha256(left) != file_sha256(right):
+                differences.append(relative)
+        except (OSError, ValueError, RuntimeError):
+            differences.append(relative)
+    return {"status": "FAIL" if differences else "PASS",
+            "checked": len(RESOURCES), "differences": differences}
+
+
 def paths() -> dict:
     bridge = bridge_root()
     venv = bridge / ".venv-study-mcp/bin/python"
@@ -95,13 +137,13 @@ def check() -> dict:
              "kaoyan-english-web-bundle", "kaoyan-english-web-return")
     for name in names:
         base = codex_home() / "skills" / name
-        read(base / "SKILL.md", "installed_skill")
+        read(base / "SKILL.md", "installed_skill", required=False)
         for path in sorted((base / "references").glob("*.md")):
-            read(path, "skill_reference")
-    diagram = codex_home() / "skills/kaoyan-english-intensive-reading"
-    for relative in ("scripts/render_sentence_diagram.py", "assets/sentence-diagram.html",
-                     "assets/question-diagram.html", "assets/reading-evidence.html"):
-        read(diagram / relative, "diagram")
+            read(path, "skill_reference", required=False)
+    assets = ROOT / "codex-skill-sources"
+    for relative in RESOURCES:
+        bundled = assets / relative
+        read(bundled if bundled.is_file() else codex_home() / "skills" / relative, "reader_resource")
     volume = {"available": False}
     try:
         from english_pipeline.cold_storage import ensure_output, PRODUCTION_COLD_ROOT

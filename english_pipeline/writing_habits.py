@@ -1,6 +1,7 @@
 """The learner's confirmed writing choices, kept separately from teaching style and performance."""
 from datetime import datetime, timezone
 from pathlib import Path
+import re
 
 from .util import (atomic_write_bytes, canonical_bytes, atomic_write_json, exclusive_lock, file_sha256, learner_quote_at,
                    load_json, object_sha256, parse_iso_date, text_sha256)
@@ -50,9 +51,11 @@ def choice(host, session, raw, resolve, versions=None, *, repo=None):
           "常用写法须注明采用的词句及其适用条件")
     row, confirmation = resolve(raw.get("confirmation"),"user")
     evidence = resolve(raw["reference"],None)[1] if raw.get("reference") else None
-    if action=="select" and not evidence:
-        valid(raw["expression"].casefold() in confirmation["quote"].casefold(),
-              "本人用“这个”等表述时，请绑定所选候选的原文")
+    if action=="select":
+        quote = (evidence or confirmation)["quote"]
+        expression = raw["expression"].strip().casefold()
+        valid(re.search(r"(?<![a-z0-9])" + re.escape(expression) + r"(?![a-z0-9])", quote.casefold()),
+              "所选表达须出现在本人确认或所指候选的引文中")
     version = (versions or {}).get(row["message_id"],{})
     at = version.get("source_updated_at") or row.get("metadata",{}).get("host_updated_at") or row["created_at"]
     valid(version.get("number",1)<=1 or version.get("source_updated_at"),"修改过的确认消息需核修改时间")

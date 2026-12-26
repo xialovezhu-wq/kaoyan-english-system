@@ -139,7 +139,20 @@
     "web_review_id": {
       "type": "string",
       "pattern": "^EN-REVIEW-[A-F0-9]{24}$"
+    },
+    "local_review_id": {
+      "type": "string",
+      "pattern": "^EN-LOCAL-REVIEW-[A-F0-9]{24}$",
+      "maxLength": 40
+    },
+    "reading_followup_contract": {
+      "const": "english-reading-original-turns/1"
     }
+  },
+  "not": {"required": ["web_review_id", "local_review_id"]},
+  "dependentSchemas": {
+    "local_review_id": {"properties": {"status": {"const": "frozen"}}},
+    "reading_followup_contract": {"properties": {"status": {"const": "frozen"}}}
   },
   "$defs": {
     "sha256": {

@@ -7,6 +7,10 @@ from typing import Any
 
 from .errors import IdempotencyConflict, ValidationError
 from .packages import _write_immutable, validate_conversation_package
+from .sources import (
+    UnregisteredArticle, _metadata, package_article_binding, package_article_ids,
+    package_belongs_to_article, resolve_article_source,
+)
 from .util import (
     atomic_write_json,
     atomic_write_text,
@@ -44,8 +48,17 @@ def _safe_id(value: str, *, label: str) -> str:
     return cleaned
 
 
+def _check_destination(path: Path) -> None:
+    # Both the article and generated asset directories can be redirected by a parent link.
+    try:
+        if path.resolve() != path:
+            raise ValidationError("display asset destination must not follow a symbolic link")
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise ValidationError("invalid display asset destination") from exc
+
+
 def _repo_relative_file(repo_root: Path, locator: Any, *, required: bool) -> Path | None:
-    if locator in {None, ""}:
+    if locator is None or locator == "":
         if required:
             raise ValidationError("display asset target article is required")
         return None
@@ -54,15 +67,34 @@ def _repo_relative_file(repo_root: Path, locator: Any, *, required: bool) -> Pat
     relative = Path(locator)
     if relative.is_absolute() or ".." in relative.parts:
         raise ValidationError("display asset target article must be repository-relative")
-    root = repo_root.resolve(strict=True)
-    try:
-        resolved = (root / relative).resolve(strict=True)
-        resolved.relative_to(root)
-    except (OSError, ValueError) as exc:
-        raise ValidationError("display asset target article is outside the repository") from exc
-    if resolved.is_symlink() or not resolved.is_file():
+    if relative.parts[:1] != ("articles",) or relative.suffix != ".md":
+        raise ValidationError("source_article must name an English article Markdown file")
+    target = repo_root / relative
+    _check_destination(target)
+    if not target.is_file():
         raise ValidationError("display asset target article must be a regular file")
-    return resolved
+    return target
+
+
+def _check_article_binding(repo: Path, article: Path, source: dict[str, Any]) -> None:
+    source_id = source.get("source_id")
+    if not isinstance(source_id, str) or not source_id.strip():
+        raise ValidationError("display asset target article is missing its source identity")
+    try:
+        binding = resolve_article_source(repo, article.relative_to(repo).as_posix())
+    except UnregisteredArticle:
+        # Standalone Markdown captures predate the catalog. They cannot take over a registered ID.
+        if package_article_binding(repo, source_id, required=False).get("source_article"):
+            raise ValidationError("display asset package belongs to another article")
+        text = article.read_text(encoding="utf-8")
+        binding = {"source_id": _metadata(text, "source_id") or source_id,
+                   "reference_id": _metadata(text, "reference_id"),
+                   "source_hash": (_metadata(text, "source_hash") or "").removeprefix("sha256:")}
+    if (not package_belongs_to_article(source, binding)
+            or source.get("article_id") and source["article_id"] not in package_article_ids(binding)
+            or source.get("reference_id") and binding.get("reference_id") and source["reference_id"] != binding["reference_id"]
+            or source.get("source_binding") not in (None, binding)):
+        raise ValidationError("display asset package belongs to another article")
 
 
 def _extension(row: dict[str, Any]) -> str:
@@ -113,6 +145,8 @@ def build_display_asset_plan(
         raise ValidationError("conversation package source identity is invalid")
     source_id = _safe_id(str(source.get("source_id") or manifest["package_id"]), label="source_id")
     article_path = _repo_relative_file(repo, source.get("source_article"), required=False)
+    if article_path is not None:
+        _check_article_binding(repo, article_path, source)
     article_relative = article_path.relative_to(repo).as_posix() if article_path else None
     rows: list[dict[str, Any]] = []
     for attachment in manifest.get("attachments", []):
@@ -155,6 +189,8 @@ def build_display_asset_plan(
                 package_id=manifest["package_id"],
                 article_path=article_path,
             )
+            _check_destination(stable)
+            _check_destination(host)
             host_path = host.relative_to(repo).as_posix()
         rows.append(
             {
@@ -204,13 +240,15 @@ def build_display_asset_plan(
 def _replace_managed_block(text: str, package_id: str, block: str) -> str:
     begin = _BEGIN.format(package_id=package_id)
     end = _END.format(package_id=package_id)
-    pattern = re.compile(re.escape(begin) + r".*?" + re.escape(end) + r"\n?", re.DOTALL)
-    matches = list(pattern.finditer(text))
-    if len(matches) > 1:
-        raise ValidationError("article contains duplicate managed display blocks")
-    if matches:
-        return text[: matches[0].start()] + block + text[matches[0].end() :]
-    return text.rstrip() + "\n\n" + block
+    if begin in text or end in text:
+        if (text.count(begin) != 1 or text.count(end) != 1
+                or block.removesuffix("\n") not in text.replace("\r\n", "\n")):
+            raise ValidationError("article contains a conflicting managed display block")
+        return text
+    separator = "\n" if text.endswith("\n") else "\n\n"
+    if text.endswith(("\n\n", "\r\n\r\n")):
+        separator = ""
+    return text + separator + block
 
 
 def _render_article_block(plan: dict[str, Any]) -> str:
@@ -322,6 +360,10 @@ def publish_display_assets(
     if receipt_path.is_file():
         validate_display_asset_closure(state_dir, repo, package, receipt_path)
         return receipt_path, load_json(receipt_path)
+    article = _repo_relative_file(repo, plan.get("target_article_relative_path"), required=False)
+    if article is not None:
+        original = article.read_bytes().decode("utf-8")
+        updated = _replace_managed_block(original, plan["package_id"], _render_article_block(plan))
     promoted = [row for row in plan["assets"] if row["disposition"] == "promoted"]
     for row in promoted:
         source = package / row["package_relative_path"]
@@ -338,12 +380,10 @@ def publish_display_assets(
         raise SimulatedDisplayAssetFailure(str(plan_path))
 
     host_paths: list[Path] = []
-    article_relative = plan.get("target_article_relative_path")
-    if article_relative:
-        article = _repo_relative_file(repo, article_relative, required=True)
-        assert article is not None
-        original = article.read_text(encoding="utf-8")
-        updated = _replace_managed_block(original, plan["package_id"], _render_article_block(plan))
+    if article is not None:
+        _check_destination(article)
+        if article.read_bytes() != original.encode("utf-8"):
+            raise IdempotencyConflict("display asset article changed during publication")
         if updated != original:
             atomic_write_text(article, updated)
         host_paths.append(article)

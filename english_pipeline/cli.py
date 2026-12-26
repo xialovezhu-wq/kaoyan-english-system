@@ -717,6 +717,9 @@ def _capture_request(args: argparse.Namespace, repo_root: Path) -> dict[str, Any
         raise ValidationError("review_route must be web or local")
     if source.get("source_kind") not in {"article", "question", "option", "explanation", "user_provided"} or source.get("answer_exposure") not in {"answer_free", "protected"}:
         raise ValidationError("capture requires explicit source_kind and answer_exposure in both JSON and direct-flag routes")
+    from .current_unit import capture_identity_issue
+    if issue := capture_identity_issue(source, request.get("attachments")):
+        raise ValidationError(issue)
     if source.get("source_article"):
         from .sources import resolve_article_source
         binding = resolve_article_source(repo_root, source["source_article"])
@@ -791,9 +794,10 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             if len(raw) > 32768:
                 raise ValidationError("tense input exceeds 32768 bytes")
             request = json.loads(raw)
-            if not isinstance(request, dict) or request.get("schema_version") != INPUT_SCHEMA:
+            if (not isinstance(request, dict) or request.keys() != {"schema_version", "cases"}
+                    or request["schema_version"] != INPUT_SCHEMA):
                 raise ValidationError("invalid tense timeline schema")
-            cases = request.get("cases")
+            cases = request["cases"]
         return render(repo_root, cases, args.output, args.inline_root, lesson_page=getattr(args, "lesson_page", False))
     if args.command == "inspect-memory-use":
         from .memory_use import replay

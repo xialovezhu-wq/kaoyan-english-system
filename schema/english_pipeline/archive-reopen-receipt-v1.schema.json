@@ -14,6 +14,7 @@
     "locator_path": {"type": "string"},
     "locator_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
     "archive_relative_path": {"type": "string"},
+    "retrieval_keys": {"type": "array", "minItems": 2, "items": {"type": "string", "minLength": 1}},
     "selected_messages": {"type": "array"},
     "selected_attachments": {"type": "array"},
     "whole_volume_scanned": {"const": false},

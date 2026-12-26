@@ -40,32 +40,198 @@
         "type": "object",
         "required": ["action_id", "action_type", "reason", "evidence_refs"],
         "properties": {
-          "evidence_refs": {
-            "type": "array",
-            "minItems": 1,
-            "items": {"$ref": "#/$defs/evidenceRef"}
+          "action_id": {},
+          "action_type": {"type": "string"},
+          "reason": {},
+          "evidence_refs": {"$ref": "#/$defs/evidenceRefs"}
+        },
+        "oneOf": [
+          {
+            "required": ["row"],
+            "properties": {
+              "action_type": {"const": "master_bank_insert"},
+              "row": {"$ref": "#/$defs/masterRow"}
+            }
+          },
+          {
+            "required": ["record_id", "updates"],
+            "properties": {
+              "action_type": {"const": "master_bank_update"},
+              "record_id": {},
+              "updates": {"$ref": "#/$defs/masterUpdates"}
+            }
+          },
+          {
+            "required": ["mastery_evidence_kind", "row"],
+            "properties": {
+              "action_type": {"const": "mastered_insert"},
+              "mastery_evidence_kind": {"const": "independent_correct_use"},
+              "row": {"$ref": "#/$defs/masteredRow"}
+            }
+          },
+          {
+            "required": ["fields"],
+            "properties": {
+              "action_type": {"const": "sentence_pattern_append"},
+              "fields": {"$ref": "#/$defs/spFields"}
+            }
+          },
+          {
+            "required": ["existing_sp_id", "additions"],
+            "properties": {
+              "action_type": {"const": "sentence_pattern_merge"},
+              "existing_sp_id": {"type": "string", "pattern": "^SP-\\d{3,}$"},
+              "additions": {"$ref": "#/$defs/spAdditions"}
+            }
+          },
+          {
+            "required": ["item", "bank_id", "sentence_evidence"],
+            "properties": {
+              "action_type": {"const": "review_exclusion_append"},
+              "item": {}, "bank_id": {}, "sentence_evidence": {}
+            }
+          },
+          {
+            "required": ["item", "bank_id", "sentence_evidence"],
+            "properties": {
+              "action_type": {"const": "review_reactivation_append"},
+              "item": {}, "bank_id": {}, "sentence_evidence": {}
+            }
+          },
+          {
+            "required": ["event"],
+            "properties": {
+              "action_type": {"const": "learning_event_append"},
+              "event": {"type": "object"}
+            }
+          },
+          {
+            "required": ["target", "item"],
+            "properties": {
+              "action_type": {"const": "skip_duplicate"},
+              "target": {}, "item": {}
+            }
           }
-        }
+        ],
+        "unevaluatedProperties": false
       }
     },
     "unresolved": {
       "type": "array",
       "items": {
         "type": "object",
+        "additionalProperties": false,
         "required": ["action_id", "status", "reason", "evidence_refs", "target", "item"],
         "properties": {
+          "action_id": {},
           "status": {"const": "needs_user"},
-          "evidence_refs": {
-            "type": "array",
-            "minItems": 1,
-            "items": {"$ref": "#/$defs/evidenceRef"}
-          }
+          "reason": {},
+          "evidence_refs": {"$ref": "#/$defs/evidenceRefs"},
+          "target": {},
+          "item": {}
         }
       }
     }
   },
   "$defs": {
     "sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+    "nonblankText": {"type": "string", "pattern": "\\S"},
+    "appearCount": {"type": "integer", "minimum": 1},
+    "useCount": {"type": "integer", "minimum": 0},
+    "textList": {"type": "array", "items": {"type": "string"}},
+    "masterRow": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id", "date", "type", "item", "source_article", "source_sentence", "meaning",
+        "usage", "writing_value", "tags", "review_note", "appear_count", "last_seen"
+      ],
+      "properties": {
+        "id": {"enum": ["", null]},
+        "date": {},
+        "type": {"enum": ["写作表达", "单词", "句型", "熟词僻义", "词组", "长难句"]},
+        "item": {},
+        "source_article": {},
+        "source_sentence": {"$ref": "#/$defs/nonblankText"},
+        "meaning": {},
+        "usage": {},
+        "writing_value": {"enum": ["一般", "不建议", "适合"]},
+        "tags": {},
+        "review_note": {},
+        "appear_count": {"$ref": "#/$defs/appearCount"},
+        "last_seen": {}
+      }
+    },
+    "masterUpdates": {
+      "type": "object",
+      "additionalProperties": false,
+      "minProperties": 1,
+      "properties": {
+        "meaning": {"$ref": "#/$defs/nonblankText"},
+        "source_sentence": {"$ref": "#/$defs/nonblankText"},
+        "usage": {},
+        "tags": {},
+        "review_note": {},
+        "appear_count": {"$ref": "#/$defs/appearCount"},
+        "last_seen": {}
+      }
+    },
+    "masteredRow": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["item", "matched_id", "matched_type", "mastered_date", "evidence_sentence", "evidence_context", "proof_note"],
+      "properties": {
+        "item": {"$ref": "#/$defs/nonblankText"},
+        "matched_id": {},
+        "matched_type": {},
+        "mastered_date": {},
+        "evidence_sentence": {"$ref": "#/$defs/nonblankText"},
+        "evidence_context": {"$ref": "#/$defs/nonblankText"},
+        "proof_note": {"$ref": "#/$defs/nonblankText"}
+      }
+    },
+    "spFields": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "title", "骨架", "难度等级", "基本句型", "从句类型", "场景标签", "可复用程度", "中文解释",
+        "结构拆解", "生成模板", "相关词汇/搭配", "常用变体", "来源与示例", "use_count", "last_used"
+      ],
+      "properties": {
+        "title": {"not": {"type": "string", "pattern": "\\bSP-\\d{3,}\\b"}},
+        "骨架": {},
+        "难度等级": {},
+        "基本句型": {},
+        "从句类型": {},
+        "场景标签": {},
+        "可复用程度": {},
+        "中文解释": {},
+        "结构拆解": {"type": "array"},
+        "生成模板": {},
+        "相关词汇/搭配": {},
+        "常用变体": {},
+        "来源与示例": {"type": "array"},
+        "use_count": {"$ref": "#/$defs/useCount"},
+        "last_used": {}
+      }
+    },
+    "spAdditions": {
+      "type": "object",
+      "additionalProperties": false,
+      "minProperties": 1,
+      "properties": {
+        "来源与示例": {"$ref": "#/$defs/textList"},
+        "常用变体": {"$ref": "#/$defs/textList"},
+        "相关词汇/搭配": {"$ref": "#/$defs/textList"},
+        "use_count_increment": {"$ref": "#/$defs/useCount"},
+        "last_used": {}
+      }
+    },
+    "evidenceRefs": {
+      "type": "array",
+      "minItems": 1,
+      "items": {"$ref": "#/$defs/evidenceRef"}
+    },
     "evidenceRef": {
       "type": "object",
       "additionalProperties": false,

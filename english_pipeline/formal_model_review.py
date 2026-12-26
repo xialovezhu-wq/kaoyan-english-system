@@ -15,7 +15,7 @@ from typing import Any
 from .cold_storage import cold_artifacts, cold_directory, guard_write
 from .constants import MASTER_HEADER
 from .errors import FormalModelReviewPending, ValidationError
-from .formal import read_csv, resolve_formal_paths
+from .formal import SP_ID_PATTERN, read_csv, resolve_formal_paths
 from .formal_review_evidence import SECRET, frozen_messages, message_ref, select_evidence
 from .memory_store import search_tokens
 from .runtime_paths import bridge_root
@@ -182,9 +182,9 @@ def _formal_candidates(repo: Path, manifest: dict[str, Any], paths=None) -> list
                            "article": article if len(article.encode()) <= 512 else "",
                            "_source_sentence": row["source_sentence"], "_type": row["type"]})
     pattern = paths["sentence_patterns"].read_text(encoding="utf-8")
-    for section in re.split(r"(?m)(?=^## SP-\d{3}\b)", pattern)[1:]:
+    for section in re.split(rf"(?m)(?=^## {SP_ID_PATTERN}\b)", pattern)[1:]:
         heading, _, _ = section.partition("\n")
-        match = re.match(r"^## (SP-\d{3})\b(.*)$", heading)
+        match = re.match(rf"^## ({SP_ID_PATTERN})\b(.*)$", heading)
         card_id, title = match.groups()
         item = _bounded_text(title.strip().lstrip("｜|:：—- ").strip())
         useful = [line for line in section.splitlines()

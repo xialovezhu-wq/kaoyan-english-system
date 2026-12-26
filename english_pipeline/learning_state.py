@@ -14,8 +14,8 @@ from typing import Any, Iterable
 
 from .constants import MASTER_HEADER, MASTERED_HEADER
 from .errors import IdempotencyConflict, ValidationError
-from .formal import read_csv
-from .packages import whole_article_unit_id
+from .formal import SP_HEADING_RE, read_csv
+from .packages import evidence_texts, whole_article_unit_id
 from .review_status import effective_review_status, effective_mastered_norms, effective_mastered_ids, load_review_status_ledger
 from .util import canonical_bytes, file_sha256, learner_message_spans, normalize_item, object_sha256, parse_iso_date, utc_now, atomic_write_json, sentence_sha256
 
@@ -277,13 +277,17 @@ def validate_learning_event(event: Any, resolved: list[dict[str, Any]], *, study
     frozen = {row["package_id"]: row for row in package_documents}
     identities = {}
     user_text = []
+    independent_text = []
     for row in resolved:
         pid = row["binding"]["package_id"]
         if pid not in identities:
             identities[pid] = load_json_document(Path(frozen[pid]["path"]) / "source.json").get("identity", {})
         if row["binding"].get("resolved_role") == "user":
             source_text = identities[pid].get("source_sentence")
-            user_text.extend(learner_message_spans(row["value"], source_text if isinstance(source_text, str) else ""))
+            spans = learner_message_spans(row["value"], source_text if isinstance(source_text, str) else "")
+            user_text.extend(spans)
+            if row["binding"]["kind"] == "independent_correct_use":
+                independent_text.extend(spans)
     if "writing" in event:
         from .writing_contract import validate_observation
         validate_observation(event, resolved, frozen, identities)
@@ -296,27 +300,20 @@ def validate_learning_event(event: Any, resolved: list[dict[str, Any]], *, study
                                and submission.get("medium") in {"handwritten", "ocr", "mixed"}
                                and submission.get("verification") == "checked_original"
                                and bool(submission.get("attachment_sha256")))
-    def text_values(value: Any) -> list[str]:
-        if isinstance(value, str):
-            return [value]
-        if isinstance(value, dict):
-            return [text for child in value.values() for text in text_values(child)]
-        if isinstance(value, list):
-            return [text for child in value for text in text_values(child)]
-        return []
-    evidence_text = [text for row in resolved for text in text_values(row["value"])]
     if event["kind"] != "adjudication" and not verified_image_only:
         if not event["user_response"].strip() or not any(event["user_response"] in text for text in user_text):
             raise ValidationError("real learning backflow requires the verbatim user response outside quoted source material")
-    for key in ("reasoning", "correction"):
-        if event[key] and not any(event[key] in text for text in evidence_text):
-            raise ValidationError(f"formal {key} is absent from the bound raw evidence")
-    if event["reasoning_status"] != "not_observed" and not event["reasoning"].strip():
+    if event["correction"] and not any(event["correction"] in text for text in evidence_texts(resolved)):
+        raise ValidationError("formal correction is absent from the bound raw evidence")
+    if event["reasoning_status"] == "not_observed":
+        if event["reasoning"]:
+            raise ValidationError("unobserved reasoning must be empty")
+    elif not event["reasoning"].strip():
         raise ValidationError("observed reasoning status requires the actual reasoning text")
-    if event["kind"] in {"answer", "review"} and event["reasoning_status"] != "not_observed" and not any(event["reasoning"] in text for text in user_text):
+    elif not any(event["reasoning"] in text for text in user_text):
         raise ValidationError("learner reasoning must come from the actual user message")
     if event["kind"] in {"answer", "review"} and event["outcome"] == "correct" and event["hint_dependence"] == "none" and event["reasoning_status"] == "valid":
-        if not any(row["binding"]["kind"] == "independent_correct_use" for row in resolved):
+        if not any(event["user_response"] in text for text in independent_text):
             raise ValidationError("independent success requires exact independent_correct_use user evidence")
     source_matches = False
     answer_safe = True
@@ -422,7 +419,7 @@ def invalidate_after_formal(repo_root: Path, state_dir: Path, *, event_id: str) 
 
 def _sentence_patterns(repo: Path) -> dict[str, dict[str, str]]:
     text = (repo / "bank/sentence_patterns.md").read_text(encoding="utf-8")
-    matches = list(re.finditer(r"^## (SP-\d{3,})｜(.+)$", text, re.MULTILINE))
+    matches = list(SP_HEADING_RE.finditer(text))
     return {m.group(1): {"id": m.group(1), "title": m.group(2),
                          "text": text[m.start():matches[i + 1].start() if i + 1 < len(matches) else len(text)].strip()}
             for i, m in enumerate(matches)}

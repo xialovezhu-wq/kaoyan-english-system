@@ -5,7 +5,8 @@ from pathlib import Path
 from typing import Any
 
 from .cold_storage import cold_artifacts, cold_directory, guard_write
-from .archive import VolumeContract, _parse_locator, resolve_archived_package_from_pointer
+from .archive import VolumeContract, resolve_archived_package_from_pointer
+from .article_completion import article_pointer, article_pointers, completion_matches
 from .backlog import (_local_package_record, _open_transactions_by_package,
                       _trusted_consumed_pointer)
 from .constants import MASTERED_HEADER, MASTER_HEADER
@@ -15,19 +16,28 @@ from .learning_state import formal_versions
 from .packages import complete_article_packages, validate_conversation_package
 from .review_status import (effective_mastered_ids, effective_mastered_norms,
                             effective_review_status, load_review_status_ledger)
-from .sources import package_article_binding as _source_binding, package_article_ids, package_belongs_to_article
-from .util import canonical_bytes, atomic_write_json, load_json, object_sha256
+from .sources import (package_article_binding as _source_binding, package_article_ids,
+                      package_belongs_to_article, validate_binding)
+from .util import (canonical_bytes, atomic_write_json, file_sha256, learner_message_spans,
+                   load_json, object_sha256)
+from .vocab_choices import Observation, Reference, Submission, rank
 
 
-SCHEMA = "english_vocab_formal_handoff_v1"
+SCHEMA = "english_vocab_formal_handoff_v2"
+LEGACY_SCHEMA = "english_vocab_formal_handoff_v1"
+TASK_ENTRY = {
+    "task_kind": "current_session_vocab_export",
+    "model": "current_session_model",
+    "provider_override": False,
+    "validator": ["scripts/english_vocab_handoff.py", "--rank-handoff", "HANDOFF", "--submission", "SUBMISSION"],
+}
 
 
-def _package_rows(repo: Path, state: Path, source_id: str,
-                  archive_contract: VolumeContract | None, *, binding: dict[str, Any] | None = None) -> list[dict[str, Any]]:
-    binding = binding or _source_binding(repo, source_id)
+def _closed_source(repo: Path, state: Path, source_id: str, archive_contract: VolumeContract | None):
+    binding = _source_binding(repo, source_id)
     names = package_article_ids(binding)
     rows: list[dict[str, Any]] = []
-    seen: set[str] = set()
+    roots: dict[str, Path] = {}
     open_transactions = _open_transactions_by_package(state)
     for root in sorted((state / "packages").glob("*/*")):
         if not root.is_dir():
@@ -43,21 +53,14 @@ def _package_rows(repo: Path, state: Path, source_id: str,
                      "closure_status": record["status"], "closure_reason": record["reason"],
                      "pending_component": record.get("pending_component"),
                      "evidence_location": "local"})
-        seen.add(manifest["package_id"])
-    for pointer_path in sorted((state / "archive-pointers").glob("*/*.json")):
+        roots[manifest["package_id"]] = root
+    for pointer_path in article_pointers(state):
         package_id = pointer_path.stem
-        if package_id in seen:
+        if package_id in roots:
             continue
-        locator = repo / "wiki" / "raw_archives" / f"{package_id}.md"
-        if not locator.is_file():
+        pointer = article_pointer(state, repo, pointer_path, names)
+        if pointer is None:
             continue
-        try:
-            locator_data = _parse_locator(locator.read_text(encoding="utf-8"))
-        except (OSError, ValueError, ValidationError):
-            continue
-        if names.isdisjoint(locator_data.get("retrieval_keys", [])):
-            continue
-        pointer = load_json(pointer_path)
         digest = str(pointer.get("package_sha256", ""))
         consumed = _trusted_consumed_pointer(state, pointer_path.parent.name, package_id, digest)
         if consumed is None:
@@ -85,8 +88,19 @@ def _package_rows(repo: Path, state: Path, source_id: str,
                      "closure_status": "already_consumed", "closure_reason": "trusted_archive_cleanup",
                      "pending_component": None,
                      "evidence_location": "verified_archive"})
-        seen.add(package_id)
-    return sorted(rows, key=lambda row: (row["study_date"], row["package_id"]))
+        roots[package_id] = root
+    rows.sort(key=lambda row: (row["study_date"], row["package_id"]))
+    if not rows:
+        raise ValidationError("VOCAB_HANDOFF_PENDING: no exact conversation packages for this source")
+    incomplete = [row for row in rows if row["closure_status"] != "already_consumed"]
+    if incomplete:
+        detail = ", ".join(
+            f"{row['package_id']}:{row['closure_status']}"
+            + (f"/{row['pending_component']}" if row.get("pending_component") else "")
+            for row in incomplete
+        )
+        raise ValidationError(f"VOCAB_HANDOFF_PENDING: formal/support/archive closure incomplete: {detail}")
+    return binding, rows, roots
 
 
 def _formal_context(repo: Path) -> dict[str, Any]:
@@ -112,11 +126,28 @@ def _formal_context(repo: Path) -> dict[str, Any]:
         "current_mastered_ids": sorted(mastered_ids),
         "current_review_status": current_review,
         "current_output_exclusions": sorted(mastered_norms | review_excluded),
-        "matching_policy": {
-            "current_mastered": "exclude from this article output",
-            "same_sense_existing_bank": "reuse existing bank IDs and keep the article occurrence; do not blanket-exclude",
-            "different_sense_existing_spelling": "treat as a separate sense only when exact source evidence supports it",
-        },
+    }
+
+
+def _completion_key(source_id: str, rows: list[dict]) -> str:
+    pairs = [{k: row[k] for k in ("package_id", "package_sha256")} for row in rows]
+    return "vocab-handoff:" + source_id + ":" + object_sha256(pairs)
+
+
+def _handoff_id(core: dict) -> str:
+    return "EN-VOCAB-HANDOFF-" + object_sha256(core)[:24].upper()
+
+
+def _handoff_core(binding: dict, rows: list[dict], completion: dict, formal: dict) -> dict:
+    return {
+        "schema_version": SCHEMA, "source_id": binding["source_id"],
+        "source_hash": binding["source_hash"], "source_article": binding["source_article"],
+        "article_completion_receipt": {**completion, "status": "verified"},
+        "packages": rows, "required_web_package_count": sum(r["review_route"] == "web" for r in rows),
+        "required_package_count": len(rows),
+        "legacy_evidence": [row for row in rows if row["review_route"] == "legacy_unspecified"],
+        "formal_context": formal, "task_entry": TASK_ENTRY,
+        "formal_write_count": 0, "background_processing": "none",
     }
 
 
@@ -126,55 +157,17 @@ def create_vocab_handoff(repo_root: Path, state_dir: Path, *, source_id: str,
                          archive_contract: VolumeContract | None = None) -> dict[str, Any]:
     repo = repo_root.resolve(strict=True)
     state = state_dir.resolve()
-    binding = _source_binding(repo, source_id)
+    binding, rows, _ = _closed_source(repo, state, source_id, archive_contract)
     source_id = binding["source_id"]
-    rows = _package_rows(repo, state, source_id, archive_contract, binding=binding)
-    if not rows:
-        raise ValidationError("VOCAB_HANDOFF_PENDING: no exact conversation packages for this source")
-    web_rows = [row for row in rows if row["review_route"] == "web"]
-    incomplete = [row for row in rows if row["closure_status"] != "already_consumed"]
-    if incomplete:
-        detail = ", ".join(
-            f"{row['package_id']}:{row['closure_status']}"
-            + (f"/{row['pending_component']}" if row.get("pending_component") else "")
-            for row in incomplete
-        )
-        raise ValidationError(f"VOCAB_HANDOFF_PENDING: formal/support/archive closure incomplete: {detail}")
-    package_binding = [{"package_id": row["package_id"], "package_sha256": row["package_sha256"]}
-                       for row in rows]
-    completion_key = "vocab-handoff:" + source_id + ":" + object_sha256(package_binding)
     completion = complete_article_packages(
-        state, source_id=source_id, idempotency_key=completion_key,
+        state, source_id=source_id, idempotency_key=_completion_key(source_id, rows),
         repo_root=repo, archive_contract=archive_contract,
     )
-    if (completion.get("schema_version") != "english_article_completion_receipt_v2"
-            or completion.get("status") not in {"created", "idempotent_noop"}
-            or list(zip(completion.get("package_ids", []), completion.get("package_sha256s", [])))
-            != [(row["package_id"], row["package_sha256"]) for row in rows]):
+    if not completion_matches(completion, rows, binding):
         raise ValidationError("article completion does not bind the exact gated package set")
-    completion_binding = {
-        key: value for key, value in completion.items() if key != "status"
-    }
-    completion_binding["status"] = "verified"
     formal = _formal_context(repo)
-    core = {
-        "schema_version": SCHEMA, "source_id": source_id,
-        "source_hash": binding["source_hash"], "source_article": binding["source_article"],
-        "article_completion_receipt": completion_binding,
-        "packages": rows, "required_web_package_count": len(web_rows),
-        "required_package_count": len(rows),
-        "legacy_evidence": [row for row in rows if row["review_route"] == "legacy_unspecified"],
-        "formal_context": formal,
-        "task_entry": {
-            "task_kind": "current_session_vocab_export",
-            "model": "current_session_model",
-            "provider_policy": "preserve the user's selected official or OpenCode provider identity; no override or fallback",
-            "skill": "$kaoyan-english-vocab-export",
-            "instruction": "Read this exact handoff and its completion snapshot, then produce the current full BBDC A/B/C output. Do not write formal data.",
-        },
-        "formal_write_count": 0, "background_processing": "none",
-    }
-    handoff_id = "EN-VOCAB-HANDOFF-" + object_sha256(core)[:24].upper()
+    core = _handoff_core(binding, rows, completion, formal)
+    handoff_id = _handoff_id(core)
     receipt = {**core, "handoff_id": handoff_id}
     legacy_target = state / "vocab-handoffs" / source_id / f"{handoff_id}.json"
     if output_dir is None and legacy_target.is_file():
@@ -199,5 +192,106 @@ def create_vocab_handoff(repo_root: Path, state_dir: Path, *, source_id: str,
             ),
             "next_action": "continue_vocab_export_in_current_session",
             "required_package_count": len(rows),
-            "package_count": len(rows), "required_web_package_count": len(web_rows),
+            "package_count": len(rows), "required_web_package_count": core["required_web_package_count"],
             "formal_version": formal["formal_version"], "formal_write_count": 0}
+
+
+def _frozen_documents(state: Path, receipt: dict, binding: dict, rows: list[dict], roots: dict) -> dict:
+    """Verify the original completion without calling the snapshot writer or repairing its files."""
+    day = rows[-1]["study_date"]
+    digest = object_sha256({"source_id": receipt.get("source_id"),
+                            "idempotency_key": _completion_key(binding["source_id"], rows),
+                            "package_sha256s": [r["package_sha256"] for r in rows]})
+    rid = f"EN-COMPLETE-{day.replace('-', '')}-{digest[:16].upper()}"
+    path = state / "receipts/completion" / day / (rid + ".json")
+    stored = load_json(path) if path.is_file() and not path.is_symlink() else None
+    if (not completion_matches(stored, rows, binding) or stored.get("status") != "created"
+            or stored.get("study_date") != day or stored.get("receipt_id") != rid
+            or stored.get("completion_id") != rid
+            or canonical_bytes({**stored, "status": "verified"}) != canonical_bytes(receipt)):
+        raise ValidationError("vocabulary completion receipt changed")
+    try:
+        snapshot = load_json(Path(stored["export_json"]))
+    except (KeyError, OSError, TypeError, ValueError) as exc:
+        raise ValidationError("vocabulary completion snapshot unavailable") from exc
+    docs = snapshot.get("package_documents")
+    if (snapshot.get("schema_version") != "english_article_package_snapshot_v1"
+            or snapshot.get("completion_id") != rid or snapshot.get("source_id") != stored["source_id"]
+            or snapshot.get("study_date") != day or type(snapshot.get("package_count")) is not int
+            or snapshot["package_count"] != len(rows) or snapshot.get("background_processing") != "none"
+            or type(snapshot.get("formal_write_count")) is not int or snapshot["formal_write_count"] != 0
+            or not isinstance(docs, list) or len(docs) != len(rows)):
+        raise ValidationError("vocabulary completion snapshot changed")
+    result = {}
+    for row, doc in zip(rows, docs, strict=True):
+        pid = row["package_id"]
+        root = roots[pid]
+        if (not isinstance(doc, dict) or doc.get("package_id") != pid or doc.get("path") != str(root)
+                or doc.get("package_sha256") != row["package_sha256"]
+                or any(doc.get(name + "_sha256") != file_sha256(root / (name + ".json"))
+                       for name in ("manifest", "conversation", "source"))):
+            raise ValidationError("vocabulary snapshot package changed")
+        result[pid] = doc
+    return result
+
+
+def rank_handoff(repo: Path, state: Path, handoff_path: Path, submission: Submission,
+                 *, archive_contract: VolumeContract | None = None) -> dict:
+    """Recheck a reviewer-supplied selection against the current source and closed packages."""
+    from .formal_review_evidence import frozen_messages
+    from .reading_preparation import _article_record
+
+    saved = load_json(handoff_path)
+    key = saved.pop("handoff_id", None)
+    if (not isinstance(submission, dict) or submission.keys() != Submission.__annotations__.keys()
+            or submission["handoff_id"] != key or key != _handoff_id(saved)
+            or saved.get("schema_version") not in (SCHEMA, LEGACY_SCHEMA)
+            or not isinstance(saved.get("source_id"), str)
+            or not isinstance(saved.get("formal_context"), dict)
+            or not isinstance(saved.get("article_completion_receipt"), dict)):
+        raise ValidationError("invalid vocabulary handoff or submission")
+    repo, state = repo.resolve(strict=True), state.resolve(strict=True)
+    binding, rows, roots = _closed_source(repo, state, saved["source_id"], archive_contract)
+    current = _formal_context(repo)
+    expected = _handoff_core(binding, rows, saved["article_completion_receipt"], current)
+    if saved["schema_version"] == LEGACY_SCHEMA:
+        # v1 prose is opaque historical data. It never supplies an executable entry or an exclusion.
+        policy = saved["formal_context"].get("matching_policy")
+        if not isinstance(policy, dict) or not isinstance(saved.get("task_entry"), dict):
+            raise ValidationError("invalid legacy vocabulary handoff")
+        expected.update(schema_version=LEGACY_SCHEMA, task_entry=saved["task_entry"],
+                        formal_context={**current, "matching_policy": policy})
+    if _handoff_id(expected) != key:
+        raise ValidationError("vocabulary handoff changed")
+    docs = _frozen_documents(state, saved["article_completion_receipt"], binding, rows, roots)
+    sentences = {u["unit_id"]: u["text"] for u in _article_record(repo, binding)["units"] if u["kind"] == "article"}
+    refs = submission["observations"]
+    if not isinstance(refs, dict) or not refs:
+        raise ValidationError("missing vocabulary observations")
+    evidence, observations = {}, {}
+    for name, ref in refs.items():
+        if (not isinstance(name, str) or not name.strip() or not isinstance(ref, dict)
+                or ref.keys() != Reference.__annotations__.keys()
+                or not all(isinstance(ref[k], str) and ref[k].strip() for k in ("item", "package_id", "quote"))
+                or ref["package_id"] not in docs):
+            raise ValidationError("invalid vocabulary evidence reference")
+        pid, index = ref["package_id"], ref["message"]
+        if pid not in evidence:
+            evidence[pid] = load_json(roots[pid] / "source.json")["identity"], frozen_messages(docs[pid])
+        source, messages = evidence[pid]
+        unit = source.get("sentence_id") or source.get("unit_id")
+        sentence = sentences.get(unit) if isinstance(unit, str) else None
+        if (not sentence or source.get("source_sentence") != sentence or source.get("question_id")
+                or source.get("source_article") not in (None, binding["source_article"])
+                or source.get("source_kind") in ("question", "option", "explanation")
+                or source.get("answer_exposure") != "answer_free" or not package_belongs_to_article(source, binding)
+                or type(index) is not int or not 0 <= index < len(messages)
+                or not any(ref["quote"] in text for text in learner_message_spans(messages[index], sentence))):
+            raise ValidationError("vocabulary evidence must match the learner and article sentence")
+        observations[name] = Observation(**ref, unit=unit, sentence=sentence, package_sha256=docs[pid]["package_sha256"])
+    result = rank(observations, submission["choices"], current)
+    validate_binding(repo, binding)
+    if formal_versions(repo) != current["formal_source_hashes"]:
+        raise ValidationError("formal sources changed during vocabulary validation")
+    return {"handoff_id": key, "source_id": binding["source_id"], "source_hash": binding["source_hash"],
+            "formal_version": current["formal_version"], **result}

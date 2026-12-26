@@ -9,7 +9,9 @@ from typing import Any
 
 from .constants import MASTERED_HEADER, MASTER_HEADER, MASTER_TYPES, SP_FIELDS, WRITING_VALUES
 from .errors import AuthorizationError, ValidationError
-from .formal import read_csv, resolve_formal_paths, serialize_csv, validate_sentence_patterns_text
+from .formal import (
+    SP_HEADING_RE, SP_ID_PATTERN, read_csv, resolve_formal_paths, serialize_csv, validate_sentence_patterns_text,
+)
 from .review_status import (
     append_review_status_record,
     load_review_status_ledger,
@@ -19,7 +21,9 @@ from .learning_state import (
     append_learning_event, learning_events_path, load_learning_events,
     serialize_learning_events, validate_learning_event,
 )
+from .media_sources import validate_media_sentences
 from .packages import (
+    evidence_texts,
     validate_canonical_writer_closeout,
     validate_conversation_package,
     validate_evidence_refs,
@@ -29,7 +33,9 @@ from .util import (
     atomic_write_bytes,
     atomic_write_json,
     bytes_sha256,
+    captured_reference_text,
     file_sha256,
+    learner_message_spans,
     load_json,
     normalize_item,
     normalize_sentence,
@@ -40,13 +46,21 @@ from .util import (
 )
 
 
-SAFE_ACTIONS = {
-    "master_bank_insert", "master_bank_update", "mastered_insert",
-    "sentence_pattern_append", "sentence_pattern_merge",
-    "review_exclusion_append", "review_reactivation_append",
-    "learning_event_append",
+ACTION_BASE = {"action_id", "action_type", "reason", "evidence_refs"}
+ACTION_ARGUMENTS = {
+    "master_bank_insert": {"row"},
+    "master_bank_update": {"record_id", "updates"},
+    "mastered_insert": {"mastery_evidence_kind", "row"},
+    "sentence_pattern_append": {"fields"},
+    "sentence_pattern_merge": {"existing_sp_id", "additions"},
+    "review_exclusion_append": {"item", "bank_id", "sentence_evidence"},
+    "review_reactivation_append": {"item", "bank_id", "sentence_evidence"},
+    "learning_event_append": {"event"},
+    "skip_duplicate": {"target", "item"},
 }
 NOOP_ACTIONS = {"skip_duplicate", "needs_user"}
+SAFE_ACTIONS = set(ACTION_ARGUMENTS) - NOOP_ACTIONS
+UNRESOLVED_FIELDS = {"action_id", "status", "reason", "evidence_refs", "target", "item"}
 SP_MERGE_LIST_FIELDS = ("来源与示例", "常用变体", "相关词汇/搭配")
 UPDATE_FIELDS = {"meaning", "source_sentence", "usage", "tags", "review_note", "appear_count", "last_seen"}
 
@@ -85,12 +99,16 @@ def _require_fields(value: dict[str, Any], required: set[str], context: str) -> 
         raise ValidationError(f"{context} missing fields: {missing}")
 
 
-def _validate_sol_actions_v2(
+def _validate_count(value: Any, field: str, context: str, minimum: int) -> None:
+    if type(value) is not int or value < minimum:
+        raise ValidationError(f"{context} {field} must be an integer of at least {minimum}")
+
+
+def _validate_sol_envelope(
     actions_doc: dict[str, Any],
     manifest: dict[str, Any],
     manifest_sha: str,
-    repo_root: Path | None,
-) -> None:
+) -> dict[str, Path]:
     if actions_doc.get("schema_version") != "english_sol_actions_v2":
         raise ValidationError(
             "new formal writes require package-backed english_sol_actions_v2; historical evidence is read-only"
@@ -120,6 +138,7 @@ def _validate_sol_actions_v2(
     if not isinstance(package_documents, list):
         raise ValidationError("nightly manifest package_documents must be an array")
     frozen_sha256s: list[str] = []
+    package_roots: dict[str, Path] = {}
     for index, record in enumerate(package_documents, start=1):
         if not isinstance(record, dict):
             raise ValidationError(f"package document {index} must be an object")
@@ -132,48 +151,37 @@ def _validate_sol_actions_v2(
         ):
             raise ValidationError(f"frozen conversation package drift: {package_root}")
         frozen_sha256s.append(record["package_sha256"])
+        package_roots[record["package_id"]] = package_root
     if frozen_sha256s != manifest.get("package_sha256s"):
         raise ValidationError("nightly manifest package SHA order is inconsistent")
     if not isinstance(actions_doc.get("actions"), list) or not isinstance(actions_doc.get("unresolved"), list):
         raise ValidationError("Sol actions and unresolved must be arrays")
+    return package_roots
+
+
+def _validate_fresh_actions(
+    actions_doc: dict[str, Any],
+    manifest: dict[str, Any],
+    package_roots: dict[str, Path],
+    repo_root: Path | None,
+) -> None:
+    package_documents = manifest["package_documents"]
     action_ids: set[str] = set()
     for index, action in enumerate(actions_doc["actions"], start=1):
         context = f"action {index}"
         if not isinstance(action, dict):
             raise ValidationError(f"{context} must be an object")
-        _require_fields(action, {"action_id", "action_type", "reason", "evidence_refs"}, context)
+        _require_fields(action, ACTION_BASE, context)
         if action["action_id"] in action_ids:
             raise ValidationError(f"duplicate action_id: {action['action_id']}")
         action_ids.add(action["action_id"])
         kind = action["action_type"]
-        if kind not in SAFE_ACTIONS | {"skip_duplicate"}:
+        if not isinstance(kind, str) or kind not in ACTION_ARGUMENTS:
             raise ValidationError(f"unsupported action_type: {kind}")
         refs = validate_evidence_refs(action["evidence_refs"], package_documents)
-        expected_fields = {
-            "master_bank_insert": {"action_id", "action_type", "reason", "evidence_refs", "row"},
-            "master_bank_update": {"action_id", "action_type", "reason", "evidence_refs", "record_id", "updates"},
-            "mastered_insert": {"action_id", "action_type", "reason", "evidence_refs", "mastery_evidence_kind", "row"},
-            "sentence_pattern_append": {"action_id", "action_type", "reason", "evidence_refs", "fields"},
-            "sentence_pattern_merge": {"action_id", "action_type", "reason", "evidence_refs", "existing_sp_id", "additions"},
-            "skip_duplicate": {"action_id", "action_type", "reason", "evidence_refs", "target", "item"},
-            "review_exclusion_append": {"action_id", "action_type", "reason", "evidence_refs", "item", "bank_id", "sentence_evidence"},
-            "review_reactivation_append": {"action_id", "action_type", "reason", "evidence_refs", "item", "bank_id", "sentence_evidence"},
-            "learning_event_append": {"action_id", "action_type", "reason", "evidence_refs", "event"},
-        }[kind]
-        if set(action) != expected_fields:
+        if set(action) != ACTION_BASE | ACTION_ARGUMENTS[kind]:
             raise ValidationError(f"{context} fields do not match typed action schema")
         action["_resolved_evidence"] = refs
-        def evidence_strings(value):
-            if isinstance(value, str):
-                return [value]
-            if isinstance(value, dict):
-                return [text for child in value.values() for text in evidence_strings(child)]
-            if isinstance(value, list):
-                return [text for child in value for text in evidence_strings(child)]
-            return []
-        # Compare source prose with its original text, not JSON escape syntax.
-        # Real paragraphs contain newlines and quotations that json.dumps escapes.
-        bound_text = "\n".join(text for ref in refs for text in evidence_strings(ref["value"])).casefold()
         if kind == "learning_event_append":
             if "learning_events" not in manifest.get("formal_snapshot", {}):
                 raise ValidationError("formal learning events require a current learning-ledger snapshot")
@@ -198,18 +206,20 @@ def _validate_sol_actions_v2(
                 raise ValidationError(f"{context} Sol must not allocate master_bank id")
             if row["type"] not in MASTER_TYPES or row["writing_value"] not in WRITING_VALUES:
                 raise ValidationError(f"{context} master row enum is invalid")
-            if not str(row["item"]).strip() or not str(row["source_sentence"]).strip():
+            sentence = row["source_sentence"]
+            if not str(row["item"]).strip() or not isinstance(sentence, str) or not sentence.strip():
                 raise ValidationError(f"{context} master row lacks item/source_sentence")
-            if str(row["source_sentence"]).casefold() not in bound_text:
+            if not any(sentence in text for text in evidence_texts(refs)):
                 raise ValidationError(f"{context} source_sentence is absent from package evidence")
-            if not isinstance(row["appear_count"], int) or row["appear_count"] < 1:
-                raise ValidationError(f"{context} appear_count must be a positive integer")
+            _validate_count(row["appear_count"], "appear_count", context, 1)
         elif kind == "master_bank_update":
             if not str(action.get("record_id", "")).strip():
                 raise ValidationError(f"{context} record_id is required")
             updates = action.get("updates")
             if not isinstance(updates, dict) or not updates or not set(updates).issubset(UPDATE_FIELDS):
                 raise ValidationError(f"{context} updates contain unsupported fields")
+            if "appear_count" in updates:
+                _validate_count(updates["appear_count"], "appear_count", context, 1)
             if "source_sentence" in updates:
                 sentence = updates["source_sentence"]
                 if not isinstance(sentence, str) or not normalize_sentence(sentence) or not any(
@@ -219,41 +229,56 @@ def _validate_sol_actions_v2(
                     for ref in refs
                 ):
                     raise ValidationError(f"{context} corrected source sentence must match the frozen source sentence")
-            if "meaning" in updates and (not str(updates["meaning"]).strip() or str(updates["meaning"]).casefold() not in bound_text):
-                raise ValidationError(f"{context} corrected meaning is absent from raw evidence")
+            if "meaning" in updates:
+                meaning = updates["meaning"]
+                if not isinstance(meaning, str) or not meaning.strip() or not any(
+                    meaning.casefold() in text.casefold() for text in evidence_texts(refs)
+                ):
+                    raise ValidationError(f"{context} corrected meaning is absent from raw evidence")
         elif kind == "mastered_insert":
             row = action.get("row")
             if action.get("mastery_evidence_kind") != "independent_correct_use":
                 raise ValidationError(f"{context} mastery gate requires independent_correct_use")
-            if not any(
-                ref["binding"]["kind"] == "independent_correct_use"
-                for ref in refs
-            ):
-                raise ValidationError(f"{context} lacks an independent_correct_use evidence ref")
             if not isinstance(row, dict) or set(row) != set(MASTERED_HEADER):
                 raise ValidationError(f"{context} mastered row must contain exactly 7 columns")
             for field in ("item", "evidence_sentence", "evidence_context", "proof_note"):
-                if not str(row.get(field, "")).strip():
+                if not isinstance(row[field], str) or not row[field].strip():
                     raise ValidationError(f"{context} mastered row missing {field}")
+            if not any(
+                row["evidence_sentence"] in span
+                for ref in refs if ref["binding"]["kind"] == "independent_correct_use"
+                for span in learner_message_spans(
+                    ref["value"], captured_reference_text(package_roots[ref["binding"]["package_id"]] / "conversation.json")
+                )
+            ):
+                raise ValidationError(f"{context} evidence_sentence requires matching independent_correct_use learner text")
         elif kind == "sentence_pattern_append":
             fields = action.get("fields")
             if not isinstance(fields, dict) or set(fields) != set(SP_FIELDS):
                 raise ValidationError(f"{context} SP proposal must contain exactly 15 fields")
-            if re.search(r"\bSP-\d{3}\b", str(fields["title"])):
+            if re.search(rf"\b{SP_ID_PATTERN}\b", str(fields["title"])):
                 raise ValidationError(f"{context} Sol must not allocate SP id")
             if not isinstance(fields["结构拆解"], list) or not isinstance(fields["来源与示例"], list):
                 raise ValidationError(f"{context} SP list fields are invalid")
+            _validate_count(fields["use_count"], "use_count", context, 0)
         elif kind == "sentence_pattern_merge":
-            if not re.fullmatch(r"SP-\d{3}", str(action.get("existing_sp_id", ""))):
+            if not re.fullmatch(SP_ID_PATTERN, str(action.get("existing_sp_id", ""))):
                 raise ValidationError(f"{context} existing_sp_id is invalid")
             additions = action.get("additions")
             allowed = {*SP_MERGE_LIST_FIELDS, "use_count_increment", "last_used"}
             if not isinstance(additions, dict) or not additions or not set(additions).issubset(allowed):
                 raise ValidationError(f"{context} merge additions are invalid")
+            if "use_count_increment" in additions:
+                _validate_count(additions["use_count_increment"], "use_count_increment", context, 0)
+            for field in SP_MERGE_LIST_FIELDS:
+                if field not in additions:
+                    continue
+                entries = additions[field]
+                if not isinstance(entries, list) or not all(isinstance(item, str) for item in entries):
+                    raise ValidationError(f"{context} merge field {field} must be an array of strings")
     for index, decision in enumerate(actions_doc["unresolved"], start=1):
         context = f"unresolved {index}"
-        expected = {"action_id", "status", "reason", "evidence_refs", "target", "item"}
-        if not isinstance(decision, dict) or set(decision) != expected:
+        if not isinstance(decision, dict) or set(decision) != UNRESOLVED_FIELDS:
             raise ValidationError(f"{context} fields do not match unresolved schema")
         if decision["action_id"] in action_ids:
             raise ValidationError(f"duplicate action_id: {decision['action_id']}")
@@ -265,6 +290,8 @@ def _validate_sol_actions_v2(
         )
         if not str(decision["item"]).strip() or not str(decision["target"]).strip():
             raise ValidationError(f"{context} needs target and item")
+    validate_media_sentences(actions_doc["actions"], package_roots)
+    _require_exact_independent_tags(actions_doc)
 
 
 def _require_exact_independent_tags(actions_doc: dict[str, Any]) -> None:
@@ -280,27 +307,14 @@ def _require_exact_independent_tags(actions_doc: dict[str, Any]) -> None:
                     raise ValidationError("independent use needs an exact tag or a list of text tags")
 
 
-def _validate_fresh_actions(actions_doc: dict[str, Any]) -> None:
-    _require_exact_independent_tags(actions_doc)
-    for index, action in enumerate(actions_doc["actions"], start=1):
-        if action["action_type"] != "sentence_pattern_merge":
-            continue
-        for field in SP_MERGE_LIST_FIELDS:
-            if field not in action["additions"]:
-                continue
-            entries = action["additions"][field]
-            if not isinstance(entries, list) or not all(isinstance(item, str) for item in entries):
-                raise ValidationError(f"action {index} merge field {field} must be an array of strings")
-
-
 def validate_sol_actions(
     actions_doc: dict[str, Any],
     manifest: dict[str, Any],
     manifest_sha: str,
     *, repo_root: Path | None = None,
 ) -> None:
-    _validate_sol_actions_v2(actions_doc, manifest, manifest_sha, repo_root)
-    _validate_fresh_actions(actions_doc)
+    package_roots = _validate_sol_envelope(actions_doc, manifest, manifest_sha)
+    _validate_fresh_actions(actions_doc, manifest, package_roots, repo_root)
 
 
 def _next_master_id(rows: list[dict[str, Any]], row_date: str) -> str:
@@ -317,7 +331,8 @@ def _next_master_id(rows: list[dict[str, Any]], row_date: str) -> str:
 
 
 def _next_sp_id(text: str) -> str:
-    used = [int(value) for value in re.findall(r"^## SP-(\d{3})｜", text, flags=re.MULTILINE)]
+    # Reserve even a heading whose title is still blank.
+    used = [int(value.removeprefix("SP-")) for value in re.findall(rf"^## ({SP_ID_PATTERN})｜", text, re.MULTILINE)]
     return f"SP-{max(used, default=0) + 1:03d}"
 
 
@@ -347,7 +362,7 @@ def _render_sp_card(card_id: str, fields: dict[str, Any]) -> str:
 
 
 def _merge_sp_card(text: str, existing_sp_id: str, additions: dict[str, Any]) -> tuple[str, bool]:
-    headings = list(re.finditer(r"^## (SP-\d{3})｜.+$", text, flags=re.MULTILINE))
+    headings = list(SP_HEADING_RE.finditer(text))
     matches = [(index, match) for index, match in enumerate(headings) if match.group(1) == existing_sp_id]
     if len(matches) != 1:
         raise ValidationError(f"sentence_pattern_merge target not unique: {existing_sp_id}")
@@ -495,7 +510,7 @@ def _simulate(
             ))
         elif kind == "sentence_pattern_append":
             title_norm = normalize_item(action["fields"]["title"])
-            if any(title_norm == normalize_item(title) for title in re.findall(r"^## SP-\d{3}｜(.+)$", patterns, re.MULTILINE)):
+            if any(title_norm == normalize_item(match[2]) for match in SP_HEADING_RE.finditer(patterns)):
                 raise ValidationError("sentence_pattern_append duplicate title must use sentence_pattern_merge")
             card_id = _next_sp_id(patterns)
             if not patterns.endswith("\n"):
@@ -544,7 +559,7 @@ def _simulate(
         elif kind == "learning_event_append":
             event = action["event"]
             bank_ids = {row["id"] for row in master}
-            sp_ids = set(re.findall(r"^## (SP-\d+)｜", patterns, re.MULTILINE))
+            sp_ids = {match[1] for match in SP_HEADING_RE.finditer(patterns)}
             if not set(event["bank_ids"]).issubset(bank_ids) or not set(event["sentence_pattern_ids"]).issubset(sp_ids):
                 raise ValidationError("learning event targets missing formal bank/SP identities")
             known_concepts = {"bank:" + key for key in bank_ids} | {"sp:" + key for key in sp_ids}
@@ -710,7 +725,7 @@ def apply_nightly(
     actions_sha = file_sha256(actions_path)
     from .web_review_gate import validate_writer_admission
     validate_writer_admission(state_dir, manifest, actions_path)
-    _validate_sol_actions_v2(actions_doc, manifest, manifest_sha, repo_root)
+    package_roots = _validate_sol_envelope(actions_doc, manifest, manifest_sha)
     if apply:
         from .writing_author import require_reviewed_capture
         require_reviewed_capture(manifest,actions_path,state_dir)
@@ -727,8 +742,8 @@ def apply_nightly(
             if committed[1]["actions_sha256"] != actions_sha:
                 raise ValidationError("committed action set has different bytes")
             return committed
-    # An exact replay must still return its original receipt, even for older merge shapes.
-    _validate_fresh_actions(actions_doc)
+    # Current proposal rules apply only after ruling out a byte-identical, committed retry.
+    _validate_fresh_actions(actions_doc, manifest, package_roots, repo_root)
     support_preflight_binding: dict[str, Any] | None = None
     if apply and manifest.get("schema_version") == "english_nightly_manifest_v3":
         from .sentence_support import (

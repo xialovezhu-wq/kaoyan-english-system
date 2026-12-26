@@ -1419,7 +1419,7 @@ def build_markdown(
         "",
         "- 未将任何候选写入 `bank/master_bank.csv`。",
         "- 未将任何候选写入 `bank/sentence_patterns.md`。",
-        "- 未修改 `prompts/codex_prompt.md`、`raw/index.md`、`wiki/index.md`、`wiki/log.md` 或全局 schema。",
+        "- 已单独比对正式文件和历史索引的指纹。",
         "- 未对附件 3 做语言抽取；它只作为打印答题卡资产登记。",
         "",
         "## 人工复核队列",

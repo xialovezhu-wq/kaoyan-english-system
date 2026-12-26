@@ -161,6 +161,8 @@ def validate(data):
                 raise ValueError("invalid comparison label")
             for key in ("text", "translation"):
                 require_text(comparison.get(key), f"{ident}.comparison.{key}")
+            if "status" not in comparison and comparison["label"] in COMPARISON_LABELS["confirmed"]:
+                raise ValueError("a confirmed comparison requires explicit status")
             if "status" in comparison:
                 if (not isinstance(comparison["status"], str)
                         or comparison["label"] not in COMPARISON_LABELS.get(comparison["status"], set())):
@@ -202,6 +204,8 @@ def validate(data):
             for key in ("text", "role"):
                 require_text(part.get(key), f"{ident}.parts.{key}")
             require_translation(part, f"{ident}.parts")
+            if node.get("translation_protected") and not part.get("translation_protected"):
+                raise ValueError(f"{ident}: protected nodes cannot contain translated parts")
             if "sense_cue" in part:
                 require_text(part["sense_cue"], f"{ident}.parts.sense_cue")
                 if any(item.get("translation_protected") for item in (data, node, part)):

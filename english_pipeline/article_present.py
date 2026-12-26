@@ -148,7 +148,13 @@ def present(rec, root, state, *, mode="update_only", operation_id, anchor=None, 
         if (not isinstance(checks,dict) or any(checks.get(k) not in {"pass","fail","not_checked"} for k in CHECKS)
                 or not isinstance(observed.get("errors"),list)):
             return fail("invalid_opener_receipt")
-        if not observed["errors"] and (result.returncode != 0 or observed.get("observed_revision") != actual["revision"]):
+        required = CHECKS if mode == "present" else ("saved", "served")
+        if not observed["errors"] and (
+            result.returncode != 0 or type(observed.get("observed_revision")) is not int
+            or type(observed.get("requested_revision")) is not int
+            or observed["observed_revision"] != actual["revision"]
+            or any(checks[k] != "pass" for k in required)
+        ):
             return fail("invalid_opener_receipt")
         if ready.get("link_argv"):
             try:
