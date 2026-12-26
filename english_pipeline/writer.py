@@ -14,6 +14,7 @@ from .formal import (
 )
 from .review_status import (
     append_review_status_record,
+    effective_mastered_norms,
     load_review_status_ledger,
     serialize_review_status_ledger,
 )
@@ -21,7 +22,7 @@ from .learning_state import (
     append_learning_event, learning_events_path, load_learning_events,
     serialize_learning_events, validate_learning_event,
 )
-from .media_sources import validate_media_sentences
+from .media_sources import media_gaps, validate_media_sentences
 from .packages import (
     evidence_texts,
     validate_canonical_writer_closeout,
@@ -104,6 +105,50 @@ def _validate_count(value: Any, field: str, context: str, minimum: int) -> None:
         raise ValidationError(f"{context} {field} must be an integer of at least {minimum}")
 
 
+def _cited_source(ref: dict, roots: dict[str, Path], sources: dict) -> dict:
+    pid = ref["binding"]["package_id"]
+    if pid not in sources:
+        sources[pid] = load_json(roots[pid] / "source.json")["identity"]
+    return sources[pid]
+
+
+def _article_names(source: dict, label: str = "") -> tuple[str, ...]:
+    if source.get("source_kind") != "article":
+        return ()
+    declared = source.get("source_article")
+    names = tuple(source[k] for k in ("source_id", "reference_id", "title") if isinstance(source.get(k), str))
+    if isinstance(declared, str) and declared.strip():
+        return (declared, Path(declared).name, *names)
+    # Without a path, only a conflicting ID in a known namespace is conclusive.
+    return tuple(n for n in names for prefix in ("RAW-ARTICLE-", "EXAM-READING-")
+                 if label.startswith(prefix) and n.startswith(prefix))
+
+
+def _bank_insert_source(row: dict, refs: list[dict], roots: dict[str, Path], sources: dict) -> bool:
+    """Bind the sentence to its declared source and identify a media-backed insert."""
+    article = row["source_article"]
+    if not isinstance(article, str) or not article.strip():
+        raise ValidationError("master_bank_insert needs_user: missing source_article")
+    matched = False
+    for ref in refs:
+        if not any(row["source_sentence"] in text for text in evidence_texts([ref])):
+            continue
+        source = _cited_source(ref, roots, sources)
+        # Older captures without a canonical article path can use a display label.
+        names = _article_names(source, article)
+        if names and article not in names:
+            continue
+        matched = True
+        wiki = source.get("wiki_path")
+        if (isinstance(wiki, str) and Path(wiki).name == article and media_gaps(source) is not None
+                and ref["binding"]["pointer"] == "source.json#/identity/source_sentence"
+                and ref["value"] == row["source_sentence"]):
+            return True
+    if not matched:
+        raise ValidationError("master_bank_insert needs_user: source_sentence and source_article lack a common citation")
+    return False
+
+
 def _validate_sol_envelope(
     actions_doc: dict[str, Any],
     manifest: dict[str, Any],
@@ -167,6 +212,7 @@ def _validate_fresh_actions(
 ) -> None:
     package_documents = manifest["package_documents"]
     action_ids: set[str] = set()
+    sources = {}
     for index, action in enumerate(actions_doc["actions"], start=1):
         context = f"action {index}"
         if not isinstance(action, dict):
@@ -209,8 +255,7 @@ def _validate_fresh_actions(
             sentence = row["source_sentence"]
             if not str(row["item"]).strip() or not isinstance(sentence, str) or not sentence.strip():
                 raise ValidationError(f"{context} master row lacks item/source_sentence")
-            if not any(sentence in text for text in evidence_texts(refs)):
-                raise ValidationError(f"{context} source_sentence is absent from package evidence")
+            action["_media_insert"] = _bank_insert_source(row, refs, package_roots, sources)
             _validate_count(row["appear_count"], "appear_count", context, 1)
         elif kind == "master_bank_update":
             if not str(action.get("record_id", "")).strip():
@@ -222,13 +267,17 @@ def _validate_fresh_actions(
                 _validate_count(updates["appear_count"], "appear_count", context, 1)
             if "source_sentence" in updates:
                 sentence = updates["source_sentence"]
-                if not isinstance(sentence, str) or not normalize_sentence(sentence) or not any(
-                    ref["binding"]["pointer"] == "source.json#/identity/source_sentence"
+                normalized = normalize_sentence(sentence) if isinstance(sentence, str) else ""
+                origins = [
+                    _article_names(_cited_source(ref, package_roots, sources)) for ref in refs
+                    if ref["binding"]["pointer"] == "source.json#/identity/source_sentence"
                     and isinstance(ref["value"], str)
-                    and normalize_sentence(ref["value"]) == normalize_sentence(sentence)
-                    for ref in refs
-                ):
+                    and normalize_sentence(ref["value"]) == normalized
+                ]
+                if not normalized or not origins:
                     raise ValidationError(f"{context} corrected source sentence must match the frozen source sentence")
+                if all(origins):
+                    action["_correction_sources"] = [label for names in origins for label in names if label]
             if "meaning" in updates:
                 meaning = updates["meaning"]
                 if not isinstance(meaning, str) or not meaning.strip() or not any(
@@ -445,6 +494,16 @@ def _simulate(
     results: list[dict[str, Any]] = []
     safe_count = 0
     unresolved_count = 0
+    counted: dict[tuple[str, ...], set[tuple[str, str]]] = {}
+
+    def claim_increase(action: dict, *target: str) -> None:
+        # A citation may document several uses. Reordering or repeating it adds no new evidence.
+        cited = {(ref["package_sha256"], ref["pointer"]) for ref in action.get("evidence_refs", ())}
+        previous = counted.setdefault(target, set())
+        if cited and cited <= previous:
+            raise ValidationError("repeated count increase requires new evidence for the same target")
+        previous.update(cited)
+
     for action in actions:
         kind = action["action_type"]
         result = {
@@ -474,7 +533,10 @@ def _simulate(
                     results.append(result)
                     continue
                 raise ValidationError(f"master_bank_insert conflicts with existing item: {row['item']}")
+            if action.get("_media_insert") and normalized in effective_mastered_norms(mastered, review_records):
+                raise ValidationError("media master_bank_insert requires reactivation of the mastered item")
             row["id"] = _next_master_id(master, row["date"])
+            claim_increase(action, "bank", row["id"], str(row["meaning"]))
             master.append(row)
             result["assigned_id"] = row["id"]
         elif kind == "master_bank_update":
@@ -487,6 +549,16 @@ def _simulate(
                 result.update(result="skipped", assigned_id=action["record_id"], message="idempotent no-change update")
                 results.append(result)
                 continue
+            if "source_sentence" in changes and action.get("_correction_sources"):
+                article = str(matches[0].get("source_article", ""))
+                if ((article.endswith(".md") or article.startswith(("RAW-ARTICLE-", "EXAM-READING-")))
+                        and article not in action["_correction_sources"]):
+                    raise ValidationError("needs_user: corrected source_sentence conflicts with the recorded article")
+            if "appear_count" in changes:
+                previous = str(matches[0].get("appear_count", "")).strip()
+                if not previous or (previous.isdecimal() and int(changes["appear_count"]) > int(previous)):
+                    meaning = changes.get("meaning", str(matches[0].get("meaning", "")))
+                    claim_increase(action, "bank", action["record_id"], meaning)
             matches[0].update(changes)
             result["assigned_id"] = action["record_id"]
         elif kind == "mastered_insert":
@@ -513,11 +585,15 @@ def _simulate(
             if any(title_norm == normalize_item(match[2]) for match in SP_HEADING_RE.finditer(patterns)):
                 raise ValidationError("sentence_pattern_append duplicate title must use sentence_pattern_merge")
             card_id = _next_sp_id(patterns)
+            if action["fields"]["use_count"]:
+                claim_increase(action, "pattern", card_id)
             if not patterns.endswith("\n"):
                 patterns += "\n"
             patterns += "\n" + _render_sp_card(card_id, action["fields"])
             result["assigned_id"] = card_id
         elif kind == "sentence_pattern_merge":
+            if action["additions"].get("use_count_increment"):
+                claim_increase(action, "pattern", action["existing_sp_id"])
             patterns, changed = _merge_sp_card(patterns, action["existing_sp_id"], action["additions"])
             if not changed:
                 result.update(result="skipped", assigned_id=action["existing_sp_id"], message="idempotent SP merge")

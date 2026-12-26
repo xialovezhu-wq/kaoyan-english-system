@@ -284,9 +284,14 @@ class InstructionContracts(unittest.TestCase):
         self.assertNotEqual(bank.read_bytes(), original)
         committed = bank.read_bytes()
         self.assertEqual(self.invoke(*authorized)["receipt_id"], receipt["receipt_id"])
-        _, refresh = sentence_support.refresh_sentence_support(
-            self.state, self.repo, manifest_path=path, writer_receipt_path=writer_path, proposal_path=sealed,
-        )
+        kwargs = dict(manifest_path=path, writer_receipt_path=writer_path, proposal_path=sealed)
+        with (patch.object(writer, "apply_nightly", side_effect=AssertionError("unexpected writer")) as apply,
+              patch.object(backlog, "apply_nightly", apply), patch.object(cli, "apply_nightly", apply)):
+            refreshed = sentence_support.refresh_sentence_support(self.state, self.repo, **kwargs)
+            self.assertEqual(sentence_support.refresh_sentence_support(self.state, self.repo, **kwargs), refreshed)
+            apply.assert_not_called()
+        _, refresh = refreshed
+        self.assertEqual(refresh["formal_write_count"], 0)
         self.assertEqual(bank.read_bytes(), committed)
         self.assertEqual(refresh["writer_receipt_sha256"], file_sha256(writer_path))
         self.assertEqual(refresh["history_complete_through"], DAY)
@@ -317,6 +322,30 @@ class InstructionContracts(unittest.TestCase):
         with self.assertRaises(ValidationError):
             self.invoke(*args, "--apply", "--authorization", legacy["batch_id"])
         self.assertEqual(self.fx._state_tree_hash(), before)
+
+    def test_standalone_asset_publication_only_uses_completed_packages(self):
+        done, held = self.fx._package("done", DAY), self.fx._package("held", DAY)
+        def promote(row):
+            return self.invoke("publish-display-assets", "--package-root", row["package_path"])
+
+        initial = self.fx._state_tree_hash()
+        with self.assertRaisesRegex(ValidationError, "completed"):
+            promote(done)
+        self.assertEqual(self.fx._state_tree_hash(), initial)
+        path, plan = backlog.build_backlog_plan(self.state, self.repo, cutoff_date=DAY)
+        backlog.execute_backlog_plan(
+            self.state, self.repo, plan_path=path, apply=True, authorization=plan["plan_id"],
+            archive=False, archive_contract=self.volume,
+            actions_provider=self.fx._actions_provider({held["package_id"]}),
+        )
+        before = self.fx._state_tree_hash()
+        with self.assertRaisesRegex(ValidationError, "completed"):
+            promote(held)
+        self.assertEqual(self.fx._state_tree_hash(), before)
+        displayed = promote(done)
+        self.assertEqual(displayed["package_id"], done["package_id"])
+        self.assertEqual(displayed["formal_write_count"], 0)
+        self.assertEqual(promote(done), displayed)
 
     def test_partial_recovery_reuses_writer_and_requires_archive_proof(self):
         broken = self.fx._package("broken", "2025-06-09")

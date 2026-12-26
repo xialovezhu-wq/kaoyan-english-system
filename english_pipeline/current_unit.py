@@ -452,15 +452,24 @@ def run(args) -> dict:
     state = (args.state_dir or args.repo_root / "intake").resolve()
     if args.action == "save" and (args.source_id or "").startswith("SYN-") and args.repo_root == REPO_ROOT and state == REPO_ROOT / "intake":
         raise ValidationError("synthetic display material cannot enter native learner Capture")
-    rollout = (args.rollout or locate_rollout(args.session_id)).resolve()
     trace = None
     if args.action == "save":
         if not 1 <= args.budget_ms <= 40000:
             raise ValidationError("budget-ms must be 1 through 40000")
+        # Save requires these explicit fields even for prepared sources and retries.
+        # History cannot supply a missing protection decision.
+        required = (("--unit-id", args.unit_id), ("--source-kind", args.source_kind),
+                    ("--answer-exposure", args.answer_exposure))
+        missing_flags = [flag for flag, value in required if not value]
+        if missing_flags:
+            raise ValidationError("save requires explicit " + ", ".join(missing_flags))
+        if args.start_line is None and not args.turn_id:
+            raise ValidationError("supply the known start-line, or run prepare once to select it")
         from .memory_use import UnitToolTrace, record_capture
         deadline = started + args.budget_ms / 1000
         trace = UnitToolTrace(args.repo_root, state, start_line=args.start_line, end_line=args.end_line,
                               turn_ids=args.turn_id, deadline=deadline, source_unit_id=args.unit_id)
+    rollout = (args.rollout or locate_rollout(args.session_id)).resolve()
     messages = read_messages(rollout, args.session_id, tool_trace=trace)
     users = [m for m in messages if m["role"] == "user"]
     if not users:
@@ -482,15 +491,11 @@ def run(args) -> dict:
                               "attachment_blocks": [i for i, b in enumerate(m["metadata"]["original_content_blocks"])
                                                     if b.get("type") not in {"input_text", "output_text", "text"}]}
                              for m in preview], "capture_write_count": 0, "formal_write_count": 0}
-    if not args.unit_id or not args.source_kind or not args.answer_exposure:
-        raise ValidationError("save requires unit-id, source-kind and answer-exposure")
     if args.turn_id:
         selected = [m for m in selected if m["metadata"]["turn_id"] in args.turn_id]
         found = list(dict.fromkeys(m["metadata"]["turn_id"] for m in selected))
         if found != args.turn_id:
             raise ValidationError("selected turn IDs must be present once and in original order")
-    elif args.start_line is None:
-        raise ValidationError("supply the known start-line, or run prepare once to select it")
     if (not selected or not any(m["role"] == "user" for m in selected)
             or (args.start_line is not None and selected[0]["metadata"]["rollout_line"] != args.start_line)):
         raise ValidationError("unit boundaries do not identify a complete visible conversation")

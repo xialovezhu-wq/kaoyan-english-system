@@ -544,6 +544,9 @@ def preflight_summary_memory(repo: Path, state: Path, document: dict[str, Any], 
     invalid_episodes = withdrawn
     # Propagate an episode withdrawal into all dependent derived claims.
     invalid_claims.update(cid for cid, claim in claims.items() if set(claim["evidence_episode_ids"]) & invalid_episodes)
+    # A different correction in the same batch can withdraw the replacement or its evidence.
+    if any(c["action"] == "supersede" and c["replacement_claim_id"] in invalid_claims for c in corrections):
+        raise ValidationError("replacement claim is invalidated by the correction batch")
     invalidated_keys.update(claims[cid]["point_key"] for cid in invalid_claims - previously_invalid_claims if cid in claims)
     affected.update(invalidated_keys)
     rid = formal_receipt.get("receipt_id") if formal_receipt else None
@@ -573,8 +576,11 @@ def preflight_summary_memory(repo: Path, state: Path, document: dict[str, Any], 
         else:
             raise ValidationError("unknown memory coverage disposition")
         coverage_map[pid] = item
-    if not records and (not coverage or any(x["disposition"] != "no_relevant_points" for x in coverage)):
-        raise ValidationError("empty summary input needs verified reasoned no-point coverage")
+    if not records:
+        prior_coverage = (receipt_row or {}).get("coverage", {})
+        if (not coverage or set(completed).difference(coverage_map, prior_coverage)
+                or any(x["disposition"] != "no_relevant_points" for x in coverage)):
+            raise ValidationError("empty summary input needs reasoned no-point coverage for every outstanding completed package")
     if receipt_row and formal_receipt.get("writer_receipt_sha256") != receipt_row["binding"].get("writer_receipt_sha256"):
         # A missing canonical file in isolated tests may be bound by content only.
         if receipt_row["binding"].get("writer_receipt_sha256") is not None:

@@ -1070,11 +1070,17 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     if args.command == "recover-segment-gate":
         return recover_segment_gate(state_dir, thread_ref=args.thread_ref, deadline=deadline)
     if args.command == "publish-display-assets":
-        path, receipt = publish_display_assets(
-            state_dir,
-            repo_root,
-            args.package_root,
-        )
+        from .evening_feedback import collect_day
+        from .packages import validate_conversation_package
+
+        package = args.package_root.resolve(strict=True)
+        manifest = validate_conversation_package(package)
+        scope = collect_day(repo_root, state_dir, manifest["study_date"])
+        if not any(row["package_id"] == manifest["package_id"]
+                   and row["sha256"] == manifest["package_canonical_sha256"]
+                   and not row.get("withdrawn_episodes") for row in scope["packages"]):
+            raise ValidationError("asset publication requires a completed package with current evidence")
+        path, receipt = publish_display_assets(state_dir, repo_root, package)
         return {**receipt, "receipt_path": str(path)}
     if args.command == "archive-nightly":
         return archive_committed_batch(
@@ -1130,7 +1136,9 @@ def main(argv: list[str] | None = None) -> int:
             if command == "refresh-sentence-support"
             else
             "FORMAL_COMMITTED_ARCHIVE_PENDING"
-            if command in {"archive-nightly", "publish-display-assets"}
+            if command == "archive-nightly"
+            else "DISPLAY_PUBLICATION_PENDING"
+            if command == "publish-display-assets"
             else "segment_capture_pending"
             if command == "capture"
             else "ERROR"

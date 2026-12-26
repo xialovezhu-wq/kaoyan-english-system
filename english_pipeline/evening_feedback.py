@@ -383,13 +383,17 @@ def _check_semantics(repo, state, group, entry, conn, roots):
     mode = entry.get("mode")
     if mode not in {"reading", "writing", "language", "protected"}:
         raise ValidationError("unknown daily learning unit type")
+    protected = {p["question_id"] for p in parts if p.get("question_id")}
+    if mode != "protected" and protected:
+        title += f" · 已学习受保护题目 {len(protected)} 道"
     result = dict(id=group["id"], title=title, mode=mode, cards=[], terms=[], patterns=[], writing=[])
     if mode == "protected":
         if group["units"]:
             raise ValidationError("public studied article language must be covered")
         if any(entry.get(k) for k in ("cards", "terms", "patterns", "writing")):
             raise ValidationError("protected unit can only display its coverage")
-        result["title"] = "已学习的受保护题目"
+        count = len({p.get("question_id") or p["unit_id"] for p in parts})
+        result["title"] = f"已学习受保护题目 {count} 道"
         return result
     source_units = group["units"].copy()
     if group["prepared_article"] and mode == "writing":
@@ -527,6 +531,11 @@ def _check_semantics(repo, state, group, entry, conn, roots):
                 later=later,
             )
         result["cards"].append(row)
+    if mode != "writing":
+        # A paragraph or article reference alone does not attest that every sentence was studied.
+        studied = {p.get("sentence_id") or p.get("unit_id") for p in parts if not p.get("question_id")}
+        if studied.intersection(source_units) - {row["unit"] for row in result["cards"]}:
+            raise ValidationError("feedback omitted an explicitly studied sentence")
     for term in entry.get("terms", []):
         unit = term.get("unit")
         form = public_text(term.get("form"), maximum=100)
@@ -645,7 +654,9 @@ def _publish(repo, state, day, document, scope, groups):
     ):
         raise ValidationError("refresh the exact daily study scope before publishing feedback")
     entries = document.get("groups", [])
-    if len(entries) != len(groups) or {v["id"] for v in entries} != set(groups):
+    if (not isinstance(entries, list) or len(entries) != len(groups)
+            or any(not isinstance(v, dict) or not isinstance(v.get("id"), str) for v in entries)
+            or {v["id"] for v in entries} != set(groups)):
         raise ValidationError("feedback must cover each completed learning group exactly once")
     if document.get("reviewed_visibility") != "answer_free":
         raise ValidationError("an answer-free semantic review is required")
@@ -710,9 +721,10 @@ def resume_day(repo, state, day):
     valid_date(day)
     with exclusive_lock(state / "locks" / f"evening-{day}.lock"):
         scope, groups = article_groups(repo, state, day)
-        base = dict(study_date=day, scope_sha256=scope["scope_sha256"], formal_write_count=0)
+        base = dict(study_date=day, scope_sha256=scope["scope_sha256"], pending=scope["pending"],
+                    formal_write_count=0)
         if not groups:
-            return {**base, "status": "NO_COMPLETED_UNITS", "pending": scope["pending"]}
+            return {**base, "status": "NO_COMPLETED_UNITS"}
         day_state = state / "evening-feedback" / day
         author_path, receipt_path = day_state / "author.json", day_state / "current.json"
         draft = load_json(author_path) if author_path.is_file() else {}
@@ -728,6 +740,11 @@ def resume_day(repo, state, day):
         page = repo / "review/personalized" / day / "index.html"
         if (
             receipt.get("status") == "READY"
+            and receipt.get("study_date") == day
+            and receipt.get("writer_receipts") == scope["receipts"]
+            and type(receipt.get("groups")) is int and receipt["groups"] == len(groups)
+            and type(receipt.get("completed_packages")) is int
+            and receipt["completed_packages"] == len(scope["packages"])
             and receipt.get("scope_sha256") == scope["scope_sha256"]
             and receipt.get("author_sha256") == object_sha256(draft)
             and receipt.get("reference_basis") == reference_basis(repo)
@@ -735,7 +752,7 @@ def resume_day(repo, state, day):
             and page.is_file()
             and file_sha256(page) == receipt.get("page_sha256")
         ):
-            return with_paper_entry(receipt)
+            return with_paper_entry({**receipt, **base})
         return with_paper_entry(_publish(repo, state, day, draft, scope, groups))
 
 
