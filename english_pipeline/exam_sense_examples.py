@@ -176,7 +176,10 @@ def attach(repo, model, source_id, unit, supplied=None, *, prepare_example):
     catalog = json.loads(path.read_text()) if path.is_file() else {}
     for entry in entries:
         entry["current_locator"] = label
-        entry["meanings"] = []
+        # enrich_vocabulary already checked these bilingual teaching examples.
+        # Keep them separate from the earlier, source-verified exam passages.
+        if contains_answer_signal(entry.setdefault("meanings", [])):
+            raise ValidationError("protected_teaching_example")
         reference = entry.get("reference",{})
         for field in ("senses","translations","exam_examples"):
             reference.pop(field,None)

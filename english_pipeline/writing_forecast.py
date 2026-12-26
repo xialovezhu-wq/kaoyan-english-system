@@ -3,6 +3,7 @@ from contextlib import closing
 from copy import deepcopy
 from datetime import date
 
+from .errors import ValidationError
 from .exam_lexicon import LEXICON_DB, connect, key
 from .util import load_json
 from .writing_common import reading_counts
@@ -13,7 +14,22 @@ CATALOG = COURSE / "27考研英语作文主题词预测.json"
 
 def load(repo):
     path = repo / CATALOG
-    return load_json(path) if path.is_file() else None
+    if not path.is_file():
+        return None
+    catalog = load_json(path)
+    _rotation(catalog)
+    return catalog
+
+
+def _rotation(catalog):
+    """Repetition weights a topic. A new edition must still schedule every supplied angle."""
+    rotation, directions = catalog.get("rotation"), catalog.get("directions")
+    if (not isinstance(rotation, list) or not rotation or not isinstance(directions, dict)
+            or not all(isinstance(k, str) and k.strip() for k in rotation)
+            or set(rotation) != set(directions)
+            or any(not isinstance(row, dict) or row.get("id") != k for k, row in directions.items())):
+        raise ValidationError("现行预测轮换须覆盖本版全部方向，且编号须与原方向一致")
+    return rotation
 
 
 def assigned(catalog, day):
@@ -22,7 +38,7 @@ def assigned(catalog, day):
     offset = (day - date.fromisoformat(catalog["effective_from"])).days
     if offset < 0:
         return None
-    rotation = catalog["rotation"]
+    rotation = _rotation(catalog)
     return rotation[offset % len(rotation)]
 
 

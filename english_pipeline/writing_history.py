@@ -88,6 +88,28 @@ def observation_detail(repo, state, row, episode, point, source, unit):
                                 message_id=msg["message_id"], original_sha256=writing["original_sha256"]))
 
 
+def _handout_quotes(owner, task, pid):
+    """Read only publisher quotations already frozen with this exact course lesson."""
+    from .writing_contract import json_document
+    subject = task["task"]
+    origin = subject.get("origin")
+    if not isinstance(origin, dict) or origin.get("kind") != "course":
+        return []
+    for asset in load_json(owner / "manifest.json")["attachments"]:
+        if (asset.get("role") != "other_attachment" or not asset["path"].endswith(".json")
+                or asset["sha256"] not in subject.get("material_hashes", [])):
+            continue
+        lesson = json_document(owner, asset)
+        if object_sha256(lesson) != origin.get("lesson_sha256"):
+            continue
+        valid(lesson["lesson_id"] == subject["task_id"], "讲义原句与作文课次不符")
+        return [{"package_id":pid, "lesson_sha256":origin["lesson_sha256"], "asset_id":ident,
+                 "attachment_sha256":asset["sha256"], "source":row["source"], "quote":row["source_quote"]}
+                for ident, row in lesson.get("assets", {}).items()
+                if row.get("source_channel") == "publisher_native_text" and row.get("source_quote")]
+    raise ValueError("本课讲义原件不可核")
+
+
 def version_readback(repo, state, pid, comparison_id=None):
     """Private, on-demand draft evidence from one formally reviewed writing unit."""
     from functools import lru_cache
@@ -213,10 +235,13 @@ def version_readback(repo, state, pid, comparison_id=None):
             predecessors.setdefault(span(pair["revision"]), {})[span(parent)] = parent
 
     choices = {}
-    for wrapper in current_entries(state_events(state)):
+    journal = state_events(state)
+    current = {row["choice"]["event_id"] for row in current_entries(journal)}
+    for wrapper in sorted(journal.values(), key=lambda r:(r["choice"]["at"], r["choice"]["event_id"])):
         sel = wrapper["choice"]
         ref, confirmed = sel["reference"], sel["confirmation"]
-        if (sel["kind"] in {"coached","practiced"} or sel["host"] != task["host"] or sel["session_id"] != task["session_id"] or not ref
+        if (sel["kind"] in {"coached","practiced"} or sel["action"] != "select"
+                or sel["host"] != task["host"] or sel["session_id"] != task["session_id"] or not ref
                 or not ref.get("package_sha256") or not confirmed.get("package_sha256")
                 or ref["quote"] != sel["expression"] or message_of(ref) == message_of(confirmed)):
             continue
@@ -242,29 +267,42 @@ def version_readback(repo, state, pid, comparison_id=None):
             start.get("attachment_sha256") and start["attachment_sha256"] == draft["submission"].get("attachment_sha256")
             and draft["submission"].get("verification") == "checked_original")) else None
         from .personal_summary import observation_time
-        adopted = []
-        for version in (before, revision):
+        adopted, previous = [], []
+        seen_choices = set()
+        for version in (first, before, revision):
             if not version:
                 continue
             for sel in choices.get(span(version), []):
-                if observation_time(sel["at"]) < observation_time((revision or before)["at"]):
+                if sel["event_id"] in seen_choices or observation_time(sel["at"]) < observation_time(version["at"]):
+                    continue
+                seen_choices.add(sel["event_id"])
+                active_choice = sel["event_id"] in current
+                if active_choice and (version not in (before, revision)
+                                      or observation_time(sel["at"]) < observation_time((revision or before)["at"])):
                     continue
                 try:
                     verified = from_package(repo, state, root_for(sel["confirmation"]), sel)
                     valid(verified == sel, "当前选用依据和本人确认原话不一致")
                 except (OSError, ValueError, KeyError, PipelineError):
-                    source_issues.append(dict(comparison_id=ident,unverified=["current_choice"]))
+                    source_issues.append(dict(comparison_id=ident,unverified=["current_choice" if active_choice else "previous_choice"]))
                     continue
-                adopted.append(dict(expression=sel["expression"], slot=sel["slot"], confirmation=sel["confirmation"],
-                                    reference=sel["reference"], event_id=sel["event_id"]))
+                (adopted if active_choice else previous).append(dict(expression=sel["expression"], slot=sel["slot"],
+                    confirmation=sel["confirmation"], reference=sel["reference"], event_id=sel["event_id"]))
         missing = [name for name,value in (("first_draft",first),("revision",revision),("current_choice",adopted)) if not value]
         conflicting = len({c["expression"] for c in adopted}) > 1
         output.append(dict(comparison_id=ident, point_key=pair["point_key"], first_draft=first, previous=before,
-                           revision=revision, current_choices=adopted, missing=missing,
+                           feedback=pair["feedback"], revision=revision, current_choices=adopted,
+                           previous_choices=previous, missing=missing,
                            status="conflicting_choices" if conflicting else "partial" if missing else "complete"))
+    handout = []
+    if any(row["status"] != "withheld" for row in output):
+        try:
+            handout = _handout_quotes(owner, task, pid)
+        except (OSError, KeyError, ValueError, PipelineError):
+            source_issues.append(dict(package_id=pid, unverified=["handout"]))
     valid(snapshot() == initial, "本次稿次核对期间资料有更新，请重读")
     return dict(status="verified_scope", attempt_id=task["attempt_id"], first_submissions=list(drafts.values()),
-                comparisons=output, source_issues=source_issues, formal_write_count=0)
+                comparisons=output, handout_quotes=handout, source_issues=source_issues, formal_write_count=0)
 
 
 def _draft_document_counts(rows, terms):

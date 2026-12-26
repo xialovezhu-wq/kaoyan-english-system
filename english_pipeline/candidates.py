@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+from argparse import Namespace
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from .errors import ValidationError
+from .answer_safety import contains_answer_signal
+from .constants import REPO_ROOT
+from .errors import PipelineError, ValidationError
 from .events import event_by_id, load_events
-from .util import atomic_write_text, load_json, object_sha256, parse_iso_date, sentence_sha256
+from .util import LOCAL_ZONE, atomic_write_text, load_json, object_sha256, parse_iso_date, sentence_sha256, text_sha256
 
 
 GROUNDING_STATUSES = {
@@ -172,7 +176,7 @@ def _validate_luna_candidate_v2(
     }
 
 
-def validate_luna_candidate(
+def _validate_candidate_structure(
     candidate: dict[str, Any],
     *,
     state_dir: Path | None = None,
@@ -360,25 +364,227 @@ def validate_luna_candidate(
     }
 
 
-def validate_luna_candidate_file(path: Path, *, state_dir: Path | None = None) -> dict[str, Any]:
+def _matching_handoff_selector(checked, args, data):
+    """A successful check must describe this proposal, not another item from the same batch."""
+    refs = {"writing_pattern_ref", "writing_vocab_ref", "syllabus_ref"}
+    if "sp_ref" in data:
+        refs.add("sp_ref")
+    try:
+        evidence, = checked["user_evidence"]
+        return (checked["status"] == "pending_model_review" and checked["errors"] == []
+                and checked["formal_sources_unchanged"] is True and checked["formal_writeback"] == "none"
+                and type(checked["formal_write_count"]) is int and checked["formal_write_count"] == 0
+                and checked["example_sha256"] == text_sha256(data["example"])
+                and all(checked["target"][k] == getattr(args, k) for k in
+                        ("item", "meaning", "pos", "source_article", "source_sentence", "mode"))
+                and evidence["source"] == "conversation_package" and evidence["wording"] == args.user_wording
+                and isinstance(evidence["evidence_ref"], dict)
+                and set(checked["evidence"]) == refs
+                and all(checked["evidence"][k]["ref"] == data[k] for k in refs)
+                and all(isinstance(row["item"], str) and row["item"].strip() for row in checked["old_word_sources"])
+                and [row["id"] for row in checked["old_word_sources"]] == data.get("old_word_refs", []))
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return False
+
+
+def check_handoff_example(repo, state, doc, observation, choice, *, source_article):
+    """Check one final A/B occurrence against its closed package and the live reference graph."""
+    from scripts import select_bbdc_foundation as selector
+
+    def gap(reason, status="reference_gap"):
+        return {"status": status, "errors": [reason]}
+
+    if choice["priority"] not in ("A", "B"):
+        return gap("not_a_selected_active_target")
+    data = choice.get("example")
+    refs = {"example", "writing_pattern_ref", "writing_vocab_ref", "syllabus_ref", "sp_ref", "old_word_refs"}
+    context = {"pos", "mode", "theme", "translation", "structure_breakdown", "naturalness_check", "review_old_words"}
+    if not isinstance(data, dict) or set(data) - refs - context or contains_answer_signal(data):
+        return gap("invalid_or_protected_example")
+    if (not all(isinstance(data.get(k), str) and data[k].strip() for k in ("pos", "translation", "structure_breakdown"))
+            or data["pos"] not in selector.ALLOWED_POS or not isinstance(data.get("theme", ""), str)
+            or not isinstance(data.get("mode", ""), str) or data.get("mode", "argumentative") not in selector.ALLOWED_MODES):
+        return gap("incomplete_example_or_target", "needs_context")
+    args = Namespace(root=repo, state_dir=state, today=datetime.now(LOCAL_ZONE).date().isoformat(),
+                     item=observation.item, meaning=choice["meaning"], source_article=source_article,
+                     source_sentence=observation.sentence, user_wording=observation.quote, user_evidence="",
+                     package_observation=(doc, observation), pos=data["pos"], theme=data.get("theme", ""),
+                     mode=data.get("mode", "argumentative"), max_old_words=8, max_patterns=6,
+                     max_writing_vocab=8, max_syllabus=8, max_sp=4)
+    try:
+        checked = selector.check_example(args, {k: data[k] for k in refs if k in data})
+    except (OSError, ValueError, KeyError, TypeError, PipelineError, SystemExit):
+        return gap("local_selector_inputs_unavailable", "needs_reference_graph")
+    if (not isinstance(checked, dict) or not isinstance(checked.get("errors"), list)
+            or not isinstance(checked.get("degradation_path"), list) or not isinstance(checked.get("status"), str)):
+        return gap("unverified_selector_result")
+    if checked["errors"]:
+        if checked["status"] not in ("reference_gap", "needs_context", "needs_user_evidence",
+                                     "needs_reference_graph", "mastered_excluded"):
+            return gap("unverified_selector_result")
+        return {k: checked[k] for k in ("status", "errors", "degradation_path")}
+    if not _matching_handoff_selector(checked, args, data):
+        return gap("unverified_selector_result")
+    review = data.get("naturalness_check")
+    if (not isinstance(review, dict) or set(review) != {"status", "example_sha256", "reason"}
+            or review["status"] != "passed" or review["example_sha256"] != checked["example_sha256"]
+            or not isinstance(review["reason"], str) or not review["reason"].strip()):
+        return gap("naturalness_pending", "pending_model_review")
+    cues, old = data.get("review_old_words", []), checked["old_word_sources"]
+    if (not isinstance(cues, list) or not all(isinstance(c, str) and c.strip() for c in cues)
+            or any(not any(selector.exact_item_occurrences(c, r["item"]) for c in cues) for r in old)
+            or any(not any(selector.exact_item_occurrences(c, r["item"]) for r in old) for c in cues)):
+        return gap("old_word_cue_or_source_changed")
+    evidence, = checked["user_evidence"]
+    return dict(status="passed", errors=[], degradation_path=checked["degradation_path"],
+                card=dict(example=data["example"], translation=data["translation"],
+                          structure_breakdown=data["structure_breakdown"], review_old_words=cues, old_word_sources=old,
+                          references={key: row["ref"] for key, row in checked["evidence"].items()}),
+                provenance=dict(evidence_ref=evidence["evidence_ref"], naturalness_check=review,
+                                target_sha256=object_sha256(checked["target"]), example_sha256=checked["example_sha256"],
+                                selector_evidence_sha256=object_sha256(checked["evidence"])))
+
+
+def _check_card_example(candidate, item, record, root, state):
+    """Replay the local selector from a frozen capture, never from supplied approval flags."""
+    from scripts import select_bbdc_foundation as selector
+
+    def gap(reason, status="reference_gap"):
+        return {"status": status, "errors": [reason]}
+
+    if (candidate["validation"]["status"] != "PASS" or item["tier"] not in ("A", "B")
+            or item["mastered_status"] != "clear"):
+        return gap("not_a_selected_active_target")
+    grounding, card = item["grounding"], item["card"]
+    if not isinstance(grounding, dict) or grounding.get("status") != "passed":
+        return gap("missing_grounding_review")
+    if str(grounding.get("naturalness_check", "")).strip().casefold() not in ("pass", "passed", "通过"):
+        return gap("naturalness_pending", "pending_model_review")
+    if not all(isinstance(card.get(k), str) and card[k].strip()
+               for k in ("meaning", "example_translation", "structure_breakdown")):
+        return gap("incomplete_example_or_target", "needs_context")
+    event_id = item["source_event_id"]
+    event = selector.capture_event_for_example(state, event_id)
+    if (not event or item["evidence_origin"] != "live_user" or record["source_event_id"] != event_id
+            or candidate["capture_event_sha256"][event_id] != object_sha256(event)
+            or event["article"]["source_id"] != candidate["source_id"]
+            or event["article"]["source_hash"] != candidate["article_source_hash"]
+            or event["source"]["source_sentence"] != record["source_sentence"]
+            or event["article"]["source_article"] != item.get("source_article", event["article"]["source_article"])):
+        return gap("capture_or_original_changed", "needs_context")
+    target = selector.norm(item["item"])
+    sources = [c for c in event["candidates"] if selector.norm(c["item"]) == target
+               and c["meaning"] == card["meaning"] and c["candidate_type"] == item["candidate_type"]
+               and c["decision"] in ("bbdc_candidate", "long_term_candidate")]
+    if not sources or ("source_signal_ids" in item and not any(
+            set(item["source_signal_ids"]) == set(c.get("source_signal_ids", [])) for c in sources)):
+        return gap("target_or_meaning_not_in_capture", "needs_context")
+    evidence_id = grounding.get("user_evidence_ref")
+    if not isinstance(evidence_id, str) or not evidence_id:
+        return gap("missing_error_or_wording_locator", "needs_user_evidence")
+    explicit_quote = evidence_id == "learning.user_evidence_verbatim"
+    if explicit_quote:
+        evidence_id = event_id
+    kinds = [kind for kind in item["user_evidence"] if kind in ("unknown", "mistranslated", "missed")]
+    if explicit_quote:
+        kinds = []
+    elif len(kinds) > 1 and evidence_id == event_id:
+        states = {s["knowledge_state"] for s in event.get("observed_signals", [])
+                  if selector.norm(s["canonical_term"]) == target}
+        kinds = [kind for kind in kinds if kind in states] or kinds
+    wording = (event["learning"].get("user_evidence_verbatim") or "") if not kinds and evidence_id == event_id else ""
+    pattern = grounding.get("writing_pattern", {})
+    pos = pattern.get("target_pos", pattern.get("pos", "phrase" if item["candidate_type"] == "词组" else ""))
+    args = Namespace(root=root, state_dir=state, today=candidate["study_date"], item=item["item"],
+                     meaning=card["meaning"], pos=pos, theme=pattern.get("theme", ""),
+                     source_article=event["article"]["source_article"], source_sentence=record["source_sentence"],
+                     user_wording=wording, user_evidence=kinds[0] if kinds else "", user_evidence_ref=evidence_id,
+                     mode=pattern.get("mode", "argumentative"), max_old_words=8, max_patterns=6,
+                     max_writing_vocab=8, max_syllabus=8, max_sp=4)
+    proposal = {"example": card["old_word_example"]}
+    fields = {"writing_pattern_ref": ("writing_pattern", "approved_id"),
+              "writing_vocab_ref": ("writing_vocabulary", "approved_id"),
+              "syllabus_ref": ("syllabus_occurrence", "entry_id"), "sp_ref": ("sentence_pattern", "sp_id")}
+    for field, (name, alias) in fields.items():
+        row = grounding.get(name, {})
+        ids = {row[k] for k in ("ref", "id", alias) if row.get(k)}
+        if field == "sp_ref" and not ids and row.get("status") in (None, "", "none", "not_requested"):
+            continue
+        if len(ids) != 1:
+            return gap("missing_or_ambiguous_" + field)
+        proposal[field] = ids.pop()
+    old = grounding.get("old_word_sources", [])
+    proposal["old_word_refs"] = [s["id"] for s in old]
+    checked = selector.check_example(args, proposal)
+    if checked["errors"]:
+        return {k: checked[k] for k in ("status", "errors", "degradation_path")}
+    for field, selected in checked["evidence"].items():
+        row = grounding[fields[field][0]]
+        status = selected.get("status") or selected.get("verification_status") or selected.get("graph_status")
+        if (row.get("status", status) != status or
+                any(row[name] != selected.get(name) for name in ("template", "item", "skeleton", "source_ref",
+                                                                "usage_constraints") if name in row)):
+            return gap("changed_" + field)
+    cues = card.get("review_old_words", [])
+    if (bool(cues) != bool(old) or any(row["item"] != actual["item"] or
+            not any(selector.exact_item_occurrences(cue, actual["item"]) for cue in cues)
+            for row, actual in zip(old, checked["old_word_sources"], strict=True))):
+        return gap("old_word_cue_or_source_changed")
+    return {"status": "passed", "errors": [], "example_sha256": checked["example_sha256"],
+            "degradation_path": checked["degradation_path"], "old_word_sources": checked["old_word_sources"],
+            "references": {field: row["ref"] for field, row in checked["evidence"].items()}}
+
+
+def validate_luna_candidate(candidate: dict[str, Any], *, state_dir: Path | None = None,
+                            repo_root: Path | None = None) -> dict[str, Any]:
+    result = _validate_candidate_structure(candidate, state_dir=state_dir)
+    records = {r["sentence_record_id"]: r for r in candidate.get("sentence_records", [])}
+    root = repo_root or (state_dir.parent if state_dir else REPO_ROOT)
+    state = state_dir or root / "intake"
+    checks = {}
+    for item in candidate["items"]:
+        if not item["card"].get("old_word_example"):
+            continue
+        record = records[item["sentence_record_id"]] if records else item
+        try:
+            check = _check_card_example(candidate, item, record, root, state)
+        except (OSError, KeyError, TypeError, AttributeError, ValueError, ValidationError, SystemExit):
+            check = {"status": "reference_gap", "errors": ["invalid_or_unavailable_local_foundation"]}
+        checks[item["item_id"]] = check
+    if checks:
+        result["example_checks"] = checks
+        if any(row["status"] != "passed" for row in checks.values()):
+            result["status"] = "BLOCKED"
+    return result
+
+
+def _example_references(check):
+    lines = ["例句依据", " · ".join(check["references"].values())]
+    if check["old_word_sources"]:
+        lines.extend(["复习词来源", " · ".join(f'{r["id"]}｜{r["item"]}' for r in check["old_word_sources"])])
+    return lines
+
+
+def validate_luna_candidate_file(path: Path, *, state_dir: Path | None = None, repo_root=None) -> dict[str, Any]:
     candidate = load_json(path)
-    result = validate_luna_candidate(candidate, state_dir=state_dir)
+    result = validate_luna_candidate(candidate, state_dir=state_dir, repo_root=repo_root)
     result["path"] = str(path.resolve())
     result["sha256"] = object_sha256(candidate)
     return result
 
 
-def render_luna_candidate(candidate: dict[str, Any]) -> str:
-    validate_luna_candidate(candidate)
+def render_luna_candidate(candidate: dict[str, Any], *, repo_root=None, state_dir=None) -> str:
+    validation = validate_luna_candidate(candidate, repo_root=repo_root, state_dir=state_dir)
+    checks = validation.get("example_checks", {})
     if candidate.get("schema_version") == "english_luna_candidate_v2":
-        return _render_luna_candidate_v2(candidate)
+        return _render_luna_candidate_v2(candidate, checks)
     lines = [
         f"# Luna 正式入库候选｜{candidate['candidate_id']}",
         "",
         f"- 文章：{candidate['article_id']}",
         f"- 日期：{candidate['study_date']}",
         f"- runtime identity：{candidate['runtime_identity']['status']}",
-        f"- validation：{candidate['validation']['status']}",
+        f"- validation：{candidate['validation']['status'] if validation['status'] == 'PASS' else 'BLOCKED'}",
         "- formal_write_count：0",
         "- formal_writeback：none",
         "",
@@ -405,6 +611,11 @@ def render_luna_candidate(candidate: dict[str, Any]) -> str:
                 card["review_note"],
             ]
         )
+        check = checks.get(item["item_id"])
+        if check and check["status"] != "passed":
+            lines.extend(["例句未展示", check["status"] + " · " + ", ".join(check["errors"]),
+                          "候选状态", f"{item['tier']}｜{item['candidate_status']}｜{item['bank_status']}｜{item['mastered_status']}", ""])
+            continue
         if card.get("adopted_pattern"):
             lines.extend(["采用句型", card["adopted_pattern"]])
         if card.get("old_word_example"):
@@ -415,7 +626,9 @@ def render_luna_candidate(candidate: dict[str, Any]) -> str:
             lines.extend(["结构拆解", card["structure_breakdown"]])
         if card.get("review_old_words"):
             lines.extend(["复习旧词", "；".join(card["review_old_words"])])
-        if item["grounding"].get("old_word_sources"):
+        if check:
+            lines.extend(_example_references(check))
+        elif item["grounding"].get("old_word_sources"):
             sources = [
                 f"{row.get('id', '')}｜{row.get('item', '')}｜{row.get('status', '')}"
                 for row in item["grounding"]["old_word_sources"]
@@ -440,7 +653,7 @@ def render_luna_candidate(candidate: dict[str, Any]) -> str:
     return "\n".join(lines).rstrip() + "\n"
 
 
-def _render_luna_candidate_v2(candidate: dict[str, Any]) -> str:
+def _render_luna_candidate_v2(candidate: dict[str, Any], checks) -> str:
     records = {
         row["sentence_record_id"]: row
         for row in candidate["sentence_records"]
@@ -483,6 +696,16 @@ def _render_luna_candidate_v2(candidate: dict[str, Any]) -> str:
                 "",
             ]
         )
+        check = checks.get(item["item_id"])
+        if check:
+            if check["status"] == "passed":
+                lines.extend(["系统生成例句", item["card"]["old_word_example"], item["card"]["example_translation"],
+                              item["card"]["structure_breakdown"], ""])
+                if item["card"].get("review_old_words"):
+                    lines.extend(["复习旧词", "；".join(item["card"]["review_old_words"])])
+                lines.extend(_example_references(check))
+            else:
+                lines.extend(["例句未展示", check["status"] + " · " + ", ".join(check["errors"]), ""])
     lines.extend(["## 复习状态提议", ""])
     for proposal in candidate["review_exclusion_proposals"]:
         lines.append(f"- 排除候选：{proposal['item']}｜{proposal['reason']}")
@@ -494,9 +717,9 @@ def _render_luna_candidate_v2(candidate: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def render_luna_candidate_file(path: Path, output: Path | None = None) -> tuple[Path | None, str]:
+def render_luna_candidate_file(path: Path, output: Path | None = None, *, repo_root=None, state_dir=None) -> tuple[Path | None, str]:
     candidate = load_json(path)
-    text = render_luna_candidate(candidate)
+    text = render_luna_candidate(candidate, repo_root=repo_root, state_dir=state_dir)
     if output is not None:
         atomic_write_text(output, text)
     return output, text

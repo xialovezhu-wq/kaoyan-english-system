@@ -4,13 +4,17 @@ from __future__ import annotations
 import io
 import json
 import os
+import sqlite3
 import tempfile
 from collections import defaultdict
+from contextlib import closing
 import re
 from pathlib import Path
 from typing import Any
 
 from .errors import ValidationError
+from .exam_lexicon import LEXICON_DB, WORD, connect, key
+from .review_ranges import publisher_ranges, read_question
 from .sources import build_source_catalog, resolve_article_source, plain_practice_text
 from .util import atomic_write_json, bytes_sha256, canonical_bytes, exclusive_lock, file_sha256, load_json, object_sha256, text_sha256
 
@@ -304,11 +308,17 @@ def expected_files(repo_root: Path, *, corpus_index=None) -> dict[str, Any]:
         source = _corpus_record(repo, binding, corpus_index)
         if source is not None:
             protected_path = repo / source["protected_analysis_path"]
-            protected_entries.append({"source_id": binding["source_id"], "reference_id": binding["reference_id"],
-                                      "protected_path": source["protected_analysis_path"],
-                                      "protected_sha256": (corpus_index.watch(protected_path) if corpus_index is not None
-                                                           else file_sha256(protected_path)),
-                                      "visibility": "protected", "ordinary_query_eligible": False})
+            entry = {"source_id": binding["source_id"], "reference_id": record["reference_id"],
+                     "protected_path": source["protected_analysis_path"],
+                     "protected_sha256": corpus_index.watch(protected_path),
+                     "visibility": "protected", "ordinary_query_eligible": False}
+            # The practice corpus traditionally points at the Markdown companion.
+            # Keep offsets only in the protected reference index, never in an article.
+            analysis = protected_path.with_suffix(".json")
+            if analysis.is_file() and analysis.resolve().is_relative_to((repo / "raw/protected/exam-reading-analysis").resolve()):
+                corpus_index.watch(analysis)
+                entry["question_ranges"] = publisher_ranges(analysis)
+            protected_entries.append(entry)
     index_core = {"schema_version": SCHEMA, "subject": "english", "visibility": "practice_safe",
                   "answer_exposure": "answer_free", "article_count": len(index_entries),
                   "exam_article_count": sum(e["reference_id"] is not None for e in index_entries),
@@ -444,6 +454,62 @@ class UnknownReadingSource(ValidationError):
     """The available preparation index has no such ID or alias."""
 
 
+def _check_2025_reading(repo, record):
+    """Bind just this English I text to its original and its Part A lexicon rows."""
+    ref = record.get("reference_id") or ""
+    match = re.fullmatch(r"EXAM-READING-2025-T([1-4])", ref)
+    canonical = record["canonical_path"]
+    corpus = re.fullmatch(r"raw/articles/exam-reading-corpus/2025/text-([1-4])\.json", canonical)
+    if not (corpus or ref.startswith("EXAM-READING-2025-")):
+        return
+    if (not match or repo is None
+            or (canonical.startswith("raw/articles/exam-reading-corpus/") and (not corpus or corpus[1] != match[1]))):
+        raise ValidationError("2025 English I requires an exact local Part A text binding")
+    number = int(match[1])
+    try:
+        original = load_json(repo / canonical) if corpus else {}
+        if corpus and (original.get("reference_id") != ref or original.get("source_id") != record["source_id"]
+                       or original.get("year", 2025) != 2025 or original.get("text_no", number) != number
+                       or original.get("visibility") != "practice_safe"):
+            raise ValidationError("2025 English I text differs from its local original")
+        # Legacy handoffs have a pinned canonical practice page and no PDF field.
+        manifest = repo / "raw/reference_sources/exam_pdf_manifest.json"
+        authorities = [s for s in load_json(manifest)["sources"]
+                       if s["year"] == 2025 and s["role"] == "exam_paper_authority"] if manifest.is_file() else []
+        if original.get("truth_pdf") or authorities:
+            if len(authorities) != 1:
+                raise ValidationError("2025 English I paper authority is missing or ambiguous")
+            paper, = authorities
+            path = repo / paper["external_path"]
+            if ((original.get("truth_pdf") and (repo / original["truth_pdf"]).resolve() != path.resolve())
+                    or file_sha256(path) != paper["sha256"]):
+                raise ValidationError("2025 English I paper differs from its registered original")
+        prefix = f"2025-I:p-section2-part-a-{number}-"
+        with closing(connect(repo / LEXICON_DB)) as db:
+            papers = db.execute("SELECT id FROM papers WHERE series='I' AND year=2025").fetchall()
+            if len(papers) != 1:
+                raise ValidationError("2025 English I paper is missing or ambiguous in the lexicon")
+            rows = db.execute("""SELECT id,text FROM units WHERE paper_id=? AND kind='passage'
+                AND scope='main' AND id LIKE ?""", (papers[0][0], prefix + "%")).fetchall()
+        paragraphs = {}
+        for uid, text in rows:
+            suffix = uid.removeprefix(prefix)
+            if not re.fullmatch(r"[1-9][0-9]*", suffix) or int(suffix) in paragraphs:
+                raise ValidationError("2025 English I Part A paragraph identity is ambiguous")
+            paragraphs[int(suffix)] = text
+        # Ignore typesetting and paragraph splits, never borrow text from another passage.
+        def words(parts):
+            return [key(word) for part in parts for word in WORD.findall(part)]
+
+        expected = words(p["text"] for p in record["paragraphs"])
+        if (not expected or expected != words(paragraphs[i] for i in sorted(paragraphs))
+                or expected != words(u["text"] for u in record["units"] if u["kind"] == "article")
+                or (corpus and expected != words(original["passage_paragraphs"]))):
+            raise ValidationError("2025 English I Part A text does not match the lexicon")
+    except (OSError, sqlite3.DatabaseError, TypeError, KeyError, ValueError) as exc:
+        raise ValidationError("unable to verify the local 2025 English I Part A source") from exc
+
+
 def query(output: Path, *, source_id: str, unit_id: str | None = None, paragraph_id: str | None = None,
           repo_root: Path | None = None, source_hash: str | None = None,
           record_sha256: str | None = None) -> dict[str, Any]:
@@ -511,6 +577,7 @@ def query(output: Path, *, source_id: str, unit_id: str | None = None, paragraph
                         or corpus.get("article_path") != record["source_article"]
                         or any(corpus.get(key) != record[key] for key in ("source_id", "reference_id"))):
                     raise ValidationError("reading preparation exam reference has no matching corpus source")
+    _check_2025_reading(repo_root, record)
     scope = {"schema_version": SCHEMA, "source_id": record["source_id"], "source_hash": record["source_hash"],
              "reference_id": record["reference_id"], "source_article": record["source_article"],
              "record_sha256": record["record_sha256"], "canonical_path": record["canonical_path"],
@@ -538,12 +605,13 @@ def query_review(output: Path, *, repo_root: Path, source_id: str, question_id: 
                  unlocked_question: str, evidence_units: tuple[str, ...] = (),
                  source_hash: str | None = None, record_sha256: str | None = None) -> dict[str, Any]:
     """Return the indexed publisher analysis for one explicitly unlocked question."""
-    if not re.fullmatch(r"Q[1-9][0-9]*", question_id) or unlocked_question != f"{source_id}/{question_id}":
+    if (not isinstance(question_id, str) or not re.fullmatch(r"Q[1-9][0-9]*", question_id)
+            or unlocked_question != f"{source_id}/{question_id}"):
         raise ValidationError("review requires the matching source and explicitly unlocked question")
     article = query(output, source_id=source_id, repo_root=repo_root,
                     source_hash=source_hash, record_sha256=record_sha256)
     reference = article["reference_id"]
-    if not reference or not any(q["question_id"] == question_id for q in article["questions"]):
+    if not reference or sum(q["question_id"] == question_id for q in article["questions"]) != 1:
         raise ValidationError("no indexed exam question at this source and question ID")
     evidence = {}
     if evidence_units:
@@ -558,11 +626,32 @@ def query_review(output: Path, *, repo_root: Path, source_id: str, question_id: 
     if len(entries) != 1 or entries[0]["status"] != "preprocessed_complete":
         raise ValidationError("verified publisher analysis is unavailable for this source")
     entry = entries[0]
+    number = question_id[1:]
+    if "question_numbers" in entry and entry["question_numbers"].count(int(number)) != 1:
+        raise ValidationError("publisher index lacks an exact question block")
     path = (repo_root / entry["json_path"]).resolve()
     if not path.is_relative_to(protected.resolve()):
         raise ValidationError("invalid protected analysis path")
-    record = load_json(path)
+    ranges = None
+    locator = output / "protected-reference-index.json"
+    if locator.is_file():
+        catalog = load_json(locator)
+        digest = catalog.pop("index_sha256", None)
+        if (catalog.get("schema_version") != SCHEMA or catalog.get("visibility") != "protected_reference_only"
+                or catalog.get("ordinary_query_eligible") is not False or object_sha256(catalog) != digest):
+            raise ValidationError("invalid protected reference index")
+        matches = [row for row in catalog["entries"] if row.get("source_id") == article["source_id"]]
+        if len(matches) != 1:
+            raise ValidationError("missing or ambiguous protected source locator")
+        location, = matches
+        if "question_ranges" in location:
+            if (location["reference_id"] != reference or not isinstance(location["question_ranges"], dict)
+                    or (repo_root / location["protected_path"]).with_suffix(".json").resolve() != path):
+                raise ValidationError("protected question locator belongs to another source")
+            ranges = location["question_ranges"]
+    record = read_question(path, number, ranges)
     if (record.get("reference_id") != reference or record.get("analysis_id") != entry["analysis_id"]
+            or record.get("year") != entry.get("year", record.get("year"))
             or record.get("visibility") != "hidden_until_review"
             or record.get("extraction_status") != "preprocessed_complete"):
         raise ValidationError("publisher analysis does not match the indexed exam source")
@@ -571,21 +660,21 @@ def query_review(output: Path, *, repo_root: Path, source_id: str, question_id: 
                  and source["role"] == "answer_analysis_hidden_source"]
     if len(publisher) != 1 or publisher[0]["sha256"] != record.get("source_sha256"):
         raise ValidationError("publisher analysis differs from the registered PDF")
-    number = int(question_id[1:])
-    matches = [item for item in record["questions"] if item["question_number"] == number]
-    if len(matches) != 1:
-        raise ValidationError("publisher analysis lacks an exact question block")
-    question = matches[0]
+    question, = record["questions"]
     answer = question.get("correct_answer")
+    pages = question.get("analysis_source_pages")
+    page = question.get("answer_evidence_page")
     if (not str(question.get("verification_status", "")).startswith("source_verified")
-            or answer not in {"A", "B", "C", "D"} or record["answer_key"].get(str(number)) != answer
-            or not str(question.get("analysis_text", "")).strip()
-            or not question.get("analysis_source_pages")):
+            or answer not in ("A", "B", "C", "D") or record["answer_key"][number] != answer
+            or not isinstance(question.get("analysis_text"), str) or not question["analysis_text"].strip()
+            or type(page) is not int or page <= 0 or not isinstance(pages, list) or not pages
+            or any(type(p) is not int or p <= 0 for p in pages)):
         raise ValidationError("publisher answer or analysis lacks source verification")
     result = {
         "source_id": article["source_id"], "reference_id": reference, "question_id": question_id,
         "source_hash": article["source_hash"], "record_sha256": article["record_sha256"],
         "analysis_id": record["analysis_id"], "analysis_record_sha256": object_sha256(record),
+        "analysis_hash_scope": "question",
         "correct_answer": answer, "analysis_text": question["analysis_text"],
         "analysis_path": entry["json_path"], "analysis_source_pages": question["analysis_source_pages"],
         "answer_evidence_page": question["answer_evidence_page"], "source_sha256": record["source_sha256"],
