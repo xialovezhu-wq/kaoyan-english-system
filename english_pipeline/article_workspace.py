@@ -8,13 +8,13 @@ import sqlite3
 import time
 from uuid import uuid4
 
-from .article_sections import LABELS, new_section, prepare_block
+from .article_sections import LABELS, new_section, prepare_block, validate_patch, visible_block
 from .article_source import checked_key, originals, read_article
 from .errors import PipelineError, ValidationError
 from .util import object_sha256
 
 PROTOCOL = "study-display/v1"
-SERVICE_VERSION = "english-article/1.9.5"
+SERVICE_VERSION = "english-article/1.9.6"
 RUNTIME = Path.home() / "Library/Application Support/KaoyanEnglishArticle"
 SCOPE = ("source_version", "attempt_id", "access_epoch")
 SCHEMA = """
@@ -219,15 +219,17 @@ def apply(repo, root, ctx, data):
                         raise ValidationError("bounded_section_patch_required")
                     next_unit = data.get("active_unit_id", state["active_unit_id"])
                     allowed = originals(article, data.get("originals", []), next_unit)
-                    state["originals"] = list(dict.fromkeys([*state["originals"], *allowed]))
+                    released = list(dict.fromkeys([*state["originals"], *allowed]))
                     state["revision"] += 1
                     for change in changes:
                         uid = change["unit"]
-                        if uid not in state["originals"]:
+                        if uid not in released:
                             raise ValidationError("original_outside_scope")
                         if uid not in changed:
                             changed[uid] = saved_section(db, state, uid)
                         prepare_block(ctx, state, changed[uid], change, article)
+                    validate_patch(ctx, state, article, changes, changed)
+                    state["originals"] = released
                     tabs = [c["tab"] for c in changes if c["unit"] == next_unit and c["role"] == "question_language"]
                     if tabs:
                         tab = data.get("active_tab", "STEM" if "STEM" in tabs else tabs[0])
@@ -256,6 +258,8 @@ def public_blocks(section, binding, uid):
     blocks = []
     for block in section["blocks"]:
         role = block["role"]
+        if not visible_block(section, block):
+            continue
         if role not in LABELS or question != (role in {"answer", "question_attempt", "question_language", "review_figure"}):
             continue
         if role in {"answer","review_figure"}:
@@ -296,13 +300,17 @@ def project(repo, root, key, *, since=None, epoch=None, meta_only=False):
             if uid.startswith("Q") and not visible:
                 continue
             sec = saved_section(db, state, uid) if visible else new_section()
+            if uid.startswith("Q") and "stage" not in sec:
+                # Older question records carry a scoped grant, not a sentence stage.
+                sec = {**sec, "stage": "before_translation"}
             item = dict(id=uid, paragraph_id=src.get("paragraph_id"), stage=sec["stage"],
                         blocks=public_blocks(sec, article["binding"], uid))
             if visible:
                 item.update({k:src[k] for k in ("text","tabs") if k in src})
                 if sec.get("active_tab") in src.get("tabs", {}):
                     item.update(active_tab=sec["active_tab"], tab_revision=sec["tab_revision"])
-                if sec.get("words") and ("tabs" in src or sec["stage"] != "before_translation"):
+                point = sec["stage"] == "direct_explanation" and sec.get("extent") == "point"
+                if sec.get("words") and not point and ("tabs" in src or sec["stage"] != "before_translation"):
                     item["words"] = [{k: w[k] for k in ("tab", "source_form", "context_meaning",
                                                           "user_translation", "issue")} for w in sec["words"]]
             changed.append(item)
