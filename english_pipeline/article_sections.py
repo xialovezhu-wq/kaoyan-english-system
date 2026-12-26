@@ -58,12 +58,39 @@ def question_language_text(message):
     return text
 
 
+_DECLINED_HINT = re.compile(
+    r"(?:别|不要|不用|不必|不想要|无需)(?:再|只|给我|给出|给|提供|一个|一点){0,4}(?:提示|线索)"
+    r"|\b(?:no|do not|don['’]t|never|without)(?:\s+(?:want|need|only|just|give|show|offer|provide|me|a|any|more)){0,6}"
+    r"\s+(?:hints?|clues?)\b", re.I)
+_HINT_WORD = re.compile(r"提示|线索|\b(?:hints?|clues?)\b", re.I)
+_HINT_ONLY = re.compile(
+    r"(?:只|仅|先)(?:要|需(?:要)?|想要|给(?:我|出)?|提供|看|来|提)?(?:一?[个条点]|一点点)?(?:小|简短的?)?(?:提示|线索)"
+    r"|(?:提示|线索)(?:就[够好行]|即可)"
+    r"|\b(?:(?:only|just)\s+(?:(?:give|offer|show|provide)\s+(?:me\s+)?)?"
+    r"|(?:give|offer|show|provide)\s+(?:me\s+)?(?:(?:only|just)\s+)?)"
+    r"(?:(?:a|one)\s+)?(?:(?:small|single|brief|little|tiny)\s+)?(?:hints?|clues?)\b"
+    r"|\b(?:hints?|clues?)\s+(?:only|first)\b", re.I)
 _INDEPENDENT = re.compile(
-    r"(?:我(?:想|要)?先|先让(?:我)?|我(?:想|要)?自己|自己先|独立)(?:自己)?(?:来)?(?:试着)?(?:翻译|译|作答|做|答)"
-    r"|先(?:不|别)(?:讲|译|翻译|解释)|(?:只|仅)(?:要|给|需|看|来|提)?(?:一个|一条|点)?(?:提示|线索|记录|保存)"
-    r"|(?:只|仅)(?:给|看|显示|展示)(?:我)?(?:原文|题目)|(?:只|仅)(?:给我|给出)(?:一个|一条|点)?(?:提示|线索)"
-    r"|(?:先|让我)?(?:测验|自测)|(?:let me|i(?:'ll| will)) (?:try|translate|answer) (?:first|myself)"
-    r"|(?:just|only) (?:a )?hint|\bhints? only\b|(?:do not|don['’]t) (?:translate|explain)", re.I)
+    _HINT_ONLY.pattern
+    + r"|(?:我(?:只)?(?:想|要)?先|(?:先)?让我|我(?:只)?(?:想|要)?(?:自己|独立)|自己先|独立)"
+    r"(?:先|自己|独立|来|试着|完成){0,4}(?:翻译|译|作答|做|答|试|尝试|来)(?![好了过])"
+    r"|(?:只|仅)(?:要|需|给|看|显示|展示)?(?:我)?(?:原文|题目|记录|保存)|测验|自测"
+    r"|先(?:不|别)(?:讲|译|翻译|解释)"
+    r"|(?:不要|不用|别|暂不|无需|请勿)(?:先|直接|给我|给出|提供|告诉我|展示|整句|完整的?){0,4}译文"
+    r"|\b(?:let me|I(?:['’]ll| will| want to|['’]d like to| would like to))\s+"
+    r"(?:first\s+)?(?:try|translate|answer|solve|do|work out|have a go)\b"
+    r"(?:[^.,;!?\n]{0,64}\b(?:first|myself|independently|alone|on my own)\b"
+    r"|(?:\s+(?:it|this|that|the sentence))?(?=\s*(?:[.!?]|$)))"
+    r"|\b(?:do not|don['’]t|never|no|without)\s+(?:yet\s+)?(?:translate|explain|"
+    r"(?:(?:give|show|tell|reveal|provide)\s+(?:me\s+)?)?(?:a |the )?(?:full |whole )?(?:translation|explanation))\b",
+    re.I)
+_RESUME_EXPLANATION = re.compile(
+    r"(?:^|[.!?。！？;；,，\n])\s*(?:"
+    r"(?:接下来|现在|请|直接|继续|逐句|给我|帮我){1,4}(?:讲解|讲|解释|翻译)(?:整句|全句|这句(?:话)?|我贴的原文|原文)?"
+    r"|(?:(?:please|now|could you|can you)\s+){0,2}"
+    r"(?:(?:explain|translate)\s+(?:it|this|directly|(?:this|the|each|every)\s+(?:(?:whole|entire|next|full)\s+)?sentence)"
+    r"|(?:give|show)\s+me\s+(?:the\s+)?full\s+(?:translation|explanation))"
+    r"(?:\s+(?:now|directly|in full|please))?)(?=\s*(?:[.?!。！？]|$))", re.I)
 
 
 def _original_request(ctx, state, section, change, original):
@@ -89,10 +116,13 @@ def _original_request(ctx, state, section, change, original):
         addressed = named_questions(body)
         if addressed and change["unit"] not in addressed:
             continue
-        if _INDEPENDENT.search(body) or feedback_withheld(body, body):
+        directive = _DECLINED_HINT.sub("", body)
+        if _INDEPENDENT.search(directive) or feedback_withheld(body, body):
             return False
-        if re.search(r"(?:直接|继续|逐句)(?:讲解|讲|解释|翻译)|(?:explain|translate) (?:it |this )?directly", body, re.I):
+        if _RESUME_EXPLANATION.search(directive) and not _asks_only_point(body, original):
             break
+        if directive != body:
+            return False
     return True
 
 
@@ -267,7 +297,8 @@ def _check_point(ctx, section, change, original):
         raise ValidationError("one_local_point_required")
     if role == "hint":
         anchors = set(_TOKEN.findall(original.lower())) & set(_TOKEN.findall(text.lower()))
-        named = set(_TOKEN.findall(original.lower())) & set(_TOKEN.findall(quote.lower()))
+        # The article in “a hint” is not a named source word.
+        named = set(_TOKEN.findall(original.lower())) & set(_TOKEN.findall(_HINT_ONLY.sub("", quote).lower()))
         grammar = re.search(r"主语|谓语|宾语|从句|指代|时态|语态|主干|修饰|连接词|转折"
                             r"|\b(?:clause|subject|verb|object|tense|modifier|pronoun|connector)\b", text, re.I)
         if (not _CUE.match(text) or not (anchors or grammar)
@@ -531,20 +562,22 @@ def prepare_block(ctx, state, section, change, article):
         extent = change.get("extent", "sentence" if pasted else "point")
         request = question_language_text(ctx.current_user())
         quote = block["text"]
+        directive = _DECLINED_HINT.sub("", request)
+        limited = _INDEPENDENT.search(directive) or feedback_withheld(request, quote)
+        asks_hint = extent == "point" and _HINT_WORD.search(quote) and _HINT_WORD.search(directive)
         words = set(re.findall(r"[a-z]+", original.lower()))
         named_point = (extent == "point" and words.intersection(re.findall(r"[a-z]+", quote.lower()))
                        and re.search(r"没读懂|看不懂|什么意思|是不是|是.{1,45}(?:对吧|吗)", quote))
-        if (quote not in request or not (pasted or named_point or re.search(
-                r"翻译|译文|怎么译|怎么翻|讲[一解讲下]|解[释析]|意思|词义|提示|结构|时态|比较|怎么理解|translate|explain|mean|\bhint\b", quote, re.I))
+        if (quote not in request or not (pasted or named_point or asks_hint or re.search(
+                r"翻译|译文|怎么译|怎么翻|讲[一解讲下]|解[释析]|意思|词义|结构|时态|比较|怎么理解|translate|explain|mean", quote, re.I))
+                or (extent == "point" and limited and not (asks_hint or _asks_only_point(request, original)))
                 or (extent == "sentence" and not pasted and (
-                    _INDEPENDENT.search(request) or feedback_withheld(request, quote) or
-                    _asks_only_point(request, original) or
+                    limited or _asks_only_point(request, original) or
                     re.search(r"别翻译|不(?:要|用|必)(?:给|说|讲|翻|译)|先让我|先自己", request)))):
             raise ValidationError("explicit_language_request_required")
         if extent not in {"point", "sentence"}:
             raise ValidationError("invalid_request_extent")
-        if (extent == "point" and section.get("extent") == "sentence" and not _INDEPENDENT.search(request)
-                and not feedback_withheld(request, quote)):
+        if extent == "point" and section.get("extent") == "sentence" and not limited:
             # A local follow-up does not withdraw an earlier full-sentence explanation.
             return
         if not first_try:

@@ -89,17 +89,57 @@ class Lesson(unittest.TestCase):
         self.assertNotIn("SYN-PRIVATE", str(self.page()))
 
     def test_independent_turn_and_reprotected_source_do_not_infer_permission(self):
-        for hold in ("我先自己翻译。", "只给一个提示。", "只记录。", "Let me try first."):
-            self.turn(self.sentence, ("user", "hold", hold))
-            self.denied(dict(unit="S01", role="direct_request", evidence=cite(self.sentence)))
-            self.turn(self.tabs["A"], ("user", "hold", hold))
-            self.denied(self.panel("A", self.tabs["A"]))
+        full = dict(unit="S01", role="figure", data=diagram(self.sentence, "米拉放了一本笔记本。"))
+        for hold in ("我先自己翻译。", "只给一个提示。", "只记录。", "Let me try first.",
+                     "Only give me a hint.", "Please just give me one small hint.", "Give me only a clue.",
+                     "I will translate it myself first.", "I’d like to try it on my own first.",
+                     "Do not show me the full translation.", "Please don’t explain it yet.", "No translation, please.",
+                     "先让我独立完成翻译。", "我只想先自己试一下。", "只给我一点提示。", "先别给我整句译文。"):
+            with self.subTest(hold=hold):
+                self.turn(self.sentence, ("user", "hold", hold))
+                self.denied(dict(unit="S01", role="direct_request", evidence=cite(self.sentence)), full)
+                self.turn(self.tabs["A"], ("user", "hold", hold))
+                self.denied(self.panel("A", self.tabs["A"]))
+                # A clipped positive quote cannot discard a qualification in the same message.
+                initial = "Please translate this sentence."
+                self.turn(initial + "\n" + hold)
+                self.denied(dict(unit="S01", role="direct_request", evidence=cite(initial), extent="sentence"), full)
+        self.assertEqual(self.section("S01")["stage"], "before_translation")
+        self.assertFalse(self.section("S01")["blocks"])
+        self.assertNotIn("米拉放了一本笔记本", str(self.page()))
         self.turn("不要翻译。\n" + self.tabs["A"])
         self.denied(self.panel("A", self.tabs["A"]))
         self.turn("只看原文。")
         self.save(dict(unit="Q21", role="protect"))
         self.turn(self.tabs["A"], ("user", "previous", "只看原文。"))
         self.denied(self.panel("A", self.tabs["A"]))
+
+    def test_a_fresh_full_request_can_follow_one_hint_but_a_local_question_cannot(self):
+        hold = ("user", "hold", "Only give me a hint.")
+        cue = dict(unit="S01", role="hint", text="Look at so that.")
+        for independent in ("I will translate it myself first.", "先让我独立完成翻译。", "Please don’t explain this sentence."):
+            self.turn(independent)
+            self.denied(dict(unit="S01", role="direct_request", evidence=cite(independent)), cue)
+        for decline, clipped in (("Don’t give me a hint.", "give me a hint"), ("不要给我提示。", "给我提示")):
+            self.turn(decline)
+            self.denied(dict(unit="S01", role="direct_request", evidence=cite(clipped)), cue)
+        self.ctx = demo.conversation(self.root, 0, [hold])
+        self.save(dict(unit="S01", role="direct_request", extent="point", evidence=cite(hold[2], "hold")), cue)
+        self.assertEqual([b["role"] for b in self.section("S01")["blocks"]], ["hint"])
+        full = dict(unit="S01", role="figure", data=diagram(self.sentence, "米拉放了一本笔记本。"))
+        pasted = dict(unit="S01", role="direct_request", evidence=cite(self.sentence))
+        for aside in ("Please explain this word.", "What does ‘translate it’ mean?", "Please explain Q21."):
+            self.turn(self.sentence, hold, ("user", "aside", aside))
+            self.denied(pasted, full)
+        for explicit in ("Please translate the whole sentence now.", "现在请直接翻译整句。"):
+            self.turn(self.sentence, hold, ("user", "resume", explicit))
+            self.save(pasted, full)
+            self.assertIn("figure", [b["role"] for b in self.section("S01")["blocks"]])
+        command = "Don't give me a hint. Please explain this sentence now."
+        self.turn(command, ("user", "first", "先让我独立完成翻译。"))
+        self.save(dict(unit="S01", role="direct_request", extent="sentence", evidence=cite(command)), full)
+        self.assertEqual(self.section("S01")["stage"], "direct_explanation")
+        self.assertNotIn("first_attempt", [b["role"] for b in self.section("S01")["blocks"]])
 
     def test_explicit_batch_is_atomic_and_each_current_gloss_keeps_its_label(self):
         self.turn("请解释以下选项：\nA. 我没看懂这个词\nB. 大海")
