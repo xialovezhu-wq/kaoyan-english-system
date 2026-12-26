@@ -18,9 +18,54 @@ from .writing_sources import read_source, digest_message, valid
 from .writing_coach import HOME, DAYS, context
 from .writing_personal import SKILLS
 
-def active_context(repo,state,*,phase="before_attempt",keys=(),shared=(),source=None,unit=None,sentence_practice=True,episode_id=None):
+def active_context(repo,state,*,phase="before_attempt",keys=(),shared=(),source=None,unit=None,sentence_practice=True,
+                   episode_id=None,scene=None,prediction=None,reading_micro=False):
+    options = {}
+    if scene is not None: options["scene"] = scene
+    if prediction is not None: options["prediction"] = prediction
+    if reading_micro: options["reading_micro"] = True
     return context(repo,state,phase=phase,keys=keys,shared=shared,source=source,unit=unit,
-                   sentence_practice=sentence_practice,episode_id=episode_id)
+                   sentence_practice=sentence_practice,episode_id=episode_id,**options)
+
+
+def submission_context(repo, state, tr, mid):
+    """Check this message against the active unit before the checkpoint can write anything."""
+    book = ws.read_book(ws.directory(state,tr), tr)
+    unit = ws.scope_rows(book,tr).get(mid)
+    valid(unit is not None, "原稿或改稿未定位到本课节")
+    return active_context(repo, state, phase="after_attempt", source=ws.SOURCE + unit["sha256"][:32],
+                          unit=unit["task"]["task_id"], sentence_practice=False)
+
+
+def correction_context(repo, state, current, revision, notes):
+    """Refresh the personal and argument sources before the writing workspace checks the corpus."""
+    from . import writing_templates
+    valid(current.get("revision")==revision and current.get("status")=="active","revision_conflict")
+    context = active_context(repo,state,phase="after_attempt",source="WRCOURSE-"+current["source_version"][:32],
+                             unit=current["lesson_id"],sentence_practice=False)
+    habits = context.get("writing_habits",{})
+    forms = dict.fromkeys(item["replacement"] for n in notes for item in n.get("corrections",[]))
+    enabled = writing_templates.enabled(repo,state)
+    replacements = []
+    for form in forms:
+        lookup = writing_templates.lookup(repo,state,query=form) if enabled else {}
+        arguments = [a["id"]+":"+i["id"] for a in lookup.get("argument_aspects",[]) for i in a["items"]]
+        replacements.append({"replacement":form,"arguments":arguments})
+    return {"turn":current["entity_key"]+":"+str(revision),"attempt_id":current["attempt_id"],
+            "lesson_id":current["lesson_id"],"habits_status":habits.get("status","unavailable"),
+            "habits_sha256":habits.get("sha256"),"argument_status":"checked" if enabled else "unavailable",
+            "replacements":replacements}
+
+
+def checked_correction_basis(preflight, saved):
+    proof = saved.get("correction_evidence") or {}
+    valid(preflight["attempt_id"]==saved["attempt_id"] and preflight["lesson_id"]==saved["lesson_id"]
+          and preflight["turn"]==saved["entity_key"]+":"+str(saved["revision"]-1)==proof.get("turn")
+          and proof.get("receipt_sha256")==object_sha256({k:v for k,v in proof.items() if k!="receipt_sha256"}),
+          "改句的作文习惯、论证词条和阅读原段不属于同一课节修订")
+    reading={k:proof[k] for k in ("scope","turn","status","corpus_version","receipt_sha256") if k in proof}
+    reading["item_count"]=len(proof.get("items",[]))
+    return {**preflight,"reading":reading}
 
 def classroom_sources(repo,tr):
     """Recover frozen course material at intake without creating records during teaching."""
@@ -35,7 +80,8 @@ def classroom_sources(repo,tr):
     for path in revisions.glob("*.json"):
         revision=load_json(path)
         attempt=revision.get("attempt_id")
-        if not attempt or attempt in sources or not revision.get("source_version") or not revision.get("lesson_id"):
+        if (revision.get("status") in {"standby","standby_closed"} or not attempt or attempt in sources
+                or not revision.get("source_version") or not revision.get("lesson_id")):
             continue
         spec=spec_for(repo,revision)
         sources[attempt]=dict(task_id=spec["lesson_id"],prompt=spec["prompt"] or spec["goal"],
@@ -51,6 +97,11 @@ def begin(repo,state,tr,*,task,prompt,origin,first=None,inputs=(),transfer_from=
     if b.get("paused"):return {"status":"automatic_capture_paused"}
     current=saved and saved["task"]["task_id"]==task and saved["task"]["prompt"]==prompt and tr.messages[-1]["message_id"] in ws.scope_rows(b,tr)
     if current and not new_attempt and not transfer_from:
+        if saved.get("question_source") or isinstance(origin,dict) and "question_id" in origin:
+            checked=ws.durable_unit(tr,saved["start"],task,prompt,origin,inputs or [i["path"] for i in saved["inputs"]],
+                                    saved["task"].get("transfer_from"),repo=repo)
+            valid(checked["sha256"]==saved["sha256"] and checked.get("question_source")==saved.get("question_source"),
+                  "继续原课需沿用同一题号、模块和源文件")
         u=saved
     else:
         u=ws.register_unit(repo,state,tr,task=task,prompt=prompt,origin=origin,first=first,
@@ -157,6 +208,43 @@ def verify_reviewed_pages(repo,state,ids):
         valid(visible(),"正式反馈已提交，日期页的反馈与实际改稿对照尚待完成")
     return len(expected),len(habit_ids)
 
+def verify_reviewed_events(state, ids, rows, withdrawn):
+    """Walk back from the author and writer too. An empty ledger is not proof of an empty review."""
+    from .writing_author import reviewed
+    from .writing_personal import VERSION
+    by_id = {r["event_id"]:r for r in rows}
+    for day in {p[7:11]+"-"+p[11:13]+"-"+p[13:15] for p in ids}:
+        for path in (state/"receipts/nightly"/day).glob("*.json"):
+            receipt = load_json(path)
+            completed = {p for p,v in receipt.get("package_dispositions",{}).items() if v=="completed" and p in ids}
+            if receipt.get("mode") != "apply" or not completed:
+                continue
+            authors = reviewed(state,receipt)
+            expected = {(pid,m["message_id"]):m["original_sha256"] for pid in completed
+                        for m in authors.get(pid,{}).get("review",{}).get("messages",[])
+                        if m["disposition"]=="observed"}
+            for action in receipt.get("action_results",[]):
+                if action.get("writing_contract")!=VERSION or action.get("result") not in {"applied","skipped"}:
+                    continue
+                touched = {r["package_id"] for r in action["evidence_refs"]} & completed
+                if not touched:
+                    continue
+                binding = action["writing_binding"]
+                eid = action["assigned_id"]
+                row = by_id.get(eid)
+                if eid not in withdrawn:
+                    valid(row and row["record_sha256"]==action["learning_event_sha256"]
+                          and all(row["event"]["writing_memory"].get(k)==v for k,v in binding.items()),
+                          "已审作文观察未在同版正式账本读回："+eid)
+                for pid in touched:
+                    identity = (pid,binding["message_id"])
+                    if identity in expected:
+                        valid(eid in withdrawn or row["event"]["writing_memory"]["original_sha256"]==expected[identity],
+                              "正式作文观察与已审原稿版本不同")
+                        del expected[identity]
+            valid(not expected, "已审作文原稿缺少对应的 writer 观察")
+
+
 def fresh_reader(repo,state,ids):
     """Independent interpreter, same lesson entry. No prior chat context or test-only memory."""
     from .learning_state import load_learning_events,learning_events_path
@@ -164,6 +252,7 @@ def fresh_reader(repo,state,ids):
           any(ref["package_id"] in ids for ref in r["evidence_refs"])]
     from .memory_store import read_lifecycle
     withdrawn = set(read_lifecycle(state).get("invalidated_episode_ids", []))
+    verify_reviewed_events(state, ids, rows, withdrawn)
     withheld = [r["event_id"] for r in rows if r["event_id"] in withdrawn]
     rows = [r for r in rows if r["event_id"] not in withdrawn]
     keys=sorted({r["event"]["writing_memory"]["point_key"] for r in rows})
@@ -273,10 +362,10 @@ def receive(repo,state,tr,args):
                     prior=matched[0]["attempt_id"]
                 ws.register_unit(repo,state,tr,task=u["task_id"],prompt=u["prompt"],origin=u["origin"],
                                  first=u["first"],stop=u["last"],attachments=u.get("attachments",[]),transfer_from=prior)
-            for mid,stage in u.get("stages",{}).items():
-                ws.checkpoint(repo,state,tr,stage=stage,message_id=mid,closing=True,admin_tail=not args.link,only_day=args.day)
-            if u.get("candidates"):
-                ws.checkpoint(repo,state,tr,candidates=u["candidates"],closing=True,admin_tail=not args.link,only_day=args.day)
+            stages = u.get("stages", {})
+            if stages or u.get("candidates"):
+                ws.checkpoint(repo,state,tr,stages=stages,candidates=u.get("candidates",[]),
+                              closing=True,admin_tail=not args.link,only_day=args.day)
         with exclusive_lock(folder/"capture.lock"):
             current=ws.read_book(folder,tr);current["inbox_scope"]=snapshot;ws.persist(folder,current)
     cap=ws.checkpoint(repo,state,tr,closing=True,repair=True,admin_tail=not args.link,only_day=args.day)
@@ -313,6 +402,7 @@ def parser():
     commands=p.add_subparsers(dest="op",required=True)
     c=commands.add_parser("context");c.add_argument("--key",action="append",default=[]);c.add_argument("--shared",action="append",default=[])
     c.add_argument("--source");c.add_argument("--unit");c.add_argument("--episode",help="在本作品内读回指定的一条正式观察")
+    c.add_argument("--scene");c.add_argument("--prediction");c.add_argument("--reading-micro",action="store_true")
     c.add_argument("--phase",choices=["before_attempt","after_attempt","open_assessment"],default="before_attempt")
     targets=commands.add_parser("reading-targets",help="Read formally reviewed reading language for sentence practice")
     targets.add_argument("--day");targets.add_argument("--source");targets.add_argument("--kind",choices=["word","phrase","syntax"])
@@ -326,7 +416,8 @@ def parser():
     i=commands.add_parser("inspect");_source_options(i);i.add_argument("--full",action="store_true")
     i.add_argument("--offset",type=int,default=0);i.add_argument("--limit",type=int)
     b=commands.add_parser("begin");_source_options(b);b.add_argument("--input",required=True);b.add_argument("--save-now",action="store_true")
-    f=commands.add_parser("checkpoint");_source_options(f);f.add_argument("--stage",choices=sorted(ws.STAGES));f.add_argument("--message-id")
+    f=commands.add_parser("checkpoint");_source_options(f);f.add_argument("--stage",choices=sorted(ws.STAGES-{"estimate"}));f.add_argument("--message-id")
+    f.add_argument("--stages",help="JSON map of message IDs to stages, including estimate evidence and handwriting details")
     f.add_argument("--candidates");f.add_argument("--closing",action="store_true");f.add_argument("--save-now",action="store_true")
     r=commands.add_parser("receive");_source_options(r);r.add_argument("--day");r.add_argument("--units");r.add_argument("--commit",action="store_true")
     r.add_argument("--reviewer",default="当前英语科代表")
@@ -350,11 +441,14 @@ def run(args):
         result={"status":"after_class_import","formal_write_count":0}
         if args.op=="begin":
             return {"context":active_context(repo,state),"scope":result}
+        if args.stage in {"first_draft","revision"}:
+            result["context"] = active_context(repo,state,phase="after_attempt",sentence_practice=False)
         return result
     if args.op=="autosave" and args.enabled=="on":
         return {"status":"after_class_import","formal_write_count":0}
     if args.op=="context":return active_context(repo,state,phase=args.phase,keys=args.key,shared=args.shared,
-                                               source=args.source,unit=args.unit,episode_id=args.episode)
+                                               source=args.source,unit=args.unit,episode_id=args.episode,
+                                               scene=args.scene,prediction=args.prediction,reading_micro=args.reading_micro)
     if args.op=="reading-targets":
         from .reading_to_writing import reading_targets
         return reading_targets(repo,state,day=args.day,source=args.source,kind=args.kind,include_article_counts=True)
@@ -442,10 +536,19 @@ def run(args):
     if args.op=="checkpoint":
         mid=args.message_id
         if args.stage and not mid:
-            role="assistant" if args.stage=="feedback" else "user"
+            role="assistant" if args.stage in {"feedback","model","estimate"} else "user"
             mid=next((m["message_id"] for m in reversed(tr.messages) if m["role"]==role),None)
+        lesson = submission_context(repo,state,tr,mid) if args.stage in {"first_draft","revision"} else None
+        stages = read_input(args.stages) if args.stages else {}
+        for ident, item in stages.items():
+            if (item.get("stage") if isinstance(item,dict) else item) in {"first_draft","revision"}:
+                lesson = submission_context(repo,state,tr,ident)
         candidates=read_input(args.candidates)["candidates"] if args.candidates else []
-        return ws.checkpoint(repo,state,tr,stage=args.stage,message_id=mid,candidates=candidates,closing=args.closing,repair=args.closing,admin_tail=not args.link)
+        saved = ws.checkpoint(repo,state,tr,stage=args.stage,message_id=mid,stages=stages,candidates=candidates,
+                              closing=args.closing,repair=args.closing,admin_tail=not args.link)
+        if lesson is not None:
+            saved["context"] = lesson
+        return saved
     return receive(repo,state,tr,args)
 
 def main(argv=None):

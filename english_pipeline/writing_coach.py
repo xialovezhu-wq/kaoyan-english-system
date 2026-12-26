@@ -5,6 +5,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 import json
 import re
+import sqlite3
 
 from .errors import PipelineError
 from .memory_query import query_memory_context
@@ -52,34 +53,88 @@ def recent_capture_context(state):
                 continue
     return list(found.values())
 
+def scene_materials(repo, state, *, scene=None, prediction=None):
+    """Resolve current choices and the six-aspect handout on each coaching turn."""
+    from .writing_habits import read_summary
+    from . import writing_templates
+    valid(scene is None or isinstance(scene, str) and scene.strip(), "作文场景不能为空")
+    valid(prediction is None or isinstance(prediction, str) and prediction.strip(), "预测方向不能为空")
+    # Habits have their own verified projection. The optional corpus may be offline even
+    # while the learner's choices are fully readable.
+    habits = read_summary(repo, state, query=scene)
+    query = {"prediction": prediction} if prediction else {"query": "第二段六大方面"}
+    source = dict(status="unavailable", scene=scene, **query)
+    result = {"writing_habits": habits, "aspect_source": source, "argument_aspects": []}
+    if not writing_templates.enabled(repo, state) or habits.get("status") == "pending":
+        return result
+    try:
+        bank = writing_templates.lookup(repo, state, **query)
+    except (OSError, sqlite3.DatabaseError, ValueError):
+        source["reading_status"] = "unverified"
+        return result
+    if not bank.get("revision") or bank.get("reading_status") == "unverified":
+        source["reading_status"] = "unverified"
+        return result
+    selection = bank.get("selection", bank)
+    if "rewrite_source" in selection or "image_source" in selection or (
+            "image_number" in selection and "theme_words" not in selection):
+        if not (selection.get("image_source") or {}).get("image"):
+            source["image_status"] = "unverified"
+            return result
+        try:
+            original = writing_templates.verify_rewrite(repo, selection, selection.get("rewrite_source"))
+        except (OSError, PipelineError):
+            source["image_status"] = "unverified"
+            return result
+        source["image_sha256"] = original["image"]["sha256"]
+    # lookup already returned the overview. Do not rebuild the bank against a second snapshot.
+    if habits["status"] == "ready":
+        overview = ("revision", "path", "reader", "habits", "theme_groups", "theme_items", "angles", "blocks",
+                    "coach_entry", "legacy_angles", "forecast_edition", "forecast_counts", "argument_catalog",
+                    "vocabulary", "review_inventory")
+        result["template_bank"] = {k: bank[k] for k in overview if k in bank}
+    aspects = selection.get("argument_aspects", [])
+    if aspects:
+        source.update(status="ready", revision=bank["revision"])
+    for aspect in aspects:
+        # The ordered bank already ranks the source entries by stars.
+        items = [{k: row[k] for k in ("id", "en", "zh", "page", "stars") if k in row}
+                 for row in aspect["items"][:2]]
+        result["argument_aspects"].append({k: aspect[k] for k in ("id", "en", "zh", "focus") if k in aspect}
+                                          | {"items": items})
+    return result
+
+
 def context(repo,state,*,keys=(),shared=(),source=None,unit=None,phase="before_attempt",budget=6144,
-            sentence_practice=True, episode_id=None):
+            sentence_practice=True, episode_id=None, scene=None, prediction=None, reading_micro=False):
     if phase=="open_assessment":
         return dict(status="current_prompt_only", phase=phase, preferences=[], writing_points=[], shared_points=[], formal_write_count=0)
     valid(phase in {"before_attempt","after_attempt"} and 2048<=budget<=16384,"作文课前读取参数无效")
     from .personal_summary import key_hash
     path=state/"personal-summary/current.json"
-    routes=load_json(path)["routes"] if path.is_file() else {}
+    routes=load_json(path)["routes"] if not reading_micro and path.is_file() else {}
     available=["writing_skill:"+k for k in SKILLS if key_hash("writing_skill:"+k) in routes]
     requested=list(dict.fromkeys(keys or available))[:8]
+    if reading_micro:
+        requested = requested[:3]
+        shared = list(dict.fromkeys(shared))[:3-len(requested)]
     valid(not episode_id or (len(keys)==1 and source and unit), "读回一条作文观察需要对应的技能点、来源和课节")
     valid(all(k.startswith("writing_skill:") and k.split(":",1)[1] in SKILLS for k in requested),"未知作文点")
     focused = bool(keys and source and unit and phase=="after_attempt")
-    pref=({"matched":[]} if focused else
+    pref=({"matched":[]} if focused or reading_micro else
           query_memory_context(repo,state,ids=["teaching-preferences"],query="作文 写作 讲解 偏好",max_bytes=3072))
     prefs=[{k:p[k] for k in ("content","source") if k in p} for p in pref["matched"] if p.get("role")=="explicit_preference"]
     out=dict(status="ready",phase=phase,preferences=prefs,writing_points=[],shared_points=[],pending=[],unavailable=[],
              omitted=0,formal_write_count=0)
     from .writing_habits import read_summary
     independent = not sentence_practice and phase=="before_attempt"
-    if not focused:
-        out["writing_habits"]=read_summary(repo,state,include_templates=not independent)
-        if independent:
-            out["writing_habits"]["items"]=[]  # Independent essay: expose only source identity before submission.
-        elif "template_bank" in out["writing_habits"]:
-            out["template_bank"] = out["writing_habits"].pop("template_bank")
-        if out["writing_habits"]["status"]=="pending":
-            out["pending"].append("个人作文习惯摘要待同步")
+    if independent:
+        out["writing_habits"]=read_summary(repo,state)
+        out["writing_habits"]["items"]=[]  # Independent essay: expose only source identity before submission.
+    else:
+        out.update(scene_materials(repo, state, scene=scene, prediction=prediction))
+    if out["writing_habits"]["status"]=="pending":
+        out["pending"].append("个人作文习惯摘要待同步")
     if pref.get("generation"):
         out["generation"]=pref["generation"]
     if pref.get("pending"):
@@ -96,6 +151,9 @@ def context(repo,state,*,keys=(),shared=(),source=None,unit=None,phase="before_a
         if result.get("unavailable") or result.get("conflicts"):out["unavailable"].append("部分来源或权限尚未核实")
         for p in result["matched"]:
             if p.get("role")=="explicit_preference" or p.get("audit",{}).get("status")!="verified":continue
+            if reading_micro and (p["key"] not in (requested if target == "writing_points" else shared)
+                                  or any(r["key"] == p["key"] for r in out[target])):
+                continue
             if target=="shared_points" and phase=="before_attempt":
                 # No article prose, reference expression, correction or solved answer before the draft.
                 projection={"key":p["key"],"summary_sha256":p["summary_sha256"],"status":"valid_reading_reference"}
@@ -120,7 +178,7 @@ def context(repo,state,*,keys=(),shared=(),source=None,unit=None,phase="before_a
                             out["unavailable"].append("本次作答的原件或版本待复核")
                             continue
                         projection.update(detail)
-                    if not focused:
+                    if not focused and not reading_micro:
                         linked.extend(e.get("linked_keys",[]))
             out[target].append(projection)
         if result.get("generation"):out["generation"]=result["generation"]
@@ -132,7 +190,7 @@ def context(repo,state,*,keys=(),shared=(),source=None,unit=None,phase="before_a
     valid(all(re.fullmatch(r"(?:word|phrase|syntax):.{1,150}",k) for k in shared),"读写关联必须绑定具体词句")
     if linked:
         add(query_memory_context(repo,state,keys=list(dict.fromkeys(linked))[:8],source_id=source,unit_id=unit,max_bytes=4096),"shared_points")
-    if sentence_practice and not focused:
+    if sentence_practice and not focused and not reading_micro:
         from .reading_to_writing import reading_targets
         out["reading_practice"] = reading_targets(repo, state, limit=6, include_article_counts=True, common_only=True)
         from .writing_themes import BOOK, coach_day
@@ -154,18 +212,20 @@ def context(repo,state,*,keys=(),shared=(),source=None,unit=None,phase="before_a
         out["status"]="no_verified_writing_points" if not out["unavailable"] else "partial"
     elif not out["writing_points"] and not out.get("reading_practice", {}).get("targets") and not out.get("writing_habits",{}).get("count"):
         out["status"]="no_verified_writing_points" if not out["unavailable"] else "partial"
-    if not (keys or source or unit) and (out["pending"] or not out["writing_points"]):
+    if not reading_micro and not (keys or source or unit) and (out["pending"] or not out["writing_points"]):
         out["recent_captures"]=recent_capture_context(state)
     while len(canonical_bytes(out))>budget:
         reading = out.get("reading_practice", {}).get("targets", [])
         if out.get("recent_captures"):out["recent_captures"].pop()
         elif len(reading)>1:reading.pop()
+        elif len(out.get("argument_aspects", [])) > 1:out["argument_aspects"].pop()
         elif len(out.get("writing_habits",{}).get("items",[]))>1:out["writing_habits"]["items"].pop()
         elif out["shared_points"]:out["shared_points"].pop()
         elif out["writing_points"]:out["writing_points"].pop()
         elif out["preferences"]:out["preferences"].pop()
         elif reading:reading.pop()
         elif out.get("writing_habits",{}).get("items"):out["writing_habits"]["items"].pop()
+        elif out.get("argument_aspects"):out["argument_aspects"].pop()
         else:break
         out["omitted"]+=1
     return out

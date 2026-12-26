@@ -38,18 +38,19 @@ def visible_rows(repo,tr):
                       "display_attempt_id":state["attempt_id"],"native_action_id":key}))
     for s in display_attempts(repo,tr).values():
         m=s["micro"];task=m["task"]
-        if not m.get("guided"):append(s,s["attempt_id"],"assistant",task["prompt"],m["opened_at"])
+        if not m.get("guided") and any(e.get("provider") == "learner" for e in m["events"]):
+            append(s,s["attempt_id"],"assistant",task["prompt"],m["opened_at"])
         drafts={d["id"]:d for d in m["drafts"]}
         for e in m["events"]:
             if e["id"] in drafts:
                 d=drafts[e["id"]]
                 if not d.get("native_message_id") or d.get("native_session")==s["entity_key"]:
                     append(s,d["id"],"user",d["text"],d["at"])
-            elif m.get("guided") and e.get("submitted_text"):
+            elif e.get("submitted_text"):
                 append(s,e["id"],"user",e["submitted_text"],e["at"])
-            elif m.get("guided") and e.get("seen_at") and not e.get("outbound_native_message_id"):
+            elif e.get("seen_at") and e.get("visible_text") and not e.get("outbound_native_message_id"):
                 append(s,e["id"],"assistant",e["visible_text"],e["seen_at"])
-            elif e.get("visible_text") and (not m.get("guided") or e["kind"]=="question_seen" and not e.get("native_message_id")):
+            elif m.get("guided") and e.get("visible_text") and e["kind"]=="question_seen" and not e.get("native_message_id"):
                 append(s,e["id"],"assistant",e["visible_text"],e["at"])
     if rows:
         tr.messages=sorted([*tr.messages,*rows],key=lambda r:datetime.fromisoformat(r["created_at"].replace("Z","+00:00")))

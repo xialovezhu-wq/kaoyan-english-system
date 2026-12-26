@@ -35,18 +35,20 @@ def _skill_folder():
     return Path(override).expanduser() if override else codex_home() / "skills/kaoyan-english-intensive-reading"
 
 
-def coach_contract(repo=REPO_ROOT):
-    from .writing_habits import read_summary
+def coach_contract(repo=REPO_ROOT, task=None):
+    from .writing_coach import scene_materials
     ref = _skill_folder() / "references/guided-course-points.md"
     instructions = (ref.read_bytes().decode("utf-8") if ref.is_file() else
                     "Return one JSON decision matching decision_contract and bind it to packet_sha256.")
-    habits = read_summary(repo, repo / "intake", include_templates=True)
+    task = task or {}
+    target = task.get("course_point", {}).get("reading_target", {})
+    materials = scene_materials(repo, repo / "intake", scene=task.get("scene") or task.get("target_description"),
+                                prediction=target.get("prediction_id"))
+    habits = materials["writing_habits"]
     if habits.get("path") and not Path(habits["path"]).is_file():
         habits.pop("path")
     result = dict(instructions=instructions, instructions_sha256=text_sha256(instructions),
-                  decision_contract=gp.decision_contract(), writing_habits=habits)
-    if "template_bank" in habits:
-        result["template_bank"] = habits.pop("template_bank")
+                  decision_contract=gp.decision_contract(), **materials)
     return result
 
 
@@ -60,7 +62,7 @@ def latest_request(repo,root,key,session):
     if latest:
         gp.check(latest["original_sha256"]==text_sha256(msg["content"]),"source message edited; preserve new version through Capture")
         return {"already_reviewed":True,"point":gp.state_view(s)}
-    q=gp.current_question(s["micro"]["guided"])
+    q=gp.displayed_question(s)
     idx=next(i for i,row in enumerate(tr.messages) if row["message_id"]==msg["message_id"])
     sender=next((row for row in reversed(tr.messages[:idx]) if row["role"]=="assistant"),None)
     if sender:
@@ -115,7 +117,12 @@ def run(args):
                          (own.get("practice") or {}).get("phase")!="transfer","protected assessment active")
             atomic_write_json(continuation(root,args.session),dict(workspace=args.workspace,attempt_id=args.attempt_id))
             key=args.workspace
-        return gp.state_view(ws.current(root,key))
+        state = ws.current(root,key)
+        answer = gp.state_view(state)
+        if repo == REPO_ROOT.resolve() and not args.update_only and gp.enabled(root):
+            from .writing_practice_cli import present_practice
+            answer.update(present_practice(repo,root,key,state,args.session))
+        return answer
     if args.op=="read":
         if args.workspace and args.attempt_id:
             snap=practice.attempts(root,args.workspace).get(args.attempt_id)
@@ -128,7 +135,7 @@ def run(args):
         state=ws.current(root,key)
         raw=state["micro"]["guided"].get("incoming")
         package=gp.unclassified(state,raw) if raw else gp.packet(state)
-        return {**package,**coach_contract(repo)}
+        return {**package,**coach_contract(repo,state["micro"]["task"])}
     gp.check(gp.enabled(root),"guided_points_disabled")
     req=latest_request(repo,root,key,args.session) if args.op=="turn" and args.latest else json.load(sys.stdin)
     if req.get("already_reviewed"):return req
@@ -153,17 +160,17 @@ def run(args):
             req["training_chart"]=chart
     if args.op in {"start","next"}:
         if args.workspace:gp.check(args.workspace==key,"start in current course workspace")
+        from .writing_coach import scene_materials
+        materials = scene_materials(repo, repo/"intake", scene=req.get("scene") or req["goal"],
+                                    prediction=(req.get("reading_variant") or {}).get("prediction_id"))
         result=gp.begin(repo,root,key,req,args.session)
         s=ws.current(root,key)
         if result["attempt_id"]==s["attempt_id"]:
-            answer={**result,"point":gp.state_view(s)}
-            if args.present and repo==REPO_ROOT.resolve():
-                from scripts.english_writing import call_owner,deliver
-                try:
-                    answer["layout"]=call_owner("enter",{"entity_key":key})
-                    answer["display"]=deliver(root,key,s,True)
-                except (ValueError,OSError,PipelineError) as exc:
-                    answer["display"]={"status":"pending","detail":str(exc)}
+            answer={**result,"point":gp.state_view(s),"coach_materials":materials}
+            if not args.update_only and repo==REPO_ROOT.resolve():
+                from .writing_practice_cli import present_practice
+                answer.update(present_practice(repo, root, key, s, args.session,
+                                               refresh=result["status"] == "already_offered"))
             return answer
         return result
     s=ws.current(root,key)
@@ -175,7 +182,7 @@ def run(args):
     gp.check(s.get("micro",{}).get("guided"),"no active guided point")
     if args.op in {"turn","apply"} or args.op=="decide" and s["micro"]["guided"].get("incoming"):
         gp.check(req["attempt_id"]==s["attempt_id"],"wrong practice")
-        q=gp.current_question(s["micro"]["guided"]);ref=req.get("message")
+        q=gp.displayed_question(s);ref=req.get("message")
         if ref:
             msg=gp.native_message(ref,"user",args.session)
             from .writing_sources import read_source
@@ -208,7 +215,7 @@ def run(args):
             gp.check(raw,"missing original message or reader submission")
         if args.op=="turn":
             gp.check(s["revision"]==req["revision"],"stale turn")
-            result={**gp.unclassified(s,raw),**coach_contract(repo)}
+            result={**gp.unclassified(s,raw),**coach_contract(repo,s["micro"]["task"])}
             if args.latest:result["apply_request"]=req
             return result
         if req["decision"]["kind"]=="answer":
@@ -221,7 +228,7 @@ def run(args):
     if args.op in {"delivered","feedback-seen","answer","control"}:
         message=gp.native_message(req["message"],"assistant" if args.op in {"delivered","feedback-seen"} else "user",args.session)
         native={"_message_id":message["message_id"],"_native_at":message["created_at"],"_session":args.session,"_channel":"chat","_original_text":message["content"]}
-        q=gp.current_question(s["micro"]["guided"])
+        q=gp.displayed_question(s)
         if args.op in {"delivered","feedback-seen"} and req.get("feedback_id"):
             ev=next((v for v in s["micro"]["events"] if v["id"]==req["feedback_id"]),{})
             gp.check(ev.get("prepared_feedback") and ev["prepared_feedback"] in message["content"],"feedback has not actually been sent")
@@ -265,10 +272,14 @@ def main(argv=None):
     p.add_argument("op",choices=("binding","feature","start","next","read","resume","packet","turn","apply","answer","decide","delivered","feedback-seen","control","query"))
     p.add_argument("--repo",type=Path,default=REPO_ROOT);p.add_argument("--runtime",type=Path)
     p.add_argument("--set",dest="setting",choices=("on","off"))
-    p.add_argument("--present",action="store_true");p.add_argument("--latest",action="store_true")
+    display = p.add_mutually_exclusive_group()
+    display.add_argument("--present",action="store_true")
+    display.add_argument("--update-only",action="store_true")
+    p.add_argument("--latest",action="store_true")
     p.add_argument("--session",default=os.environ.get("CODEX_THREAD_ID"));p.add_argument("--workspace");p.add_argument("--attempt-id")
     p.add_argument("--point-id");p.add_argument("--max-bytes",type=int,default=6144)
     try:
-        print(json.dumps(run(p.parse_args(argv)),ensure_ascii=False));return 0
+        result = run(p.parse_args(argv))
+        print(json.dumps(result,ensure_ascii=False));return int(result.get("presentation_status")=="pending")
     except (OSError,KeyError,TypeError,ValueError,PipelineError) as exc:
         print(json.dumps(dict(status="unavailable",detail=str(exc)),ensure_ascii=False));return 1

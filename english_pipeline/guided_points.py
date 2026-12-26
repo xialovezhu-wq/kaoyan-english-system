@@ -130,7 +130,7 @@ def specification(repo,req,session):
               if k=="prompt" else "none",support="none") for k in ("prompt","sidebar","adjacent")},
               success_criteria={k:r["description"] for k,r in criteria.items()},qualified_variants=req["qualified_variants"],
               counterexamples=req["counterexamples"],course_point=point)
-    for key in ("hint_ladder","hint_policy","genre_constraint","source_ref"):
+    for key in ("hint_ladder","hint_policy","genre_constraint","source_ref","scene"):
         if key in req:task[key]=req[key]
     if req.get("reading_variant"):
         from .reading_to_writing import bind_variant
@@ -142,8 +142,14 @@ def specification(repo,req,session):
         point["shared_keys"] = list(dict.fromkeys([*point["shared_keys"], *selected_keys]))
         check(len(point["shared_keys"]) <= 8, "too many language points in one exercise")
     if req.get("training_chart") is not None:
-        check("reading_target" in point,"chart exercise needs checked writing vocabulary")
+        from .writing_workspace import CHART_TASKS
+        check("reading_target" in point and isinstance(req["training_chart"], dict),
+              "chart exercise needs checked writing vocabulary")
         task["training_chart_request"] = req["training_chart"]
+        purpose = req["training_chart"].get("purpose")
+        if purpose in CHART_TASKS:
+            point["reading_target"]["prepared_prompt_zh"] = task["prompt"]
+            task["prompt"] = task["surfaces"]["prompt"]["text"] = CHART_TASKS[purpose]
     return task_contract(task)
 
 
@@ -194,20 +200,67 @@ def current_question(g):
     return next(q for q in g["questions"] if q["id"]==g["current_question"])
 
 
+def assignment_prompt(state):
+    """Older chart tasks froze a private translation. Project the authorized scope without rewriting history."""
+    from .writing_workspace import CHART_TASKS
+    return CHART_TASKS.get((state.get("training_chart") or {}).get("purpose"), state["micro"]["task"]["prompt"])
+
+
+def displayed_question(state):
+    m = state["micro"]
+    g = m["guided"]
+    q = current_question(g)
+    text = q.get("delivered_text", q["text"])
+    if not m["drafts"] and q["id"] == g["questions"][0]["id"]:
+        text = assignment_prompt(state)
+    return q if text == q["text"] else {**q, "text": text}
+
+
+def recalling_parent(m):
+    g = m.get("guided")
+    if not g or g["status"] != "needs_practice":
+        return False
+    question = current_question(g)
+    return bool(question.get("restore_parent") and not any(
+        c["kind"] == "explain" and c.get("explanation") and c["at"] >= question["created_at"]
+        for c in g["control_events"]))
+
+
+def _chinese_production(task):
+    point = task["course_point"]
+    return point["target_kind"] != "reading_judgment" and bool(re.search(r"[\u3400-\u9fff]", task["prompt"]))
+
+
+def _check_recall_cue(text, targets, point):
+    """Only apply the single Chinese chunk contract to a production prerequisite."""
+    cue = text.strip()
+    check(len(targets) == 1 and re.search(r"[\u3400-\u9fff]", cue)
+          and not re.search(r"[\r\n;；]|[。！？?!](?!$)|[a-zA-Z]+(?:\s+[a-zA-Z]+)+", cue),
+          "recall requires a single Chinese cue for one unresolved item")
+    target = point.get("reading_target", {})
+    private = [r.get("form") for r in (target, *target.get("additional_targets", []))]
+    private.extend(r.get("span") for r in target.get("theme_items", []))
+    check(not any(form and re.search(r"(?<![a-z])" + re.escape(form) + r"(?![a-z])", cue, re.I)
+                  for form in private), "recall cue discloses the selected expression")
+
+
 def state_view(s):
-    m=s["micro"];g=m["guided"];p=m["task"]["course_point"];q=current_question(g)
+    m=s["micro"];g=m["guided"];p=m["task"]["course_point"];q=displayed_question(s)
     last=g["decisions"][-1] if g["decisions"] else None
     outbound=next((ev for ev in reversed(m["events"]) if ev.get("prepared_feedback")),None)
+    if recalling_parent(m):
+        outbound = None
     return dict(lesson_id=p["lesson_id"],lesson_point_id=p["lesson_point_id"],point_version=p["version"],practice_id=g["practice_id"],
                 outbound_id=outbound["id"] if outbound else None,feedback_seen=bool(outbound and outbound.get("seen_at")),
                 attempt_id=s["attempt_id"],revision=s["revision"],workspace=s["entity_key"],status=g["status"],question=q,
                 pending_response=g["awaiting_decision"] or (g.get("incoming") or {}).get("id"),unresolved=last["unresolved"] if last else q["criteria"],
-                feedback=outbound["prepared_feedback"] if outbound else (last["feedback"] if last else ""),next_point=p["next_point"] if g["status"]=="ready_for_next" else None,
+                feedback=outbound["prepared_feedback"] if outbound else (last["feedback"] if last and not recalling_parent(m) else ""),next_point=p["next_point"] if g["status"]=="ready_for_next" else None,
                 controls=g["control_events"][-1:])
 
 
 def confirm_feedback(m,ident,event,native_id=None):
     if not ident:return
+    check(not recalling_parent(m) or native_id, "feedback is hidden during full-sentence recall")
     source=next((ev for ev in m["events"] if ev["id"]==ident and ev.get("prepared_feedback")),None)
     check(source is not None,"unknown tutor feedback")
     if not source.get("seen_at"):
@@ -217,16 +270,19 @@ def confirm_feedback(m,ident,event,native_id=None):
     event["feedback_id"]=ident
 
 
-def mark_sent(g,posted,event):
+def mark_sent(g,posted,event,*,displayed_text=None):
     q=current_question(g)
-    check(g["status"]=="needs_practice" and q["id"]==posted["question_id"] and text_sha256(q["text"])==posted["question_sha256"],
+    text = q["text"] if displayed_text is None else displayed_text
+    check(g["status"]=="needs_practice" and q["id"]==posted["question_id"] and text_sha256(text)==posted["question_sha256"],
           "stale question delivery")
     check(q["status"]=="planned","question already delivered")
+    if text != q["text"]:
+        q["delivered_text"] = text
     q.update(status="sent",delivery_id=event["id"],delivered_at=posted.get("_native_at",event["at"]),channel=posted.get("_channel","reader"))
     if "_message_id" in posted:
         q["message_id"]=posted["_message_id"]
         event["native_message_id"]=posted["_message_id"]
-    event.update(question_id=q["id"],visible_text=q["text"])
+    event.update(question_id=q["id"],visible_text=text)
 
 
 def bind_submission(m,posted):
@@ -263,7 +319,7 @@ def production_origin(m,raw):
 
 def _review_packet(s, response, origin, previous):
     """Bound the evidence identically for incoming messages and already classified drafts."""
-    m=s["micro"];g=m["guided"];t=m["task"];p=t["course_point"];q=current_question(g)
+    m=s["micro"];g=m["guided"];t=m["task"];p=t["course_point"];q=displayed_question(s)
     bind=dict(lesson_id=p["lesson_id"],lesson_point_id=p["lesson_point_id"],practice_id=g["practice_id"],
               task_sha256=s["source_version"],rubric_version=t["rubric_version"],attempt_id=s["attempt_id"],
               question_id=q["id"],response_id=response["id"],response_sha256=response["sha256"],revision=s["revision"])
@@ -282,6 +338,8 @@ def _review_packet(s, response, origin, previous):
                           "prerequisites":p["prerequisites"]}
     if "reading_target" in p:
         public["task_scope"]["reading_target"] = p["reading_target"]
+    if _chinese_production(t):
+        public["task_scope"]["original_prompt"] = t["prompt"]
     return dict(public,packet_sha256=object_sha256(public))
 
 
@@ -380,6 +438,22 @@ def decide(m,s,posted,event):
         check(isinstance(targets,list) and targets and set(targets)<=set(missing),"next question must target an unresolved condition")
         follow=dict(id=uuid4().hex,purpose=n.get("purpose","prerequisite" if action=="scaffold" else "parent_output"),created_at=event["at"],text=line(n["question"],"one next task"),criteria=targets,reason=reason,
                     expected=line(n["expected"],"expected evidence"),source_response=d["id"],status="planned")
+        check(follow["purpose"] in PURPOSES,"invalid follow-up purpose")
+        if _chinese_production(m["task"]):
+            original = g["questions"][0]
+            prior = current_question(g)
+            completed_chunk = (obj.get("response_result") == "met" or
+                               all(evidence[k]["status"] == "met" for k in prior["criteria"]))
+            if prior.get("purpose") == "prerequisite" and (completed_chunk or follow["purpose"] == "parent_output"):
+                # Restore the original assignment verbatim, including its data, objects and
+                # sentence count. A separately composed follow-up cannot replace it.
+                check(object_sha256(m["task"]) == s["source_version"] and original["text"] == m["task"]["prompt"],
+                      "the original writing task has changed")
+                follow.update(text=assignment_prompt(s), expected=original["expected"], criteria=original["criteria"],
+                              purpose="parent_output", restore_parent=True)
+            elif follow["purpose"] == "prerequisite" or action == "scaffold":
+                _check_recall_cue(follow["text"], targets, p)
+                follow["purpose"] = "prerequisite"
         if len(g["decisions"])>=1:
             prev=g["decisions"][-1]
             # A broad criterion can remain open for a different reason. Require a change of support
@@ -388,9 +462,8 @@ def decide(m,s,posted,event):
                       d["sha256"]==prev["binding"]["response_sha256"] or follow["text"]==current["question"])
             if repeated and set(targets)==set(prev["unresolved"]):
                 check(strategy!=prev["strategy"] and follow["text"]!=current["question"],"repeat difficulty requires a different scaffold")
-        check(follow["purpose"] in PURPOSES,"invalid follow-up purpose")
         g["questions"].append(follow);g["current_question"]=follow["id"]
-        g["return_to_point"]=p["lesson_point_id"] if action=="scaffold" else None
+        g["return_to_point"]=p["lesson_point_id"] if follow["purpose"]=="prerequisite" else None
     else:
         check(obj.get("next") is None,"advance cannot add a compulsory problem")
         feedback+="\n这个点本轮过关，可以进入下一点。"+("下一点："+p["next_point"] if p["next_point"] else "请继续视频，把下一个知识点带过来。")
