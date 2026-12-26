@@ -8,18 +8,287 @@ import re
 import sys
 import tempfile
 
-from reportlab.lib.pagesizes import A4
-from reportlab.pdfbase import pdfmetrics
-from reportlab.pdfbase.ttfonts import TTFont
-from reportlab.pdfgen import canvas
-
-W, H = A4
+W, H = 210 * 72 / 25.4, 297 * 72 / 25.4
 LEFT, RIGHT, BOTTOM = 39, W-39, H-40
 WIDTH = RIGHT-LEFT
 WORDS = re.compile(r"[A-Za-z]+(?:[-’'][A-Za-z]+)*")
+EXAMPLE = re.compile(
+    r"(?<![A-Za-z])(?:[A-Z][A-Za-z'’-]*)(?:[,;:]?\s+[A-Za-z0-9][A-Za-z0-9'’%/-]*)+[.?!]"
+)
+
+
+LABELLED_EXAMPLE = re.compile(r"(?:例句|example)\s*[:：]\s*[a-z][a-z'’-]*(?:\s+[a-z0-9'’%/-]+)+[.?!]", re.I)
+DIRECTION = re.compile(
+    r"(?i)^(?:write|rewrite|fill|choose|complete|use|translate|answer|read|explain|compare|describe|"
+    r"identify|match|check|underline|circle|summari[sz]e|give|list|what|which|where|when|who|how|why)\b"
+)
+PROMPT_KEYS = {"question": "written_key", "term_quiz": "term_key", "sentence_quiz": "diagrams"}
+BLOCK_TYPES = set(PROMPT_KEYS) | set(PROMPT_KEYS.values()) | {"tree", "chart", "figure", "table", "label", "note"}
+ANSWER_LABEL = re.compile(
+    r"(?i)(?:^|[\s，。；,;])(?:Q[0-9]+\s*[:：=]|(?:the\s+)?(?:correct\s+)?answer\s*(?:is|[:：=])"
+    r"|(?:正确|标准)?答案\s*(?:是|为|[:：=]))\s*(?:选项\s*)?[A-DＡ-Ｄ](?![A-Za-z])"
+)
+
+
+def required(value, description):
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("缺少" + description)
+    return value.strip()
+
+
+def sentence_text(ident, sentence, glossary):
+    """The same ordered chunks supply the full line, word glosses and edge anchors."""
+    for field in ("name", "zh", "relation", "why"):
+        required(sentence.get(field), ident + " " + field)
+    chunks = []
+    if not isinstance(sentence.get("rows"), list) or not isinstance(glossary, dict):
+        raise ValueError(ident + " 句图缺少词块或词义表")
+    for row in sentence["rows"]:
+        if not isinstance(row, list) or not row:
+            raise ValueError(ident + " 句图缺少词块")
+        for node in row:
+            if not isinstance(node, list) or len(node) not in (3, 4):
+                raise ValueError(ident + " 词块需要英文、本句义和语法作用")
+            for field in node[:3]:
+                required(field, ident + " 词块内容")
+            local = node[3] if len(node) == 4 else {}
+            if not isinstance(local, dict):
+                raise ValueError(ident + " 词义须逐词对应")
+            for word in WORDS.findall(node[0].lower()):
+                required(local.get(word, glossary.get(word)), ident + " 词义 " + word)
+            chunks.append(node[0])
+    full = " ".join(chunks)
+    if not full or full != sentence.get("en", full):
+        raise ValueError(ident + " 词块未覆盖完整句")
+    edges = sentence.get("edges", [])
+    if not isinstance(edges, list) or (len(chunks) > 1 and not edges):
+        raise ValueError(ident + " 缺少关系箭头")
+    for edge in edges:
+        if (not isinstance(edge, list) or len(edge) != 2 or edge[0] == edge[1]
+                or any(type(i) is not int or not 1 <= i <= len(chunks) for i in edge)):
+            raise ValueError(ident + " 关系箭头没有对应的两个词块")
+    return full
+
+
+def chart_details(block):
+    """One shared denominator or explicit per-series bases, always printed with the data."""
+    shape, data = block.get("shape"), block.get("data")
+    pie = shape == "pie"
+    if shape not in ("bar", "bars", "grouped", "pie") or not isinstance(data, list) or not data:
+        raise ValueError("缺少图表类型或数据")
+    required(block.get("title"), "图表标题")
+    # Older booklets could spell out the unit in the basis alone. Never
+    # infer percentages from a total of 100 or from a chart's shape.
+    unit = block.get("unit")
+    basis = block.get("basis")
+    if "unit" not in block and isinstance(basis, str):
+        explicit = re.search(r"(?:单位|\bunits?)\s*[:：]\s*([^，,；;。\n]+)", basis, re.I)
+        if explicit:
+            unit = explicit[1]
+        elif re.search(r"[（(]\s*[%％]\s*[）)]|百分比|\bpercent(?:age)?s?\b(?!\s+points?)", basis, re.I):
+            unit = "%"
+    unit = required(unit, "图表单位")
+    percentage = "%" in unit or "％" in unit or unit.casefold() in {"百分比", "百分数", "percent", "percentage", "per cent"}
+    names, values = [], []
+    labels = block.get("labels")
+    if not pie and (not isinstance(labels, list) or not labels
+                    or any(type(v) not in (str, int) or not str(v).strip() for v in labels)
+                    or len({str(v).strip() for v in labels}) != len(labels)):
+        raise ValueError("柱状图缺少横轴标签")
+    for entry in data:
+        if not isinstance(entry, list) or len(entry) != 2:
+            raise ValueError("每组图表数据须有类别名称和数值")
+        name, row = entry
+        names.append(required(name, "类别名称"))
+        if pie:
+            values.append(row)
+        elif isinstance(row, list) and len(row) == len(labels):
+            values.extend(row)
+        else:
+            raise ValueError("标签与数据数目不符")
+    if len(set(names)) != len(names) or any(type(v) not in (float, int) or (type(v) is float and not math.isfinite(v))
+                                            or v < 0 or (percentage and v > 100) for v in values):
+        raise ValueError("图表名称重复或数值无效")
+    if pie and (not percentage or not math.isclose(sum(values), 100, abs_tol=.05)):
+        raise ValueError("饼图须为同一总体，合计 100%")
+    def describe(basis):
+        if not isinstance(basis, dict):
+            return required(basis, "图表口径")
+        if set(basis) != set(names):
+            raise ValueError("必须逐系列说明基数")
+        bases = {name: required(basis[name], "系列基数") for name in names}
+        if pie and len(set(bases.values())) != 1:
+            raise ValueError("饼图只用一个分母")
+        return "；".join(name + "：" + bases[name] for name in names)
+
+    denominator = block.get("denominator", block.get("basis"))
+    caption = "单位：" + unit + "　" + ("分母：" if percentage else "口径：") + describe(denominator)
+    if "basis" in block and block["basis"] != denominator:
+        caption += "　口径：" + describe(block["basis"])
+    limits = block.get("constraints", [])
+    if isinstance(limits, str):
+        limits = [limits]
+    if not isinstance(limits, list):
+        raise ValueError("请列明题面限制，无限制时填空列表")
+    if limits:
+        caption += "\n限制：" + "；".join(required(v, "题面限制") for v in limits)
+    return caption, ("%" if percentage else ""), (100 if percentage else max(values) or 1)
+
+
+def _check_pairs(prompts, keys, spec):
+    """A supplementary diagram may stand alone, but never substitute for another kind of key."""
+    if not prompts or any(keys.get(ident) != expected for ident, expected in prompts.items()):
+        raise ValueError("必须有手写题和逐号、逐类型对应的答案")
+    if any(kind != "diagrams" and ident not in prompts for ident, kind in keys.items()):
+        raise ValueError("题解没有对应的手写题")
+    if "coverage" not in spec:  # In-memory layout drafts need not be assigned to packages yet.
+        return
+    coverage = spec["coverage"]
+    if not isinstance(coverage, dict) or not coverage:
+        raise ValueError("正式单元与题号须逐项对应")
+    covered = set()
+    for pid, ids in coverage.items():
+        required(pid, "正式单元编号")
+        if (not isinstance(ids, list) or not ids or any(not isinstance(i, str) or i not in keys for i in ids)
+                or not prompts.keys() & set(ids)):
+            raise ValueError("正式单元没有对应的纸上题解和手写题 " + pid)
+        covered.update(ids)
+    if prompts.keys() - covered:
+        raise ValueError("手写题没有对应的正式单元")
+
+
+def validate_spec(spec):
+    """Check visible content only. Source evidence and publication permissions belong to the caller."""
+    if not isinstance(spec, dict) or not isinstance(spec.get("pages"), list):
+        raise ValueError("缺少纸页")
+    body, diagrams, front, answers = [], set(), set(), set()
+    prompts, keys = {}, {}
+
+    def collect(value, *, before_answers=False, instruction=False):
+        if isinstance(value, str):
+            text = " ".join(value.split())
+            body.append((text, instruction))
+            if before_answers:
+                if ANSWER_LABEL.search(text):
+                    raise ValueError("手写区不能预先给出答案")
+                front.add(text.casefold())
+        elif isinstance(value, (list, dict)):
+            for item in value if isinstance(value, list) else value.values():
+                collect(item, before_answers=before_answers, instruction=instruction)
+
+    def lookup(group, ident):
+        records = spec.get(group)
+        if not isinstance(records, dict) or not isinstance(records.get(ident), dict):
+            raise ValueError("未找到题号对应的内容 " + ident)
+        return records[ident]
+
+    collect(spec.get("title"), before_answers=True)
+    collect(spec.get("series"), before_answers=True)
+    for page in spec["pages"]:
+        if not isinstance(page, dict) or not isinstance(page.get("blocks"), list):
+            raise ValueError("纸页缺少内容")
+        blocks = page["blocks"]
+        exercise_page = any(isinstance(b, dict) and b.get("type") in tuple(PROMPT_KEYS) for b in blocks)
+        for field in ("part", "title", "note"):
+            collect(page.get(field), before_answers=exercise_page, instruction=True)
+        for block in blocks:
+            kind = block.get("type") if isinstance(block, dict) else None
+            if not isinstance(kind, str) or kind not in BLOCK_TYPES:
+                raise ValueError("未知纸页内容 " + str(kind))
+            if kind in PROMPT_KEYS and keys:
+                raise ValueError("全部手写题须排在答案之前")
+            if kind in ("note", "label", "question", "written_key"):
+                required(block.get("text"), "题目或详解")
+                collect(block["text"], before_answers=kind != "written_key" and not keys,
+                        instruction=kind in ("question", "note", "label"))
+            if kind == "question":
+                collect(block.get("guide"), before_answers=True, instruction=True)
+            if kind == "written_key":
+                answers.add(" ".join(block["text"].split()).casefold())
+                for field in ("usage", "variants", "difference"):
+                    if field in block:
+                        values = block[field] if isinstance(block[field], list) else [block[field]]
+                        if not values:
+                            raise ValueError("详解内容不能为空")
+                        for value in values:
+                            collect(required(value, "详解内容"))
+            if kind == "chart":
+                chart_details(block)
+                for field in ("title", "unit", "basis", "denominator", "constraints", "data", "labels"):
+                    collect(block.get(field), before_answers=not keys, instruction=field == "constraints")
+            if kind in ("tree", "table"):
+                for field in (("root", "branches") if kind == "tree" else ("rows",)):
+                    collect(block.get(field), before_answers=not keys)
+            if kind not in PROMPT_KEYS and kind not in PROMPT_KEYS.values():
+                continue
+            ids = [block.get("id")] if kind in ("question", "written_key") else block.get("ids")
+            if not isinstance(ids, list) or not ids:
+                raise ValueError("题组缺少编号")
+            found = prompts if kind in PROMPT_KEYS else keys
+            if kind in ("term_quiz", "term_key"):
+                columns = block.get("columns", 2)
+                if type(columns) is not int or columns < 1 or 49 * columns >= WIDTH + 19:
+                    raise ValueError("词组栏数没有可用的书写空间")
+            for ident in ids:
+                if (not re.fullmatch(r"[\w.-]+", required(ident, "题号")) or ident != ident.strip()
+                        or ANSWER_LABEL.search(ident)):
+                    raise ValueError("题号不能含正文或答案")
+                if ident in found:
+                    raise ValueError("重复的题目或答案编号")
+                found[ident] = PROMPT_KEYS.get(kind, kind)
+                if kind in ("question", "sentence_quiz"):
+                    if kind == "sentence_quiz":
+                        sentence = lookup("sentences", ident)
+                        collect(sentence.get("cue"), before_answers=True, instruction=True)
+                        count = sentence.get("lines", 2)
+                    else:
+                        count = block.get("lines")
+                    if type(count) is not int or count < 1:
+                        raise ValueError("每道手写题至少保留一行")
+                elif kind == "diagrams":
+                    sentence = lookup("sentences", ident)
+                    glossary = spec.get("glossary")
+                    full = sentence_text(ident, sentence, glossary)
+                    diagrams.add(" ".join(full.split()))
+                    for field in ("name", "why", "relation", "focus", "zh"):
+                        collect(sentence.get(field))
+                    for row in sentence["rows"]:
+                        for node in row:
+                            collect(node[1:3])
+                            local = node[3] if len(node) == 4 else {}
+                            for word in WORDS.findall(node[0].lower()):
+                                collect(local.get(word, glossary.get(word)))
+                elif kind in ("term_quiz", "term_key"):
+                    term = lookup("terms", ident)
+                    for field in (("zh", "en", "help") if kind == "term_key" else ("zh",)):
+                        collect(required(term.get(field), ident + " " + field), before_answers=kind == "term_quiz")
+    _check_pairs(prompts, keys, spec)
+    # Check exact, whole answer phrases only. A word shared with a prompt,
+    # subject heading or another exercise is not evidence of an exposed key.
+    phrases = {answer for answer in answers if len(WORDS.findall(answer)) > 1}
+    if front & phrases or any(ident.casefold().replace("-", " ").replace("_", " ") in phrases for ident in prompts):
+        raise ValueError("手写区不能预先给出答案")
+    for text, instruction in body:
+        for full in diagrams:
+            text = text.replace(full, " ")
+        if LABELLED_EXAMPLE.search(text) or any(
+                not (instruction and DIRECTION.match(match[0])) for match in EXAMPLE.finditer(text)):
+            raise ValueError("正文英文例句没有对应的纸上句图")
+
+
+def new_canvas(stream):
+    from reportlab.pdfgen import canvas
+    return canvas.Canvas(stream, pagesize=(W, H), invariant=1)
+
+
+def text_width(value, font, size):
+    from reportlab.pdfbase.pdfmetrics import stringWidth
+    return stringWidth(value, font, size)
 
 
 def fonts():
+    from reportlab.pdfbase import pdfmetrics
+    from reportlab.pdfbase.ttfonts import TTFont
     base = Path("/System/Library/Fonts")
     for name, file, face in [
         ("body", "STHeiti Light.ttc", 1), ("bold", "STHeiti Medium.ttc", 1),
@@ -35,7 +304,9 @@ def lines(text, font, size, width):
         tokens = re.findall(r"[A-Za-z0-9]+(?:[-’'./][A-Za-z0-9]+)*|\s+|.", para)
         row = ""
         for token in tokens:
-            if row and pdfmetrics.stringWidth(row+token, font, size) > width:
+            if token.strip() and text_width(token, font, size) > width:
+                raise ValueError("单个词超过列宽，请减少栏数或重新分块")
+            if row and text_width(row+token, font, size) > width:
                 out.append(row.rstrip())
                 row = token.lstrip()
             else:
@@ -54,12 +325,13 @@ def bits(node, glossary):
 
 class Book:
     def __init__(self, spec, stream, answers, total=0):
+        validate_spec(spec)
         self.s, self.answers, self.total = spec, answers, total
-        self.c = canvas.Canvas(stream, pagesize=A4, invariant=1)
+        self.c = new_canvas(stream)
         self.c.setTitle(spec["title"])
         self.c.setAuthor("英语一 · 当日学习复习")
         self.page = 0
-        self.keys, self.asked = {}, set()
+        self.keys, self.asked = {}, {}
 
     def text(self, x, y, value, font="body", size=10, width=WIDTH, leading=None):
         leading = leading or size*1.35
@@ -118,15 +390,15 @@ class Book:
         self.keys[ident] = self.page
 
     def cue(self, ident):
-        self.asked.add(ident)
+        self.asked[ident] = self.page
         return "答案 "+str(self.answers[ident])+" 页" if ident in self.answers else ""
 
     def prompt(self, ident, description, count, guide=""):
-        ref = self.cue(ident)
         height = len(lines(description,"body",11.1,WIDTH-112))*15+count*19+14
         if guide:
             height += len(lines(guide,"body",9.3,WIDTH-40))*13+2
         self.need(height)
+        ref = self.cue(ident)
         self.text(LEFT,self.y,ident,"chunk",10.5)
         self.c.setFont("body",8.6)
         self.c.drawRightString(RIGHT,H-self.y-10,ref)
@@ -152,8 +424,6 @@ class Book:
                 fields=[(item["zh"],"bold",10.8)]
                 if show:
                     fields += [(item["en"],"chunk",10.7),(item["help"],"body",9.3)]
-                else:
-                    self.cue(ident)
                 h=sum(len(lines(t,f,s,w-30))*s*1.35+2 for t,f,s in fields)
                 cells.append((ident,fields,h+(9 if show else 21)))
             height=max(h for _,_,h in cells)
@@ -167,6 +437,7 @@ class Book:
                 for txt,font,size in fields:
                     y=self.text(x+27,y,txt,font,size,w-30)+2
                 if not show:
+                    self.cue(ident)
                     self.line(x+27,y+13,x+w-1,y+13,.6)
                 else:
                     self.line(x,self.y+height-4,x+w,self.y+height-4,.32)
@@ -189,42 +460,62 @@ class Book:
         self.y+=h+11
 
     def chart(self, b):
-        self.need(119 if b["shape"]=="pie" else 144)
-        self.y=self.text(LEFT,self.y,b["title"],"bold",11.5)+3
-        top=self.y
-        if b["shape"]=="pie":
-            start=90
-            for i,(label,v) in enumerate(b["data"]):
-                gray=[.15,.47,.71,.93][i]
-                self.c.setFillGray(gray)
-                self.c.wedge(LEFT+9,H-top-76,LEFT+83,H-top-2,start,3.6*v,stroke=1,fill=1)
-                start+=3.6*v
-                x=LEFT+108+(i%2)*143
-                y=top+7+(i//2)*28
-                self.c.rect(x,H-y-9,9,9,stroke=1,fill=1)
-                self.c.setFillGray(0)
-                self.text(x+16,y-3,f"{label}   {v}%","bold",10.5)
-            self.y=top+80
+        caption, suffix, scale = chart_details(b)
+        pie, data = b["shape"] == "pie", b["data"]
+        legend = [name + (f"   {value}{suffix}" if pie else "") for name, value in data]
+        legend_width = (WIDTH-111 if pie else WIDTH)/2
+        legend_height = sum(max(len(lines(t, "body", 9.5, legend_width-19))
+                                for t in legend[i:i+2])*13+4 for i in range(0, len(data), 2))
+        title_height = len(lines(b["title"], "bold", 11.5, WIDTH))*16 + 3
+        caption_height = len(lines(caption, "body", 9.3, WIDTH))*13 + 8
+        plot_height = max(80, legend_height) if pie else 92 + legend_height
+        self.need(title_height + plot_height + caption_height)
+        top = self.text(LEFT, self.y, b["title"], "bold", 11.5, leading=16) + 3
+
+        def gray(i):
+            self.c.setFillGray(.15 + .75*i/max(1, len(data)-1))
+
+        if pie:
+            angle = 90
+            for i, (_, value) in enumerate(data):
+                gray(i)
+                self.c.wedge(LEFT+9, H-top-76, LEFT+83, H-top-2, angle, 3.6*value, stroke=1, fill=1)
+                angle += 3.6*value
         else:
-            baseline=top+70
-            self.line(LEFT+18,baseline,RIGHT-9,baseline)
-            for i,year in enumerate(b["labels"]):
-                x=LEFT+48+i*103
-                for j,(_,vals) in enumerate(b["data"]):
-                    v=vals[i];bar=v*.70
-                    self.c.setFillGray(.18 if j==0 else .84)
-                    self.c.rect(x+j*29,H-baseline,23,bar,stroke=1,fill=1)
+            baseline = top + 72
+            group = WIDTH / len(b["labels"])
+            step = group / (len(data) + .65)
+            self.line(LEFT, baseline, RIGHT, baseline)
+            for i, label in enumerate(b["labels"]):
+                x = LEFT + group*(i+.5)
+                label = required(str(label), "横轴标签")
+                if text_width(label, "body", 9) > group-3:
+                    raise ValueError("横轴标签超出分组宽度")
+                self.c.setFont("body", 9)
+                self.c.drawCentredString(x, H-baseline-11, label)
+                for j, (_, values) in enumerate(data):
+                    value = values[i]
+                    height = value/scale*56
+                    center = x + (j-(len(data)-1)/2)*step
+                    display = f"{value}{suffix}"
+                    if text_width(display, "chunk", 9) > step-2:
+                        raise ValueError("数据标签超出柱宽，请拆分图表")
+                    gray(j)
+                    self.c.rect(center-step*.4, H-baseline, step*.8, height, stroke=1, fill=1)
                     self.c.setFillGray(0)
-                    self.text(x+j*29,baseline-bar-15,f"{v}%","chunk",9)
-                self.text(x+9,baseline+2,year,"chunk",9)
-            for j,(name,_) in enumerate(b["data"]):
-                x=RIGHT-145;y=top+10+j*25
-                self.c.setFillGray(.18 if j==0 else .84)
-                self.c.rect(x,H-y-9,10,10,stroke=1,fill=1)
+                    self.c.setFont("chunk", 9)
+                    self.c.drawCentredString(center, H-baseline+height+3, display)
+        y = top if pie else top+92
+        for i in range(0, len(legend), 2):
+            bottom = y
+            for k, name in enumerate(legend[i:i+2]):
+                x = LEFT + (111 if pie else 0) + k*legend_width
+                gray(i+k)
+                self.c.rect(x, H-y-10, 9, 9, stroke=1, fill=1)
                 self.c.setFillGray(0)
-                self.text(x+15,y-3,name,size=9.1,width=128)
-            self.y=baseline+18
-        self.y=self.text(LEFT,self.y,b["basis"],size=9.3)+8
+                bottom = max(bottom, self.text(x+14, y, name, size=9.5, width=legend_width-19, leading=13))
+            y = bottom + 4
+        self.y = self.text(LEFT, top+plot_height, caption, size=9.3, leading=13) + 8
 
     def figure(self, block):
         from reportlab.lib.utils import ImageReader
@@ -246,7 +537,7 @@ class Book:
             if len(row) != len(rows[0]):
                 raise ValueError("表格列数不同")
             for j, cell in enumerate(row):
-                if pdfmetrics.stringWidth(cell, font, 10) > width-12:
+                if text_width(cell, font, 10) > width-12:
                     raise ValueError("表格单元格超宽："+cell)
                 self.text(LEFT+j*width+6,self.y+3,cell,font,10,width-12)
             self.y += 23
@@ -257,8 +548,6 @@ class Book:
         s=self.s["sentences"][ident]
         material=[]
         full=" ".join(n[0] for row in s["rows"] for n in row)
-        if "en" in s and full!=s["en"]:
-            raise ValueError(ident+" 词块未覆盖完整句")
         intro=[(ident+"   "+s["name"],"bold",13.1),(full,"english",12.2),(s["zh"],"body",10.7)]
         heads=sum(len(lines(t,f,z,WIDTH))*z*1.35+3 for t,f,z in intro)
         edges=s.get("edges",[])
@@ -268,9 +557,9 @@ class Book:
             gap=15
             data=[bits(n,self.s["glossary"]) for n in row]
             fields=[("chunk",10.6),("body",10.1),("bold",9.1),("body",8.9)]
-            weights=[max(64,pdfmetrics.stringWidth(en,"chunk",10.6)+15,
-                         pdfmetrics.stringWidth(zh,"body",10.1)+15,
-                         .42*pdfmetrics.stringWidth(gl,"body",8.9)+15) for en,zh,_,gl in data]
+            weights=[max(64,text_width(en,"chunk",10.6)+15,
+                         text_width(zh,"body",10.1)+15,
+                         .42*text_width(gl,"body",8.9)+15) for en,zh,_,gl in data]
             widths=[(WIDTH-gap*(len(row)-1))*v/sum(weights) for v in weights]
             heights=[max(len(lines(("8 · " if i==2 else "")+v[i],f,z,w-16))*z*1.35 for v,w in zip(data,widths))+2.2
                      for i,(f,z) in enumerate(fields)]
@@ -282,8 +571,8 @@ class Book:
         self.answer(ident)
         for idx,(txt,font,z) in enumerate(intro):
             if idx==0 and focus:
-                fw=pdfmetrics.stringWidth(focus,"bold",9.6)
-                if fw+pdfmetrics.stringWidth(txt,font,z)+12>WIDTH:
+                fw=text_width(focus,"bold",9.6)
+                if fw+text_width(txt,font,z)+12>WIDTH:
                     raise ValueError(ident+" 重点与句图标题重叠")
                 self.text(RIGHT-fw,self.y+2,focus,"bold",9.6,fw+1)
                 self.line(RIGHT-fw,self.y+14,RIGHT,self.y+14,.82)
@@ -357,9 +646,18 @@ class Book:
                     extra=0
                     if following.get("type")=="note":
                         extra=len(lines(following["text"],"body",10.4,WIDTH))*14.1+9
-                    self.need(32+extra)
+                    title = b["id"]+"   "+b["text"]
+                    detail = []
+                    for field, name in (("usage", "用法"), ("variants", "可接受变体"), ("difference", "与原写的区别")):
+                        if field in b:
+                            values = b[field] if isinstance(b[field], list) else [b[field]]
+                            detail.append(name + "：" + required("；".join(values), name))
+                    height = max(32, len(lines(title, "bold", 12, WIDTH))*16.2 + 7)
+                    self.need(height + extra + sum(len(lines(t, "body", 10, WIDTH))*13.5+4 for t in detail))
                     self.answer(b["id"])
-                    self.label(b["id"]+"   "+b["text"])
+                    self.label(title)
+                    for text in detail:
+                        self.y = self.text(LEFT, self.y, text, size=10) + 4
                 elif kind=="sentence_quiz":
                     for ident in b["ids"]:
                         s=self.s["sentences"][ident]
@@ -367,14 +665,18 @@ class Book:
                 elif kind=="diagrams":
                     for ident in b["ids"]: self.diagram(ident)
                 else: raise ValueError("未知纸页内容 "+kind)
-        self.c.save()
-        missing=self.asked-self.keys.keys()
+        missing=self.asked.keys()-self.keys.keys()
         if missing: raise ValueError(f"有题无答案：{sorted(missing)}")
+        if not self.asked or not self.keys or max(self.asked.values()) >= min(self.keys.values()):
+            raise ValueError("答案必须在全部手写练习之后另页排版")
+        self.c.save()
         return self.page,self.keys
 
 
 def main():
     spec=json.loads(Path(sys.argv[1]).read_text())
+    if not isinstance(spec, dict) or not spec.get("coverage"):
+        raise ValueError("正式单元与题号须逐项对应")
     fonts()
     total,answers=Book(spec,io.BytesIO(),{}).render()
     for pid,ids in spec["coverage"].items():
