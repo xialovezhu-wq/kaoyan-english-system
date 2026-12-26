@@ -208,6 +208,41 @@ def validate_local_writer_admission(state: Path, manifest: dict[str, Any], actio
         raise ValidationError("native local action review binding differs")
 
 
+def _compile_decisions(decisions: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
+    """One typed fact can cover several independently reviewed package drafts."""
+    packages = {item["package_id"]: item["package_sha256"] for item in decisions}
+    compiled: dict[str, list[dict[str, Any]]] = {"actions": [], "unresolved": []}
+    identities: dict[str, str] = {}
+    owners: dict[str, str] = {}
+    covered = set()
+    for item in decisions:
+        for section in compiled:
+            for action in item[section]:
+                refs = action.get("evidence_refs")
+                aid = action.get("action_id")
+                if (not isinstance(aid, str) or not aid or not isinstance(refs, list)
+                        or any(not isinstance(ref, dict) or ref.get("package_id") not in packages
+                               or ref.get("package_sha256") != packages[ref["package_id"]] for ref in refs)):
+                    raise ValidationError("local author action lacks an exact in-batch evidence binding")
+                cited = {ref["package_id"] for ref in refs}
+                if item["package_id"] not in cited:
+                    raise ValidationError("local author action lacks this package's evidence: " + item["package_id"])
+                covered.update(cited)
+                # Only coalesce an exact cross-package copy. Other observations
+                # of the same word or action type can be distinct learning facts.
+                key = object_sha256([section, {k: v for k, v in action.items() if k != "action_id"}])
+                if aid in identities and identities[aid] != key:
+                    raise ValidationError("conflicting local review action ID: " + aid)
+                identities[aid] = key
+                if key in owners and owners[key] != item["package_id"] and len(cited) > 1:
+                    continue
+                owners[key] = item["package_id"]
+                compiled[section].append(action)
+    if uncovered := packages.keys() - covered:
+        raise ValidationError("local author decision lacks an action or unresolved evidence: " + ", ".join(sorted(uncovered)))
+    return compiled
+
+
 @cold_artifacts("local-english-authoring")
 def author_local_day(state: Path, manifest_path: Path, reviewer: str, *, repo: Path | None = None) -> dict[str, Any]:
     """Expose the frozen local sources and assemble only real, completed per-package decisions."""
@@ -275,12 +310,8 @@ def author_local_day(state: Path, manifest_path: Path, reviewer: str, *, repo: P
                 or item["package_id"] != pid or item["package_sha256"] != row["package_sha256"]
                 or item["batch_manifest_sha256"] != manifest_sha
                 or not isinstance(item["actions"], list) or not isinstance(item["unresolved"], list)
-                or not (item["actions"] or item["unresolved"])):
+                or any(not isinstance(a, dict) for a in item["actions"] + item["unresolved"])):
             raise ValidationError("local author decision lacks exact evidence or disposition: " + pid)
-        for action in item["actions"] + item["unresolved"]:
-            if not any(ref.get("package_id") == pid and ref.get("package_sha256") == row["package_sha256"]
-                       for ref in action.get("evidence_refs", [])):
-                raise ValidationError("local author action lacks this package's evidence: " + pid)
         support = item["support_record"]
         if support is not None and (not isinstance(support, dict) or support.get("package_id") != pid):
             raise ValidationError("local sentence-support record belongs to another package: " + pid)
@@ -293,15 +324,14 @@ def author_local_day(state: Path, manifest_path: Path, reviewer: str, *, repo: P
         result["reading_turn_review"] = prepare_turn_inventory(repo or state.parent, state, manifest, work)
     if pending:
         return {**result, "status": "LOCAL_AUTHORING_IN_PROGRESS"}
+    compiled = _compile_decisions(decisions)
     revision = object_sha256([producer, sources, decisions])
     output = work / "compiled" / revision
     output.mkdir(parents=True, exist_ok=True)
     action_id = "EN-LOCAL-ACTIONS-" + revision[:24].upper()
     fixed = {"batch_id": batch, "batch_manifest_sha256": manifest_sha, "action_set_id": action_id,
              "producer": producer, "created_at": manifest["frozen_at"], "formal_write_count": 0}
-    actions = {"schema_version": "english_sol_actions_v2", **fixed, "formal_writeback": "none",
-               "actions": [a for item in decisions for a in item["actions"]],
-               "unresolved": [u for item in decisions for u in item["unresolved"]]}
+    actions = {"schema_version": "english_sol_actions_v2", **fixed, "formal_writeback": "none", **compiled}
     support_doc = {"schema_version": "english_sentence_support_proposal_v1", **fixed,
                    "proposal_id": "SUPPORT-" + action_id, "expected_index_sha256": sources["expected_index_sha256"],
                    "records": [item["support_record"] for item in decisions if item["support_record"] is not None],

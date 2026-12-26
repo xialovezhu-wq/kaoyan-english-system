@@ -4,7 +4,7 @@ import unittest
 from unittest.mock import patch
 
 from english_pipeline import archive, backlog, writer
-from english_pipeline.util import load_json
+from english_pipeline.util import atomic_write_json, load_json, object_sha256
 from tests.english_pipeline import test_backlog_scope_contract as fixtures
 from tests.english_pipeline.test_properties_formal_receipts import snapshot
 
@@ -70,6 +70,59 @@ class PartialCleanupScopeTests(unittest.TestCase):
             writer.assert_not_called()
         self.assertEqual(snapshot(self.case.fx.root), before)
         return day["errors"][0]
+
+    def test_automatic_replan_only_finishes_the_remaining_cleanup(self):
+        later = self.interrupt()
+        # Receipt paths are canonical even if TMPDIR is an alias such as /var.
+        root = self.case.fx.root.resolve()
+        before = snapshot(root)
+        dry = self.run_plan(later, apply=False)
+        self.assertEqual(dry["day_results"][0]["would_resume"], [self.pending])
+        self.assertEqual(snapshot(root), before)
+        with (patch.object(backlog, "apply_nightly") as writer,
+              patch.object(archive, "_cleanup_local_package", wraps=archive._cleanup_local_package) as cleanup):
+            result = self.run_plan(later)
+            self.assertEqual(result["status"], "COMPLETE", result["day_results"])
+            self.assertEqual(result["apply_invocations"], [])
+            self.assertEqual(result["day_results"][0]["would_resume"], [self.pending])
+            self.assertEqual([c.kwargs["package_result"]["package_id"] for c in cleanup.call_args_list],
+                             [self.pending])
+            writer.assert_not_called()
+        after = snapshot(root)
+        for path in [self.receipt_path, *(Path(self.consumed[k]) for k in
+                     ("pointer_path", "cleanup_receipt_path", "archive_receipt_path", "locator_path"))]:
+            self.assertEqual(after[str(path)], before[str(path)])
+        self.assertIsNotNone(backlog._trusted_consumed_pointer(self.state, fixtures.DAY, self.pending))
+
+    def test_even_a_consumed_sibling_does_not_expand_an_explicit_subset(self):
+        self.interrupt()
+        self.blocked(self.case.plan(package_ids=[self.pending]))
+
+    def test_an_automatic_plan_cannot_omit_a_still_pending_sibling(self):
+        # Both archive copies are verified, but neither local cleanup has run.
+        with patch.object(archive, "_cleanup_local_package", side_effect=archive.SimulatedArchiveFailure("stop")):
+            result = self.run_plan(self.original, actions_provider=self.case.fx._actions_provider(set()))
+        self.assertIn("archive_failed", str(result["day_results"][0]["errors"]))
+        _, later = self.case.plan()
+        self.assertEqual(len(later["packages"]), 2)
+        later["packages"] = [row for row in later["packages"] if row["package_id"] == self.pending]
+        later["daily_batches"] = backlog._daily_batches(later["packages"])
+        digest = object_sha256(backlog._plan_core(later))
+        later.update(plan_canonical_sha256=digest, plan_id=backlog._backlog_plan_id(fixtures.DAY, digest))
+        path = self.case.fx.root / "omission.json"
+        atomic_write_json(path, later)
+        self.blocked((path, later))
+
+    def test_a_missing_cleanup_proof_cannot_be_inferred_from_the_writer_receipt(self):
+        later = self.interrupt()
+        Path(self.consumed["cleanup_receipt_path"]).unlink()
+        self.blocked(later)
+
+    def test_changed_original_plan_bytes_block_automatic_resume(self):
+        later = self.interrupt()
+        original, _ = self.original
+        original.write_bytes(original.read_bytes() + b"\n")
+        self.blocked(later)
 
     def test_legacy_writer_without_origin_returns_review_path_and_original_plan_still_works(self):
         later = self.interrupt(legacy=True)

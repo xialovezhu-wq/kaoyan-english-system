@@ -41,7 +41,8 @@ def locate_rollout(session_id: str) -> Path:
     raise ValidationError("current session log was not found; provide its exact --rollout path")
 
 
-def read_messages(rollout: Path, session_id: str, *, tool_trace=None, lines=None) -> list[dict]:
+def read_messages(rollout: Path, session_id: str, *, tool_trace=None, lines=None,
+                  native_capture: bool = False) -> list[dict]:
     messages = []
     actual = None
     turn = None
@@ -56,6 +57,9 @@ def read_messages(rollout: Path, session_id: str, *, tool_trace=None, lines=None
                 actual = payload.get("id")
                 if actual != session_id:
                     raise ValidationError("rollout session identity differs from --session-id; do not use a context-window ID")
+                if native_capture and (payload.get("synthetic") is True or payload.get("example_only") is True
+                                       or payload.get("evidence_origin") == "synthetic_fixture"):
+                    raise ValidationError("synthetic sessions require isolated capture roots")
             if kind == "turn_context" or (kind == "event_msg" and payload.get("type") == "task_started"):
                 turn = payload.get("turn_id", turn)
             if tool_trace is not None:
@@ -90,6 +94,19 @@ def attachment_argument(value: str) -> tuple[str, Path]:
     return role, Path(name)
 
 
+def derived_attachment_argument(value: str) -> dict:
+    try:
+        item = json.loads(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("expected a derived attachment JSON object") from exc
+    if (not isinstance(item, dict) or not isinstance(item.get("path"), str)
+            or not Path(item["path"]).is_absolute()
+            or set(item) - {"path", "kind", "source_sha256", "page", "purpose"}
+            or item.get("kind") not in ("machine_transcript", "uncertainty_note")):
+        raise argparse.ArgumentTypeError("expected an absolute path and machine_transcript or uncertainty_note kind")
+    return item
+
+
 def _local_path(value) -> Path | None:
     if isinstance(value, dict):
         value = value.get("url") or value.get("path")
@@ -121,7 +138,7 @@ def wrapped_image_path(blocks, index):
 
 
 def collect_attachments(messages: list[dict], roles: list[tuple[int, int, str]], temporary: Path,
-                        *, explicit_paths: set[Path] | None = None) -> tuple[list[dict], list[str]]:
+                        *, explicit_paths: set[Path] | None = None, derived=()) -> tuple[list[dict], list[str]]:
     overrides = {(line, block): role for line, block, role in roles}
     used = set()
     attachments = []
@@ -202,6 +219,19 @@ def collect_attachments(messages: list[dict], roles: list[tuple[int, int, str]],
                     message["attachment_refs"].append(existing)
     if set(overrides) != used:
         raise ValidationError("an image-role does not point to a selected attachment block")
+    for item in derived:
+        path = Path(item["path"])
+        if not path.is_file():
+            missing.append(f"attachments.{item['kind']}.{path.name}.derived_unavailable")
+            continue
+        detail = {key: value for key, value in item.items() if key != "path"}
+        match = next((row for row in attachments if Path(row["path"]).resolve() == path.resolve()), None)
+        if match is None:
+            match = _attachment_input(path, "other_attachment")
+            attachments.append(match)
+        if match["role"] != "other_attachment" or match.get("derivation", detail) != detail:
+            raise ValidationError("a derived attachment cannot replace an original or a different derivation")
+        match["derivation"] = detail
     return attachments, missing
 
 
@@ -334,7 +364,7 @@ def source_for(args, observed=None, *, selected=None) -> dict:
     else:
         if args.source_hash:
             source["source_hash"] = args.source_hash.removeprefix("sha256:")
-        source["sentence_id"] = args.unit_id
+        # An unprepared unit identifies the selection, not a canonical sentence.
         question = _question_unit(args.unit_id)
         if question and args.source_kind not in {"article", "user_provided"}:
             source["question_id"] = question.group(1).upper()
@@ -393,19 +423,23 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--source-hash")
     p.add_argument("--source-text")
     p.add_argument("--source-text-file", type=Path)
+    p.add_argument("--source-text-sha256", help="Optional digest of the original source text from a pending save")
     p.add_argument("--source-kind", choices=["article", "question", "option", "explanation", "user_provided"])
     p.add_argument("--answer-exposure", choices=["answer_free", "protected"])
     p.add_argument("--image-role", action="append", type=image_role, default=[])
     p.add_argument("--attachment", action="append", type=attachment_argument, default=[])
+    p.add_argument("--derived-attachment", action="append", type=derived_attachment_argument, default=[],
+                   help="JSON with path, kind and available source_sha256, page and purpose")
+    p.add_argument("--selection-sha256", help="Optional digest of the exact selected messages from a pending save")
     p.add_argument("--supplement-of", action="append", default=[])
     p.add_argument("--budget-ms", type=int, default=20000)
     return p
 
 
-def _source_for_save(args, state: Path, thread_ref: str, key: str, day: str, trace, start, end, selected) -> dict:
+def _source_for_save(args, state: Path, thread_ref: str, key: str, day: str, trace, start, end, selected) -> tuple[dict, bool]:
     binding_path = unit_binding_path(state, text_sha256(thread_ref), key)
     if not binding_path.exists():
-        return source_for(args, _sent_unit(args, trace, start, end), selected=selected)
+        return source_for(args, _sent_unit(args, trace, start, end), selected=selected), False
     binding = load_json(binding_path)
     pid = binding.get("package_id", "")
     if (not re.fullmatch(r"EN-PKG-[0-9]{8}-[A-F0-9]{16}", pid)
@@ -415,7 +449,7 @@ def _source_for_save(args, state: Path, thread_ref: str, key: str, day: str, tra
     if not ((state / "packages" / day / pid).exists()
             or (state / "archive-pointers" / day / f"{pid}.json").exists()):
         # A crash after reserving the key can leave no sealed source yet.
-        return source_for(args, _sent_unit(args, trace, start, end), selected=selected)
+        return source_for(args, _sent_unit(args, trace, start, end), selected=selected), False
     root = package_root(state, args.repo_root, pid)
     if load_json(root / "receipt.json").get("request_sha256") != binding.get("request_sha256"):
         raise ValidationError("the sealed source is not bound to this unit receipt")
@@ -441,17 +475,68 @@ def _source_for_save(args, state: Path, thread_ref: str, key: str, day: str, tra
     if ((args.source_id != frozen.get("source_id") and not (args.source_id and args.source_id == frozen.get("reference_id")))
             or any(value != frozen.get(field) for field, value in requested.items())):
         raise IdempotencyConflict("the supplied source differs from the sealed unit; use a linked supplement")
-    return frozen
+    return frozen, True
 
 
-def run(args) -> dict:
+def _capture_rollout(args, state: Path) -> tuple[Path, bool]:
+    """Keep rehearsals outside both the learner repository and its intake."""
+    native = args.repo_root == REPO_ROOT or state.is_relative_to((REPO_ROOT / "intake").resolve())
+    synthetic = (str(args.source_id or "").startswith("SYN-")
+                 or re.match(r"^(?:synthetic|fixture)(?:[-_:]|$)", args.session_id, re.I))
+    if native and synthetic:
+        raise ValidationError("synthetic sessions require an isolated repository and state directory")
+    if args.action == "save" and not native and not args.rollout:
+        raise ValidationError("isolated saves require an explicit matching --rollout")
+    rollout = (args.rollout or locate_rollout(args.session_id)).resolve()
+    if args.action == "save" and args.rollout:
+        home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").resolve()
+        session_log = any(rollout.is_relative_to(home / name) for name in ("sessions", "archived_sessions"))
+        if not native and session_log:
+            raise ValidationError("isolated saves cannot read native session logs")
+        if native and not session_log and rollout != locate_rollout(args.session_id).resolve():
+            raise ValidationError("an external rollout cannot be mixed with native learner data")
+    return rollout, native
+
+
+def _retry_args(args) -> dict:
+    """Preserve original locators and options, never echo protected source text."""
+    values = {key: value for key, value in vars(args).items()
+              if key not in {"action", "source_text", "attachment", "image_role"}
+              and value is not None and value != []}
+    if args.source_text is not None and args.source_text_file is None:
+        values.setdefault("source_text_sha256", text_sha256(args.source_text))
+    if args.attachment:
+        values["attachment"] = [f"{role}:{path}" for role, path in args.attachment]
+    if args.image_role:
+        values["image_role"] = [f"{line}:{block}:{role}" for line, block, role in args.image_role]
+    return {key: str(value) if isinstance(value, Path) else value for key, value in values.items()}
+
+
+def _recover_pending_binding(pending: dict) -> None:
+    """An interrupted seal may have reserved its immutable key before losing the reply."""
+    if "segment_key" not in pending or "package_id" in pending:
+        return
+    retry = pending["save_args"]
+    thread_sha = text_sha256("codex-thread:" + retry["session_id"])
+    path = unit_binding_path(Path(retry["state_dir"]), thread_sha, pending["segment_key"])
+    try:
+        binding = load_json(path)
+    except (ValueError, OSError):
+        return
+    if (binding.get("thread_ref_sha256") == thread_sha and binding.get("segment_key") == pending["segment_key"]
+            and binding.get("study_date") == pending["study_date"]
+            and re.fullmatch(r"EN-PKG-[0-9]{8}-[A-F0-9]{16}", str(binding.get("package_id", "")))
+            and re.fullmatch(r"[0-9a-f]{64}", str(binding.get("request_sha256", "")))):
+        pending.update(package_id=binding["package_id"], request_sha256=binding["request_sha256"])
+
+
+def run(args, *, pending: dict | None = None) -> dict:
     started = time.monotonic()
     if not args.session_id:
         raise ValidationError("a real session ID is required")
     args.repo_root = args.repo_root.resolve()
     state = (args.state_dir or args.repo_root / "intake").resolve()
-    if args.action == "save" and (args.source_id or "").startswith("SYN-") and args.repo_root == REPO_ROOT and state == REPO_ROOT / "intake":
-        raise ValidationError("synthetic display material cannot enter native learner Capture")
+    retry = pending.setdefault("save_args", _retry_args(args)) if pending is not None else None
     trace = None
     if args.action == "save":
         if not 1 <= args.budget_ms <= 40000:
@@ -469,12 +554,16 @@ def run(args) -> dict:
         deadline = started + args.budget_ms / 1000
         trace = UnitToolTrace(args.repo_root, state, start_line=args.start_line, end_line=args.end_line,
                               turn_ids=args.turn_id, deadline=deadline, source_unit_id=args.unit_id)
-    rollout = (args.rollout or locate_rollout(args.session_id)).resolve()
-    messages = read_messages(rollout, args.session_id, tool_trace=trace)
+    rollout, native = _capture_rollout(args, state)
+    if retry is not None:
+        retry.update(rollout=str(rollout), state_dir=str(state))
+    messages = read_messages(rollout, args.session_id, tool_trace=trace, native_capture=native)
     users = [m for m in messages if m["role"] == "user"]
     if not users:
         raise ValidationError("the selected session has no real user messages")
     end = args.end_line if args.end_line is not None else users[-1]["metadata"]["rollout_line"]
+    if retry is not None:
+        retry["end_line"] = end
     if not any(m["metadata"]["rollout_line"] == end for m in messages):
         raise ValidationError("end-line must point to a visible message")
     selected = [m for m in messages if (args.start_line is None or m["metadata"]["rollout_line"] >= args.start_line)
@@ -499,19 +588,33 @@ def run(args) -> dict:
     if (not selected or not any(m["role"] == "user" for m in selected)
             or (args.start_line is not None and selected[0]["metadata"]["rollout_line"] != args.start_line)):
         raise ValidationError("unit boundaries do not identify a complete visible conversation")
+    start = selected[0]["metadata"]["rollout_line"]
+    if retry is not None or args.selection_sha256 is not None:
+        selection = object_sha256(selected)
+        if args.selection_sha256 is not None and selection != args.selection_sha256:
+            raise IdempotencyConflict("the selected messages differ from the pending capture")
+        if retry is not None:
+            retry.update(start_line=start, selection_sha256=selection)
     dates = []
     for message in selected:
         stamp = datetime.fromisoformat(str(message["created_at"]).replace("Z", "+00:00"))
         if stamp.tzinfo is None:
             raise ValidationError("rollout timestamps require timezones")
         dates.append(stamp.astimezone(ZoneInfo("Asia/Shanghai")).date().isoformat())
-    start = selected[0]["metadata"]["rollout_line"]
     key = "EN-UNIT-" + object_sha256([args.session_id, start])[:24].upper()
     thread_ref = "codex-thread:" + args.session_id
-    source = _source_for_save(args, state, thread_ref, key, min(dates), trace, start, end, selected)
+    if pending is not None:
+        pending.update(segment_key=key, study_date=min(dates))
+    source, frozen = _source_for_save(args, state, thread_ref, key, min(dates), trace, start, end, selected)
+    if args.source_text_sha256 is not None or (retry is not None and args.source_text_file is not None):
+        digest = text_sha256(source["source_sentence"]) if isinstance(source.get("source_sentence"), str) else None
+        if args.source_text_sha256 is not None and digest != args.source_text_sha256:
+            raise IdempotencyConflict("source text differs from the pending capture")
+        if retry is not None and digest:
+            retry["source_text_sha256"] = digest
     with tempfile.TemporaryDirectory(prefix="english-unit-") as temporary:
         attachments, missing = collect_attachments(selected, args.image_role, Path(temporary),
-            explicit_paths={path.resolve() for _, path in args.attachment})
+            explicit_paths={path.resolve() for _, path in args.attachment}, derived=args.derived_attachment)
         from .article_capture import article_attachments
         from .article_workspace import RUNTIME
         if args.repo_root == REPO_ROOT and state == (REPO_ROOT / "intake"):
@@ -537,6 +640,9 @@ def run(args) -> dict:
                 attachments.append(_attachment_input(path, role))
         if issue := capture_identity_issue(source, attachments):
             raise ValidationError(issue)
+        if not frozen:
+            from .capture_answer_scope import validate_answer_scope
+            validate_answer_scope(source, selected, attachments)
         if not source.get("source_sentence"):
             missing.append("source.source_sentence")
         if source.get("source_read"):
@@ -546,6 +652,8 @@ def run(args) -> dict:
         request = {"capture_mode": "independent_unit", "idempotency_key": key, "segment_key": key,
                    "thread_ref": thread_ref, "study_date": min(dates),
                    "source": source, "conversation": selected, "attachments": attachments, "missing_fields": missing}
+        if pending is not None and missing:
+            pending["missing_fields"] = missing
         try:
             package, receipt = create_conversation_package(state, request, deadline=deadline)
         except IdempotencyConflict:
@@ -555,6 +663,10 @@ def run(args) -> dict:
             # request. The existing independent-unit binding still checks all bytes.
             request["source"] = {**source, "review_route": "web"}
             package, receipt = create_conversation_package(state, request, deadline=deadline)
+        if pending is not None:
+            pending.update({field: receipt[field] for field in (
+                "package_id", "package_path", "package_sha256", "request_sha256", "missing_fields")})
+            pending["package_sealed"] = True
         transport = {}
         if args.review_route == "web":
             transport["zip_path"] = segment_zip(args.repo_root, state, receipt["package_id"])["zip_path"]
@@ -567,10 +679,16 @@ def run(args) -> dict:
 
 
 def main(argv=None) -> int:
+    args = parser().parse_args(argv)
+    pending = {}
     try:
-        result = run(parser().parse_args(argv))
+        result = run(args, pending=pending if args.action == "save" else None)
     except (PipelineError, ValueError, OSError) as exc:
-        print(json.dumps({"status": "capture_pending", "message": str(exc), "formal_write_count": 0}, ensure_ascii=False))
+        _recover_pending_binding(pending)
+        if getattr(exc, "package_id", None):
+            pending.setdefault("package_id", exc.package_id)
+        print(json.dumps({"status": "capture_pending", "message": str(exc), "formal_write_count": 0,
+                          "background_processing": "none", **pending}, ensure_ascii=False))
         return 2
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0
