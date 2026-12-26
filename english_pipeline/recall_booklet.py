@@ -25,8 +25,8 @@ DIRECTION = re.compile(
 PROMPT_KEYS = {"question": "written_key", "term_quiz": "term_key", "sentence_quiz": "diagrams"}
 BLOCK_TYPES = set(PROMPT_KEYS) | set(PROMPT_KEYS.values()) | {"tree", "chart", "figure", "table", "label", "note"}
 ANSWER_LABEL = re.compile(
-    r"(?i)(?:^|[\s，。；,;])(?:Q[0-9]+\s*[:：=]|(?:the\s+)?(?:correct\s+)?answer\s*(?:is|[:：=])"
-    r"|(?:正确|标准)?答案\s*(?:是|为|[:：=]))\s*(?:选项\s*)?[A-DＡ-Ｄ](?![A-Za-z])"
+    r"(?i)(?:^|[\s，。；,;：:])(?:Q[0-9]+\s*[:：=]|(?:the\s+)?(?:correct\s+)?answer\s*(?:is|[:：=])"
+    r"|(?:正确|标准)?答案\s*(?:是|为|[:：=]))\s*(?:选项\s*)?[A-DＡ-Ｄ](?![A-Za-z0-9Ａ-Ｚａ-ｚ０-９_]|\s*(?:[?？]|吗|么|还是))"
 )
 
 
@@ -157,24 +157,44 @@ def _check_pairs(prompts, keys, spec):
         raise ValueError("手写题没有对应的正式单元")
 
 
+def _check_visible_answers(front, answers):
+    """Check complete keys in their own prompts and in shared pre-answer text."""
+    common = front.get(None, set())
+    visible = set().union(*front.values())
+    visible.update(ident.casefold().replace("-", " ").replace("_", " ") for ident in answers)
+    for ident, raw in answers.items():
+        answer = " ".join(raw.split()).casefold()
+        own = front.get(ident, set())
+        if answer in own:
+            raise ValueError("手写区不能预先给出答案")
+        # A single shared word, number or option label may be a legitimate hint.
+        # For longer keys, allow surrounding punctuation but not a partial word.
+        if len(WORDS.findall(answer)) < 2:
+            continue
+        phrase = re.escape(answer.rstrip(".?!。！？"))
+        pattern = re.compile(r"(?<![a-z0-9_-])(?<![a-z0-9]['’])" + phrase + r"(?![a-z0-9_-]|['’][a-z0-9])")
+        if answer in visible or any(pattern.search(text) for text in own | common):
+            raise ValueError("手写区不能预先给出答案")
+
+
 def validate_spec(spec):
     """Check visible content only. Source evidence and publication permissions belong to the caller."""
     if not isinstance(spec, dict) or not isinstance(spec.get("pages"), list):
         raise ValueError("缺少纸页")
-    body, diagrams, front, answers = [], set(), set(), set()
+    body, diagrams, front, answers = [], set(), {}, {}
     prompts, keys = {}, {}
 
-    def collect(value, *, before_answers=False, instruction=False):
+    def collect(value, *, before_answers=False, instruction=False, prompt=None):
         if isinstance(value, str):
             text = " ".join(value.split())
             body.append((text, instruction))
             if before_answers:
                 if ANSWER_LABEL.search(text):
                     raise ValueError("手写区不能预先给出答案")
-                front.add(text.casefold())
+                front.setdefault(prompt, set()).add(text.casefold())
         elif isinstance(value, (list, dict)):
             for item in value if isinstance(value, list) else value.values():
-                collect(item, before_answers=before_answers, instruction=instruction)
+                collect(item, before_answers=before_answers, instruction=instruction, prompt=prompt)
 
     def lookup(group, ident):
         records = spec.get(group)
@@ -188,7 +208,11 @@ def validate_spec(spec):
         if not isinstance(page, dict) or not isinstance(page.get("blocks"), list):
             raise ValueError("纸页缺少内容")
         blocks = page["blocks"]
-        exercise_page = any(isinstance(b, dict) and b.get("type") in tuple(PROMPT_KEYS) for b in blocks)
+        # A cover can have no questions. The first answer page may start
+        # with a heading or a note before its first numbered key.
+        kinds = [b.get("type") for b in blocks if isinstance(b, dict)]
+        exercise_page = not keys and (any(k in tuple(PROMPT_KEYS) for k in kinds)
+                                      or not any(k in PROMPT_KEYS.values() for k in kinds))
         for field in ("part", "title", "note"):
             collect(page.get(field), before_answers=exercise_page, instruction=True)
         for block in blocks:
@@ -199,12 +223,10 @@ def validate_spec(spec):
                 raise ValueError("全部手写题须排在答案之前")
             if kind in ("note", "label", "question", "written_key"):
                 required(block.get("text"), "题目或详解")
-                collect(block["text"], before_answers=kind != "written_key" and not keys,
-                        instruction=kind in ("question", "note", "label"))
-            if kind == "question":
-                collect(block.get("guide"), before_answers=True, instruction=True)
+                if kind != "question":
+                    collect(block["text"], before_answers=exercise_page and kind != "written_key",
+                            instruction=kind in ("note", "label"))
             if kind == "written_key":
-                answers.add(" ".join(block["text"].split()).casefold())
                 for field in ("usage", "variants", "difference"):
                     if field in block:
                         values = block[field] if isinstance(block[field], list) else [block[field]]
@@ -215,10 +237,10 @@ def validate_spec(spec):
             if kind == "chart":
                 chart_details(block)
                 for field in ("title", "unit", "basis", "denominator", "constraints", "data", "labels"):
-                    collect(block.get(field), before_answers=not keys, instruction=field == "constraints")
+                    collect(block.get(field), before_answers=exercise_page, instruction=field == "constraints")
             if kind in ("tree", "table"):
                 for field in (("root", "branches") if kind == "tree" else ("rows",)):
-                    collect(block.get(field), before_answers=not keys)
+                    collect(block.get(field), before_answers=exercise_page)
             if kind not in PROMPT_KEYS and kind not in PROMPT_KEYS.values():
                 continue
             ids = [block.get("id")] if kind in ("question", "written_key") else block.get("ids")
@@ -239,17 +261,24 @@ def validate_spec(spec):
                 if kind in ("question", "sentence_quiz"):
                     if kind == "sentence_quiz":
                         sentence = lookup("sentences", ident)
-                        collect(sentence.get("cue"), before_answers=True, instruction=True)
+                        collect(sentence.get("zh"), before_answers=True, prompt=ident)
+                        collect(sentence.get("cue"), before_answers=True, instruction=True, prompt=ident)
                         count = sentence.get("lines", 2)
                     else:
+                        collect(block["text"], before_answers=True, instruction=True, prompt=ident)
+                        collect(block.get("guide"), before_answers=True, instruction=True, prompt=ident)
                         count = block.get("lines")
                     if type(count) is not int or count < 1:
                         raise ValueError("每道手写题至少保留一行")
+                elif kind == "written_key":
+                    answers[ident] = block["text"]
                 elif kind == "diagrams":
                     sentence = lookup("sentences", ident)
                     glossary = spec.get("glossary")
                     full = sentence_text(ident, sentence, glossary)
                     diagrams.add(" ".join(full.split()))
+                    if ident in prompts:
+                        answers[ident] = full
                     for field in ("name", "why", "relation", "focus", "zh"):
                         collect(sentence.get(field))
                     for row in sentence["rows"]:
@@ -261,13 +290,12 @@ def validate_spec(spec):
                 elif kind in ("term_quiz", "term_key"):
                     term = lookup("terms", ident)
                     for field in (("zh", "en", "help") if kind == "term_key" else ("zh",)):
-                        collect(required(term.get(field), ident + " " + field), before_answers=kind == "term_quiz")
+                        collect(required(term.get(field), ident + " " + field), before_answers=kind == "term_quiz",
+                                prompt=ident)
+                    if kind == "term_key":
+                        answers[ident] = term["en"]
     _check_pairs(prompts, keys, spec)
-    # Check exact, whole answer phrases only. A word shared with a prompt,
-    # subject heading or another exercise is not evidence of an exposed key.
-    phrases = {answer for answer in answers if len(WORDS.findall(answer)) > 1}
-    if front & phrases or any(ident.casefold().replace("-", " ").replace("_", " ") in phrases for ident in prompts):
-        raise ValueError("手写区不能预先给出答案")
+    _check_visible_answers(front, answers)
     for text, instruction in body:
         for full in diagrams:
             text = text.replace(full, " ")
