@@ -501,8 +501,15 @@ class WritingSessionTests(unittest.TestCase):
         lesson=json.loads(subprocess.check_output([sys.executable,"-c",program,str(self.repo)],env=another_env,text=True))
         self.assertEqual(lesson["capture_scope"]["status"],"after_class_import")
         self.assertFalse((self.state/"writing-sessions"/object_sha256("codex:"+new_id)/"session.json").exists())
-        self.assertEqual(lesson["lesson_context"]["writing_points"],result["writing_points"])
-        self.assertEqual(lesson["lesson_context"]["shared_points"],result["shared_points"])
+        # The independent memory reader still sees the records. A legacy essay
+        # calendar without an explicit start rule must expose only the question.
+        self.assertTrue(result["writing_points"])
+        self.assertTrue(result["shared_points"])
+        self.assertEqual(lesson["current_prompt"]["question_id"], "QA-EXAM-TASK")
+        self.assertEqual(lesson["lesson_context"]["status"], "current_prompt_only")
+        self.assertEqual(lesson["lesson_context"]["phase"], "open_assessment")
+        self.assertEqual(lesson["lesson_context"]["writing_points"], [])
+        self.assertEqual(lesson["lesson_context"]["shared_points"], [])
         self.assertIn("decision",(self.repo/"bank/master_bank.csv").read_text())
         self.assertIn("Isolated, reviewed reader action.",(self.repo/DAYS/"2026-11-20.md").read_text())
         self.assertIn("提示",result["writing_points"][0]["observation"]);self.assertNotIn("by Friday",json.dumps(result))
