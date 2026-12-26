@@ -1,7 +1,7 @@
 """Build the portable review references from the same contracts used locally.
 
-Only the public machine schemas, the portable builder and explicit per-project
-overrides are inputs. A data-only repository may still use advice-only bundles.
+Generate references from the public schemas and builder. A separate data-only
+repository may provide its older template pair or use advice-only bundles.
 """
 from __future__ import annotations
 
@@ -30,6 +30,7 @@ _OVERRIDES = {
     "WEB_INSTRUCTIONS.txt": "web-projects/english/PROJECT_INSTRUCTIONS.txt",
     ENHANCEMENT: "web-projects/english/ENHANCEMENT_DELIVERABLES.md",
 }
+_LEGACY = {member: "schema/web-transport/" + Path(path).name for member, path in _OVERRIDES.items()}
 
 
 def _reference(**contract: object) -> bytes:
@@ -117,13 +118,16 @@ def transport_files(repo: Path) -> dict[str, bytes]:
     """Read one coherent input set. Never silently downgrade a partial install."""
     files = {}
     bundle_schema = repo / "schema/english_pipeline/web-bundle-v1.schema.json"
-    if bundle_schema.is_file() or any((repo / path).is_file() for path in _INPUTS.values()):
-        for member, path in _INPUTS.items():
+    modern = bundle_schema.exists() or any((repo / path).exists() for path in _INPUTS.values())
+    inputs = _INPUTS if modern else _LEGACY
+    if modern or any((repo / path).exists() for path in _LEGACY.values()):
+        for member, path in inputs.items():
             source = repo / path
             if not source.is_file() or not (data := source.read_bytes()).strip():
                 raise ValidationError(f"missing web transport asset: {path}")
             files[member] = data
-        files.update(_references(files))
+        if modern:
+            files.update(_references(files))
     for member, path in _OVERRIDES.items():
         if (repo / path).is_file():
             files[member] = (repo / path).read_bytes()

@@ -1885,6 +1885,30 @@ def _support_refresh_status(day_results: list[dict[str, Any]]) -> str:
     return "PASS"
 
 
+def _legacy_plan_hint(state: Path, manifest: dict[str, Any]) -> str:
+    """Find a matching historical plan for inspection only. No guess authorizes a retry."""
+    candidates = []
+    for path in (state / "backlog/plans").glob("*/EN-BACKLOG-*.json"):
+        if path.parent.name < manifest["study_date"] or path.is_symlink() or path.parent.is_symlink():
+            continue
+        try:
+            prior = load_backlog_plan(path)
+            if (path.stem != prior["plan_id"] or path.parent.name != prior["cutoff_date"]
+                    or prior.get("local_review_id") != manifest.get("local_review_id")):
+                continue
+            pending = {r["package_id"]: r for r in prior["packages"]
+                       if r["status"] == "pending" and r.get("manifest_sha256")}
+            _check_batch_scope(manifest, pending)
+        except (OSError, ValueError, KeyError, TypeError, ValidationError):
+            continue
+        candidates.append(path)
+        if len(candidates) > 1:
+            break
+    if len(candidates) == 1:
+        return f"inspect matching plan (origin unconfirmed): {candidates[0]}"
+    return f"verify the original plan for {manifest['batch_id']} under {state / 'backlog/plans'}"
+
+
 def execute_backlog_plan(
     state_dir: Path,
     repo_root: Path,
@@ -1996,7 +2020,10 @@ def execute_backlog_plan(
             try:
                 dispositions = load_json(binding[1])["package_dispositions"]
                 completed_ids = {pid for pid, disposition in dispositions.items() if disposition == "completed"}
-                _check_batch_scope(load_json(binding[0]), current_rows, completed_ids=completed_ids)
+                scoped_manifest = load_json(binding[0])
+                if completed_ids - current_rows.keys() and not plan["selection"]["package_ids"]:
+                    raise ValidationError("unproven backlog origin; " + _legacy_plan_hint(state_root, scoped_manifest))
+                _check_batch_scope(scoped_manifest, current_rows, completed_ids=completed_ids)
             except (OSError, ValueError, KeyError, TypeError, ValidationError) as exc:
                 result["errors"].append(f"resume_scope_failed:{type(exc).__name__}:{exc}")
                 continue

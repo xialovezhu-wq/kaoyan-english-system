@@ -1412,6 +1412,16 @@ def validate_evidence_refs(
     refs: Any,
     package_documents: Iterable[dict[str, Any]],
 ) -> list[dict[str, Any]]:
+    """Admit only current evidence for new proposals and learning material."""
+    return _resolve_evidence_refs(refs, package_documents, receipt_only=False)
+
+
+def _resolve_evidence_refs(
+    refs: Any,
+    package_documents: Iterable[dict[str, Any]],
+    *,
+    receipt_only: bool,
+) -> list[dict[str, Any]]:
     if not isinstance(refs, list) or not refs:
         raise ValidationError("typed action requires at least one package evidence_ref")
     frozen = {row["package_id"]: row for row in package_documents}
@@ -1426,6 +1436,13 @@ def validate_evidence_refs(
         for raw_token in fragment[2:].split("/"):
             token = raw_token.replace("~1", "/").replace("~0", "~")
             if isinstance(current, list):
+                if receipt_only and token.isdecimal():
+                    # Older receipts bound the literal pointer, including padded
+                    # or non-ASCII decimal indexes. Normalize only for lookup.
+                    try:
+                        token = str(int(token))
+                    except ValueError as exc:
+                        raise ValidationError(f"{context} invalid historical index") from exc
                 if not re.fullmatch(r"0|[1-9][0-9]*", token):
                     raise ValidationError(f"{context} array pointer token is not an index")
                 if len(token) > len(str(len(current))) or int(token) >= len(current):
@@ -1456,12 +1473,20 @@ def validate_evidence_refs(
         document_name, fragment = pointer.split("#", 1)
         if document_name not in {"conversation.json", "source.json", "manifest.json"}:
             raise ValidationError(f"evidence_ref {index} document is invalid")
-        if document_name == "conversation.json" and not re.fullmatch(r"/messages/[0-9]+", fragment):
+        if (document_name == "conversation.json" and not receipt_only
+                and not re.fullmatch(r"/messages/[0-9]+", fragment)):
             raise ValidationError(f"evidence_ref {index} message pointer must resolve to a complete message")
-        if document_name == "manifest.json" and not re.fullmatch(r"/attachments/[0-9]+", fragment):
+        attachment_pattern = r"/attachments/\d+" if receipt_only else r"/attachments/[0-9]+"
+        if document_name == "manifest.json" and not re.fullmatch(attachment_pattern, fragment):
             raise ValidationError(f"evidence_ref {index} manifest pointer must target one attachment")
         package_root = Path(record["path"])
         package_manifest = validate_conversation_package(package_root)
+        if receipt_only and (
+            package_manifest["package_id"] != record["package_id"]
+            or package_manifest["package_canonical_sha256"] != record["package_sha256"]
+            or file_sha256(package_root / "manifest.json") != record.get("manifest_sha256")
+        ):
+            raise ValidationError(f"evidence_ref {index} frozen package binding drift")
         document = (
             package_manifest
             if document_name == "manifest.json"
@@ -1480,7 +1505,7 @@ def validate_evidence_refs(
                 raise ValidationError(f"evidence_ref {index} message pointer must resolve to a complete message")
             role = node["role"]
             metadata = node.get("metadata", {})
-            if isinstance(metadata, dict) and (
+            if not receipt_only and isinstance(metadata, dict) and (
                 metadata.get("example_only") is True or metadata.get("learning_evidence") is False
             ):
                 raise ValidationError(f"evidence_ref {index} cites a message marked as non-evidence")
@@ -1527,7 +1552,7 @@ def validate_evidence_refs(
                     "resolved_role": resolved_role,
                     "resolved_node_sha256": object_sha256(node),
                 },
-                "value": node,
+                **({} if receipt_only else {"value": node}),
             }
         )
     return validated
@@ -1550,6 +1575,15 @@ def validate_receipt_resolved_evidence(
     *,
     package_root_overrides: dict[str, Path] | None = None,
 ) -> None:
+    # Closeout and recovery callers verify the immutable receipt and journal.
+    # Compare its original bindings without returning old nodes for reuse.
+    committed = (
+        receipt.get("schema_version") == "english_apply_receipt_v1"
+        and receipt.get("mode") == "apply"
+        and receipt.get("status") in {"APPLIED", "PARTIAL", "NO_ACTION"}
+        and receipt.get("batch_id") == manifest.get("batch_id")
+        and bool(receipt.get("receipt_id") and receipt.get("manifest_sha256") and receipt.get("actions_sha256"))
+    )
     package_documents = manifest.get("package_documents", [])
     if not isinstance(package_documents, list):
         raise ValidationError("writer receipt manifest package_documents is invalid")
@@ -1563,8 +1597,8 @@ def validate_receipt_resolved_evidence(
             raise ValidationError(f"writer receipt action result {index} is invalid")
         if result.get("result") not in {"applied", "skipped"}:
             continue
-        recomputed = validate_evidence_refs(
-            result.get("evidence_refs"), effective_package_documents
+        recomputed = _resolve_evidence_refs(
+            result.get("evidence_refs"), effective_package_documents, receipt_only=committed
         )
         recomputed_bindings = [row["binding"] for row in recomputed]
         if result.get("resolved_evidence") != recomputed_bindings:

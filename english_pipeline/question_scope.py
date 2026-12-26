@@ -26,6 +26,12 @@ _NEGATIVE = re.compile(
 _RECORD = re.compile(r"(?:只|仅)(?:需|需要|要|用|帮我)?(?:先)?(?:记录|记下|记一下|保存)")
 _SEPARATE = re.compile(r"(?:请|帮我|只|我想知道)(?!记录|记下|保存).{0,8}(?:翻译|词义|怎么译|意思|讲解|解释)")
 _CHOICE = re.compile(r"(?:我选(?:择)?|答案是|应该选)\s*[A-D](?![A-Za-z])", re.I)
+_NAMED_TAB = r"(?:题干|选项\s*[a-d]|[a-d]\s*(?:选项|项))"
+_DIRECT = re.compile(
+    rf"(?:请|帮我|只)?(?:翻译|解释|讲解)\s*{_NAMED_TAB}"
+    rf"|{_NAMED_TAB}\s*(?:是什么意思|什么意思|我没读懂)", re.I,
+)
+_VETO = re.compile(rf"(?:不要|不用|别|先不|暂不)(?:翻译|解释|讲解|讲)\s*({_NAMED_TAB}|选项)", re.I)
 _CHECK = re.compile(
     r"选对了?吗|对不对|是对的吗|正确吗|(?:选项|项|选\s*[A-D])\s*对吗|"
     r"(?:正确|标准)?答案(?:是什么|是哪个|选什么)|(?:哪个|哪项)(?:是)?对[的吗?]",
@@ -53,21 +59,50 @@ def feedback_withheld(text: str, quote: str) -> bool:
     return bool(_NEGATIVE.search(body) or (_RECORD.search(body) and not _SEPARATE.search(quote)))
 
 
+def _independent_tab(body: str, quote: str) -> str | None:
+    """Recognize only a complete request paired with a choice or veto elsewhere."""
+    clauses = [part.strip() for part in re.split(r"[,;。\n]", body) if part.strip()]
+    if len(clauses) != 2:
+        return None
+    for request, other in (clauses, clauses[::-1]):
+        request = request.removesuffix("?").strip()
+        if not _DIRECT.fullmatch(request) or request not in quote:
+            continue
+        targets = _targets(request, numbered=False)
+        if len(targets) != 1:
+            return None
+        tab, = targets
+        if _CHOICE.fullmatch(other) and other[-1].upper() != tab:
+            return tab
+        veto = _VETO.fullmatch(other)
+        if veto:
+            denied = set("ABCD") if veto[1] == "选项" else _targets(veto[1], numbered=False)
+            if denied and tab not in denied:
+                return tab
+    return None
+
+
 def language_scope(text: str, quote: str, unit: str, tab: str) -> bool:
     if not all(isinstance(s, str) and s.strip() for s in (text, quote, unit, tab)):
         return False
     if tab not in {"STEM", "A", "B", "C", "D"} or not re.fullmatch(r"Q[0-9]+", unit):
         return False
-    if quote not in text or feedback_withheld(text, quote):
+    if quote not in text:
         return False
     body = normalize("NFKC", text)
     if any((a or b) != unit[1:] for a, b in _NUMBER.findall(body)):
         return False
     if _BAD_ID.search(body) or _CHECK.search(_ANSWER_HOLD.sub("", body)):
         return False
-    if _CHOICE.search(body) and not _SEPARATE.search(quote):
+    excerpt = normalize("NFKC", quote)
+    if _VERDICT.fullmatch(excerpt):
         return False
-    if _VERDICT.fullmatch(normalize("NFKC", quote)):
+    independent = _independent_tab(body, excerpt)
+    if independent:
+        return independent == tab
+    if feedback_withheld(text, quote):
+        return False
+    if _CHOICE.search(body) and not _SEPARATE.search(quote):
         return False
 
     # A short quote inherits its entire line, including labels left outside the quote.
