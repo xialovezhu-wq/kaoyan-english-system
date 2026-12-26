@@ -741,6 +741,8 @@
   });
   const layoutObserver = new ResizeObserver(draw);
   layoutObserver.observe(diagram);
+  const inWritingReview = diagram.closest('#review-analysis');
+  if (inWritingReview) diagram.addEventListener('writing-review-layout', draw);
   // The standalone reader owns scrolling. Report the authorized fragment's intrinsic height.
   if (primary && window.parent !== window && location.pathname.startsWith('/english/a/')) {
     window.addEventListener('message', event => {
@@ -762,6 +764,7 @@
   }
   return () => {
     layoutObserver.disconnect();
+    if (inWritingReview) diagram.removeEventListener('writing-review-layout', draw);
     for (const dispose of childMaps.splice(0)) dispose();
   };
 })(document.getElementById('__ROOT_ID__'), JSON.parse(document.getElementById('__ROOT_ID__-data').textContent), true);

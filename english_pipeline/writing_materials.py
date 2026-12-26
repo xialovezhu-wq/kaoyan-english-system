@@ -26,12 +26,83 @@ def edition_path(repo, edition):
     return repo / COURSE / "editions" / (edition + ".json")
 
 def inside(root, relative):
-    path = (root / relative).resolve(strict=True)
+    require(isinstance(relative, (str, Path)) and bool(str(relative).strip()), "missing material locator")
+    path = (root / relative).resolve()
     require(path.is_relative_to(root) and path.is_file(), "missing or escaped material file")
     return path
 
 def lines(path):
     return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+
+
+def _prompt_asset(bundle, entry, names):
+    fields = [name for name in names if name + "_path" in entry]
+    require(len(fields) == 1, "missing or ambiguous prompt artifact")
+    stem = fields[0]
+    path = inside(bundle, entry[stem + "_path"])
+    require(path.is_relative_to(bundle / "prompts") and path.stat().st_size > 0,
+            "prompt artifact must be nonempty and in this bundle's prompts directory")
+    digest = file_sha256(path)
+    require(digest == entry.get(stem + "_sha256"), "prompt artifact hash mismatch")
+    return dict(path=str(path.relative_to(bundle)), sha256=digest)
+
+
+def _check_image(path):
+    with path.open("rb") as stream:
+        header = stream.read(12)
+    require(path.stat().st_size > 24 and (header.startswith((b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff"))
+            or header.startswith(b"RIFF") and header[8:] == b"WEBP"), "invalid prompt image")
+    try:
+        from PIL import Image
+    except ImportError:
+        return  # The public standard-library environment still checks the envelope and content hash.
+    try:
+        with Image.open(path) as image:
+            image.verify()
+    except (OSError, ValueError, SyntaxError, Image.DecompressionBombError) as exc:
+        raise ValidationError("unreadable prompt image") from exc
+
+
+def _prompt_index(bundle, manifest, pages, sources):
+    index = bundle / "indexes/prompts.jsonl"
+    required = {sid for sid, s in sources.items() if s["role"] == "prompt_collection_image_heavy"}
+    count = manifest.get("prompt_count", manifest.get("total_prompts"))
+    if not index.exists() and not required and not count:
+        return {}
+    rows = lines(inside(bundle, "indexes/prompts.jsonl"))
+    require(count is None or type(count) is int and count == len(rows), "prompt count differs from manifest")
+    locators = {(p["source_id"], p["pdf_page"]):p for p in pages}
+    checked, used = {}, set()
+    for entry in rows:
+        ident = entry.get("prompt_id", entry.get("id"))
+        sid, page = entry.get("source_id"), entry.get("pdf_page")
+        require(isinstance(ident, str) and ident.strip() and ident not in checked, "invalid or duplicate prompt ID")
+        require(entry.get("bundle_id", manifest["bundle_id"]) == manifest["bundle_id"]
+                and sid in sources and type(page) is int and (sid, page) in locators
+                and entry.get("source_sha256") == sources[sid]["sha256"], "prompt belongs to another page or edition")
+        locator = locators[sid, page]
+        if "prompt_ids" in locator:
+            require(ident in locator["prompt_ids"], "prompt is not listed for this physical page")
+        image = inside(bundle, locator.get("page_image_path"))
+        digest = locator.get("page_image_sha256")
+        require(entry.get("page_image_path", locator["page_image_path"]) == locator["page_image_path"]
+                and entry.get("page_image_sha256", digest) == digest and image.stat().st_size > 0
+                and file_sha256(image) == digest, "prompt original differs from the indexed physical page")
+        crop = _prompt_asset(bundle, entry, ("crop", "crop_image", "prompt_crop", "prompt_image"))
+        prompt = _prompt_asset(bundle, entry, ("prompt", "prompt_markdown", "prompt_text"))
+        _check_image(image)
+        _check_image(bundle / crop["path"])
+        require(crop["path"] != prompt["path"] and image != bundle / crop["path"]
+                and (prompt["path"],crop["path"]) not in used, "missing or reused prompt crop and text pair")
+        used.add((prompt["path"], crop["path"]))
+        text = (bundle / prompt["path"]).read_text(encoding="utf-8")
+        require(text.strip() and ("prompt_text" not in entry or
+                isinstance(entry["prompt_text"], str) and entry["prompt_text"].strip() and entry["prompt_text"] in text),
+                "blank or mismatched prompt text")
+        checked[ident] = dict(source_id=sid, pdf_page=page, page_image_sha256=digest,
+                              page_image_path=locator["page_image_path"], crop=crop, prompt=prompt)
+    require(required <= {row["source_id"] for row in checked.values()}, "prompt collection is missing from index")
+    return checked
 
 def import_bundle(repo, bundle, verify_only=False):
     bundle = bundle.resolve(strict=True)
@@ -72,30 +143,71 @@ def import_bundle(repo, bundle, verify_only=False):
             "issues": [i for i in issues if i["source_id"] == sid],
         }
     require(len(checked) == manifest["source_count"] and len(pages) == manifest["total_pdf_pages"], "manifest count mismatch")
+    for issue in issues:
+        row = checked.get(issue["source_id"])
+        require(row and issue.get("source_sha256", row["sha256"]) == row["sha256"]
+                and all(type(n) is int and str(n) in row["page_index"]
+                        for n in [*issue["affected_pages"], *issue["evidence_pages"]]),
+                "erratum refers to a different edition or physical page")
+    prompts = _prompt_index(bundle, manifest, pages, checked)
     catalog = dict(schema="english_writing_reference_edition_v1", edition=edition, bundle=str(bundle),
                    source_manifest_sha256=file_sha256(bundle / "source_manifest.json"), sources=checked,
                    missing_materials=manifest["missing_materials"], learner_evidence=False)
+    if prompts:
+        catalog.update(prompts=prompts, prompts_index_sha256=file_sha256(bundle / "indexes/prompts.jsonl"))
+    registered_prompts = bool(prompts)
     with exclusive_lock(target.with_suffix(".lock")):
         if target.exists():
             prior=load_json(target)
+            registered_prompts = bool(prior.get("prompts"))
             for sid,row in checked.items():
                 if sid in prior["sources"]:
                     row["aliases"]=prior["sources"][sid]["aliases"]
-            require(prior == catalog, "edition already registered with different identity or location")
+            # Existing v1 registrations predate prompt fingerprints. Check the supplied edition without
+            # claiming a historical comparison or changing the registered catalog during verification.
+            comparison = catalog if "prompts" in prior else {
+                k:v for k,v in catalog.items() if k not in {"prompts", "prompts_index_sha256"}}
+            require(prior == comparison, "edition already registered with different identity or location")
             status = "verified_existing"
         else:
             require(not verify_only, "edition has not been registered")
             atomic_write_json(target, catalog)
             status = "registered"
-    return dict(status=status, edition=edition, sources=len(checked), pages=len(pages),
+    return dict(status=status, edition=edition, sources=len(checked), pages=len(pages), prompts=len(prompts),
+                prompt_index_registered=registered_prompts,
                 matched_content={k:r["aliases"] for k,r in checked.items() if r["aliases"]},
                 formal_write_count=0)
+
+
+def _page_correction(issue, row, page):
+    changes = issue.get("correction") or issue.get("corrected_text") or issue.get("actual_correction")
+    basis = issue.get("basis") or issue.get("evidence") or issue.get("reason")
+    evidence = issue.get("evidence_pages", [])
+    require(all(type(p) is int and str(p) in row["page_index"] for p in evidence),
+            "erratum refers to an unknown evidence page")
+    return dict(id=issue["id"], pdf_page=page, source_sha256=row["sha256"], correction=changes,
+                basis=basis, evidence_pages=evidence, status="documented" if changes and (basis or evidence) else "incomplete")
 
 def locate(repo, edition, source, page):
     catalog = load_json(edition_path(repo, edition))
     row = catalog["sources"][source]
     require(type(page) is int and str(page) in row["page_index"], "unknown physical page")
-    return dict(edition=edition, source_id=source, sha256=row["sha256"], pdf_page=page,
+    result = dict(edition=edition, source_id=source, sha256=row["sha256"], pdf_page=page,
                 role=row["role"], filename=row["filename"],
                 reference=str(Path(catalog["bundle"]) / row["page_index"][str(page)]),
                 issues=[i["id"] for i in row["issues"] if page in i["affected_pages"] or page in i["evidence_pages"]])
+    affected = [i for i in row["issues"] if page in i["affected_pages"]]
+    if affected:
+        result["corrections"] = [_page_correction(i, row, page) for i in affected]
+    refs = {k:v for k,v in catalog.get("prompts", {}).items() if v["source_id"] == source and v["pdf_page"] == page}
+    if refs:
+        bundle = Path(catalog["bundle"]).resolve()
+        require(file_sha256(inside(bundle, "indexes/prompts.jsonl")) == catalog["prompts_index_sha256"],
+                "the registered prompt index has changed")
+        for ref in refs.values():
+            require(file_sha256(inside(bundle, ref["page_image_path"])) == ref["page_image_sha256"],
+                    "registered physical page image changed")
+            for asset in (ref["crop"], ref["prompt"]):
+                require(file_sha256(inside(bundle, asset["path"])) == asset["sha256"], "registered prompt changed")
+        result["prompt_refs"] = refs
+    return result

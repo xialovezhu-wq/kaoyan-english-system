@@ -5,6 +5,7 @@ from collections import defaultdict
 from datetime import datetime
 from itertools import groupby
 from pathlib import Path
+import json
 import mimetypes
 import os
 import re
@@ -19,9 +20,123 @@ from .web_review import package_root
 from .writing_sources import CLOSE, META, digest_message, valid
 
 SCHEMA = "english-writing-session/2"
-STAGES = {"first_draft","question","feedback","revision","transfer","switch","end","resume","reference","acknowledgment","preference","adoption"}
+STAGES = {"first_draft","question","feedback","revision","transfer","switch","end","resume","reference","acknowledgment","preference","adoption","model","estimate"}
 LEARNER_STAGES = {"first_draft","question","revision","transfer","acknowledgment","preference","adoption"}
 SOURCE = "WRUNIT-"
+
+
+def essay_pair_path(repo, day, tasks):
+    from .writing_practice_evidence import runtime_for
+    dated = sorted((item["part"],item["year"]) for item in tasks)
+    valid([part for part,_ in dated]==["A","B"] and all(type(year) is int for _,year in dated),
+          "整篇任务须分别指定大、小作文卷年")
+    return runtime_for(repo)/"writing/essay-pairs"/(object_sha256([day,dated])+".json")
+
+
+def essay_submissions(repo, day, tasks):
+    """Return checked first-draft references only. Opening a prompt never earns credit."""
+    path = essay_pair_path(repo,day,tasks)
+    if not path.is_file():
+        return {}
+    pair = load_json(path)
+    checked = {}
+    for part,ref in pair["submissions"].items():
+        opened=pair["opened"].get(part)
+        valid(opened and all(opened[k]==ref.get(k) for k in ("question_id","at","prompt_sha256"))
+              and ref.get("complete") is True and ref.get("hint_dependence")=="none"
+              and ref.get("receipt_sha256")==object_sha256([day,part,{k:v for k,v in ref.items() if k!="receipt_sha256"}]),
+              "整篇首稿与题面、稿次或开题日不符")
+        checked[part]=ref
+    return checked
+
+
+def essay_pointer(repo,key):
+    from .writing_practice_evidence import runtime_for
+    from .writing_workspace import folder
+    return folder(runtime_for(repo),key)/"essay-pair.json"
+
+
+def open_essay(repo,key,day,tasks,part,prompt):
+    """Save only a runtime prompt locator, separate from Capture and the formal learning ledger."""
+    from .util import utc_now
+    path=essay_pair_path(repo,day,tasks)
+    reference = {"question_id":prompt["question_id"],"prompt_sha256":object_sha256(
+        {**prompt,**({"image_sha256":file_sha256(Path(prompt["image"]))} if prompt.get("image") else {})})}
+    with exclusive_lock(path.with_suffix(".lock")):
+        pair=load_json(path) if path.is_file() else {"opened":{},"submissions":{}}
+        old=pair["opened"].get(part)
+        valid(not old or all(old.get(k)==v for k,v in reference.items()),"已开整篇题面版本不同")
+        if not old:
+            pair["opened"][part]={**reference,"at":utc_now()}
+            atomic_write_json(path,pair)
+    atomic_write_json(essay_pointer(repo,key),{"day":day,"tasks":tasks})
+
+
+def essay_progress(repo,key,submissions=()):
+    from .writing_sources import read_source
+    from .util import learner_quote_at
+    from .personal_summary import _ACK
+    pointer = essay_pointer(repo,key)
+    if not pointer.is_file():
+        valid(not submissions,"请先在本会话打开对应的整篇题面")
+        return None
+    current=load_json(pointer)
+    if current.get("suspended"):
+        valid(not submissions,"请先回到原整篇题面")
+        return None
+    day,tasks=current["day"],current["tasks"]
+    path=essay_pair_path(repo,day,tasks)
+    if submissions:
+        tr=read_source(None)
+        valid(tr.native and "WRITING-"+object_sha256(tr.native)[:24]==key,"首稿与当前作文会话不符")
+        rows=row_by_id(tr)
+        with exclusive_lock(path.with_suffix(".lock")):
+            pair=load_json(path)
+            for item in submissions:
+                part=item["part"]
+                opened=pair["opened"].get(part)
+                row=rows.get(item.get("message_id"))
+                valid(opened and row and row["role"]=="user" and digest_message(row)==item.get("original_sha256")
+                      and not row["content"].lstrip().startswith(META) and not CLOSE.fullmatch(row["content"])
+                      and item.get("question_id",opened["question_id"])==opened["question_id"]
+                      and datetime.fromisoformat(row["created_at"].replace("Z","+00:00"))>=datetime.fromisoformat(opened["at"].replace("Z","+00:00")),
+                      "首稿需要本题开题后的本人原消息及其版本")
+                valid(item.get("complete") is True and item.get("hint_dependence")=="none"
+                      and item.get("stage","first_draft")=="first_draft","两篇均需完整独立的首稿")
+                quote=item.get("quote",row["content"])
+                offset=item.get("offset",0)
+                attachment=item.get("attachment_sha256")
+                if attachment:
+                    valid(item.get("verification")=="checked_original" and "quote" not in item and "offset" not in item,
+                          "手写首稿须核对本条消息的实际原件")
+                    with TemporaryDirectory(prefix="writing-essay-") as td:
+                        copy={**row,"metadata":dict(row["metadata"]),"attachment_refs":[]}
+                        files,_=attachments_for(tr,[copy],Path(td))
+                        valid(any(file_sha256(Path(f["path"]))==attachment for f in files),"未找到这份手写首稿")
+                    quote=""
+                else:
+                    valid(isinstance(quote,str) and quote.strip() and type(offset) is int and offset>=0
+                          and learner_quote_at(row,"",quote,offset)
+                          and not _ACK.fullmatch(quote.strip().rstrip("。.!！")),"首稿原文或位置不符")
+                ref={**opened,"session":tr.session,"message_id":row["message_id"],"original_sha256":digest_message(row),
+                     "offset":offset,"length":len(quote),"draft_sha256":attachment or text_sha256(quote),
+                     "complete":True,"hint_dependence":"none"}
+                ref["receipt_sha256"]=object_sha256([day,part,ref])
+                prior=pair["submissions"].get(part)
+                valid(not prior or prior==ref,"已有独立首稿，后续改写不能覆盖首稿")
+                for other,old in pair["submissions"].items():
+                    if other!=part:
+                        valid(old["draft_sha256"]!=ref["draft_sha256"] and
+                              (old["original_sha256"]!=ref["original_sha256"] or
+                               old["offset"]+old["length"]<=offset or offset+len(quote)<=old["offset"]),
+                              "不能将同一份原稿同时算作大、小作文")
+                pair["submissions"][part]=ref
+            atomic_write_json(path,pair)
+    submitted=essay_submissions(repo,day,tasks)
+    missing=[p for p in ("B","A") if p not in submitted]
+    return {"status":"awaiting_first_drafts" if missing else "ready_for_feedback",
+            "date":day,"missing_parts":missing,"formal_write_count":0}
+
 
 def directory(state, transcript):
     return state/"writing-sessions"/object_sha256(transcript.key)
@@ -43,7 +158,70 @@ def row_by_id(tr):
 def study_day(m):
     return datetime.fromisoformat(m["created_at"].replace("Z","+00:00")).astimezone(LOCAL_ZONE).date().isoformat()
 
-def durable_unit(tr, first, task, prompt, origin, attachments=(), transfer_from=None):
+def textbook_question(repo, origin, inputs, prompt):
+    """Resolve a textbook reference against the registered course and its original, never its title."""
+    from .writing_materials import COURSE, inside
+    if not isinstance(origin, dict) or not (
+        origin.get("kind") in {"course_question", "textbook_question"}
+        or "course_id" in origin or "module_id" in origin
+    ):
+        return None
+    fields = ("course_id", "module_id", "question_id")
+    valid(all(isinstance(origin.get(k), str) and origin[k].strip() for k in fields),
+          "教材题面须同时定位课程、模块和题号")
+    valid(repo is not None, "教材题目需要当前课程目录")
+    course = (repo / COURSE).resolve(strict=True)
+    catalog = load_json(course / "course.json")
+    modules = catalog.get("modules", [])
+    if isinstance(modules, dict):
+        modules = [{**row, "id": mid} for mid, row in modules.items()]
+    matches = [m for m in modules if isinstance(m,dict) and m.get("module_id",m.get("id")) == origin["module_id"]]
+    valid(catalog.get("course_id",catalog.get("id")) == origin["course_id"] and len(matches) == 1,
+          "教材课程或模块与目录不符")
+    questions = [r for r in json.loads((course / "questions.json").read_text(encoding="utf-8"))
+                 if r.get("question_id", r.get("id")) == origin["question_id"]]
+    valid(len(questions) == 1, "教材题号未唯一定位")
+    question = questions[0]
+    module = matches[0]
+    linked = (question.get("module_id") == origin["module_id"] if "module_id" in question else
+              origin["question_id"] in module.get("question_ids", []))
+    valid(linked and question.get("course_id", origin["course_id"]) == origin["course_id"],
+          "教材题号不属于所选课节")
+    relative = question.get("image") or question.get("source_file")
+    valid(isinstance(relative,str) and bool(relative), "教材题面缺原件")
+    path = inside(course, relative)
+    sha = file_sha256(path)
+    valid(not origin.get("source_file") or Path(origin["source_file"]).resolve() == path, "所引文件不是该教材题面")
+    valid(all(v == sha for v in (origin.get("source_sha256",sha), question.get("image_sha256",sha),
+                                question.get("source_sha256",sha))), "教材题面与原件版本不同")
+    if not any(item["path"] == str(path) for item in inputs):
+        inputs.append({"path":str(path),"sha256":sha})
+    text = question.get("prompt") or question.get("directions") or question.get("text")
+    if not text and path.suffix.lower() == ".txt":
+        text = path.read_text(encoding="utf-8")
+    valid(not text or text == prompt, "教材题面与该题原文不符")
+    valid(question.get("answer_exposure","answer_free") == "answer_free" and question.get("source_kind","question") == "question",
+          "教材讲评不能作为纯题面来源")
+    return {**{k:origin[k] for k in fields}, "source_file":str(path),"source_sha256":sha,
+            "source_kind":"question", "answer_exposure":"answer_free",
+            "verbatim":bool(text and text == prompt)}
+
+
+def pure_question(unit, message):
+    """Only an exact, text-only issue of the registered prompt can be separated from the protected chat."""
+    question = unit.get("question_source")
+    blocks = message["metadata"].get("original_content_blocks", [])
+    return bool(question and question["verbatim"] and message["role"] == "assistant"
+                and set(unit["task"]["origin"]) <= {"course_id","module_id","question_id","kind","source_file","source_sha256"}
+                and message["content"] == unit["task"]["prompt"]
+                and not message.get("original_attachments") and not message.get("attachment_refs")
+                and not message["metadata"].get("host_presentation_context")
+                and all(isinstance(b,dict) and b.get("type") in {"text","output_text"} and set(b)<={"text","type"} for b in blocks)
+                and "".join(b.get("text","") for b in blocks) == message["content"]
+                and len(unit["inputs"]) == 1 and unit["inputs"][0]["sha256"] == question["source_sha256"])
+
+
+def durable_unit(tr, first, task, prompt, origin, attachments=(), transfer_from=None, *, repo=None):
     valid(isinstance(task,str) and re.fullmatch(r"[\w.:-]{1,160}",task) and isinstance(prompt,str) and prompt.strip(),
           "课题身份和已核原题或课程目标需要齐全")
     inputs=[]
@@ -51,12 +229,13 @@ def durable_unit(tr, first, task, prompt, origin, attachments=(), transfer_from=
         p=Path(name).resolve(strict=True)
         valid(p.is_file(),"课件原件缺失")
         inputs.append({"path":str(p),"sha256":file_sha256(p)})
+    question = textbook_question(repo, origin, inputs, prompt)
     identity={"schema":"english_writing_task_v2","task_id":task,"prompt":prompt,"origin":origin,
               "material_hashes":[i["sha256"] for i in inputs]}
     if transfer_from:identity["transfer_from"]=transfer_from
     sha=object_sha256(identity)
     return dict(attempt_id="WR-ATT-"+object_sha256([tr.key,first,sha])[:24],start=first,stop=None,
-                task=identity,sha256=sha,inputs=inputs)
+                task=identity,sha256=sha,inputs=inputs,**({"question_source":question} if question else {}))
 
 def transfer_origin(repo, state, book, previous, task, prompt, start):
     """Resolve an earlier piece of learner work, also when the new lesson is in a different chat."""
@@ -98,7 +277,7 @@ def register_unit(repo,state,tr,*,task,prompt,origin,first=None,stop=None,attach
     with exclusive_lock(folder/"capture.lock"):
         b=read_book(folder,tr)
         parent=transfer_origin(repo,state,b,transfer_from,task,prompt,rows[first]) if transfer_from else None
-        unit=durable_unit(tr,first,task,prompt,origin,attachments,parent["attempt_id"] if parent else None)
+        unit=durable_unit(tr,first,task,prompt,origin,attachments,parent["attempt_id"] if parent else None,repo=repo)
         if parent:
             unit["transfer_evidence"]=parent
         prior=next((u for u in b["units"] if u["start"]==first),None)
@@ -163,14 +342,44 @@ def review_source(tr):
                 messages=[{"id":m["message_id"],"role":m["role"],"at":m["created_at"],"characters":len(m["content"]),
                            "sha256":digest_message(m)} for m in tr.messages])
 
-def staged(scope,rows,stage,mid):
-    if not stage or not mid:return None
-    valid(stage in STAGES and mid in scope,"观察没有绑定本课的真实消息")
+def staged(scope,rows,stage,mid,*,transcript,marks):
+    details = dict(stage) if isinstance(stage,dict) else {}
+    stage = details.pop("stage",None) if isinstance(stage,dict) else stage
+    valid(isinstance(stage,str) and stage in STAGES and mid in scope,"观察没有绑定本课的真实消息")
     m=rows[mid]
     if stage in LEARNER_STAGES:
         valid(m["role"]=="user" and not m["content"].lstrip().startswith(META) and not CLOSE.fullmatch(m["content"]),"所选消息不是学习者本人的作答")
-    if stage=="feedback":valid(m["role"]=="assistant","讲评需要助手的原消息")
-    return {"stage":stage,"original_sha256":digest_message(m),"role":m["role"]}
+    if stage in {"feedback","model","estimate"}:
+        valid(m["role"]=="assistant","讲评或示范需要助手的原消息")
+    if stage=="estimate":
+        valid(set(details)=={"first_draft_id","score_quote","basis_quote"} and
+              all(isinstance(value,str) and value.strip() for value in details.values()),"教学估分需对应首稿、分数原话和依据")
+        first = details["first_draft_id"]
+        mark = marks.get(first)
+        valid(scope.get(first)==scope[mid] and (mark.get("stage") if isinstance(mark,dict) else mark)=="first_draft"
+              and rows[first]["role"]=="user" and list(rows).index(first)<list(rows).index(mid),
+              "估分须指向本课此前已核的首稿")
+        valid(details["score_quote"]!=details["basis_quote"] and
+              all(details[k] in m["content"] for k in ("score_quote","basis_quote")),"估分或依据不在本条讲评中")
+        details["first_draft_sha256"] = digest_message(rows[first])
+    elif stage in {"first_draft","revision","transfer"}:
+        valid(details.get("hint_dependence","not_observed") in {"none","hint","explanation","not_observed"},
+              "提示状态须按本次作答核实")
+        if set(details)-{"hint_dependence"}:
+            valid(set(details)-{"hint_dependence"}=={"transcription","uncertainties","attachment_sha256"},
+                  "转录须附原件摘要、全文及疑字")
+            text=details["transcription"]
+            valid(isinstance(text,str) and text.strip() and isinstance(details["uncertainties"],list)
+                  and all(isinstance(q,str) and q.strip() and q in text for q in details["uncertainties"]),
+                  "疑字需标在对应转录中")
+            with TemporaryDirectory(prefix="writing-original-") as td:
+                row={**m,"metadata":dict(m["metadata"]),"attachment_refs":[]}
+                files,_=attachments_for(transcript,[row],Path(td))
+                valid(any(file_sha256(Path(f["path"]))==details["attachment_sha256"] for f in files),
+                      "转录未绑定本条作答的原件")
+    else:
+        valid(not details,"观察阶段与补充信息不符")
+    return {"stage":stage,"original_sha256":digest_message(m),"role":m["role"],**details}
 
 def version_history(book):
     history=defaultdict(list)
@@ -323,6 +532,67 @@ def attachments_for(tr,messages,tmp):
         m["attachment_refs"]=refs
     return attachments,gaps
 
+def exercise_source(revision):
+    """Record only the exercise actually offered by this version. Keep the full revision separately."""
+    task = (revision.get("micro") or {}).get("task",{})
+    target = revision.get("reading_target") or (task.get("course_point") or {}).get("reading_target") or {}
+    chart = revision.get("training_chart")
+    if not target and not chart:
+        return None
+    prompt = (revision.get("practice") or {}).get("prompt") or task.get("prompt")
+    valid(isinstance(prompt,str) and prompt.strip(), "已用配图和词条缺少对应练习题面")
+    result = {"task_id":task.get("task_id",revision["lesson_id"]), "prompt":prompt}
+    if chart:
+        valid(all(isinstance(chart.get(k),str) and chart[k] for k in ("id","figure","prototype"))
+              and re.fullmatch("[a-f0-9]{64}",chart["figure"]), "配图缺少本课原图、图式或版本")
+        result["chart"] = {k:chart[k] for k in ("id","prototype","figure","purpose","values_id","source_sha256",
+                                               "source_label","theme") if k in chart}
+    if "theme_items" in target:
+        items = target["theme_items"]
+        valid(isinstance(items,list) and all(isinstance(item,dict) and item.get("id")
+              and type(item.get("pdf_page")) is int and item["pdf_page"]>0
+              and re.fullmatch("[a-f0-9]{64}",str(item.get("source_sha256",""))) and item.get("span")
+              for item in items), "练习词条缺少实际片段、原页或出处")
+        result["theme_items"]=items
+    if "prediction_id" in target:
+        valid(isinstance(target["prediction_id"],str) and target["prediction_id"].strip(),"预测角度缺少原编号")
+        result["prediction_id"]=target["prediction_id"]
+    links = []
+    for item in (target,*target.get("additional_targets",[])):
+        fields=("key","episode_id","source_id","unit_id")
+        if any(k in item for k in fields):
+            valid(all(isinstance(item.get(k),str) and item[k].strip() for k in fields),"阅读迁移缺少原篇、句号或观察")
+            links.append({k:item[k] for k in (*fields,"study_date","form","sense","cue_zh") if k in item})
+    if links:result["reading_links"]=links
+    return result
+
+
+def review_inventory(scope, rows, book):
+    """Separate unclassified or unreported evidence from missing original bytes."""
+    result = {}
+    for mid,unit in scope.items():
+        entry=result.setdefault(unit["attempt_id"],{"first_drafts":[],"revisions":[],"models":[],
+            "estimated_drafts":[],"unknown_help":[],"unclassified":[],"handwriting_unchecked":[]})
+        record=book["annotations"].get(mid)
+        if not record or record["original_sha256"]!=digest_message(rows[mid]):
+            entry["unclassified"].append(mid)
+            continue
+        stage=record["stage"]
+        if stage in {"first_draft","revision","transfer"}:
+            entry["revisions" if stage=="revision" else "first_drafts"].append(mid)
+            if record.get("hint_dependence","not_observed")=="not_observed":
+                entry["unknown_help"].append(mid)
+            if rows[mid].get("original_attachments") and "transcription" not in record:
+                entry["handwriting_unchecked"].append(mid)
+        elif stage=="model":
+            entry["models"].append(mid)
+        elif stage=="estimate":
+            entry["estimated_drafts"].append(record["first_draft_id"])
+    for entry in result.values():
+        entry["no_estimate_recorded"]=[mid for mid in entry["first_drafts"] if mid not in entry["estimated_drafts"]]
+    return result
+
+
 def seal(repo,state,tr,folder,b,intent,rows):
     u=next(u for u in b["units"] if u["attempt_id"]==intent["attempt"])
     ref=("codex-thread:" if tr.host=="codex" else tr.host+"-thread:")+tr.session
@@ -351,14 +621,15 @@ def seal(repo,state,tr,folder,b,intent,rows):
             extras=list(u["inputs"])
             offered=[]
             origin=u["task"]["origin"]
-            if repo.resolve()==REPO_ROOT.resolve() and isinstance(origin,dict) and origin.get("display_attempt_id") and tr.native:
-                from .article_workspace import RUNTIME
+            if isinstance(origin,dict) and origin.get("display_attempt_id") and tr.native:
+                from .writing_practice_evidence import runtime_for
                 from .writing_workspace import folder as display_folder
+                runtime = runtime_for(repo)
                 key="WRITING-"+object_sha256(tr.native)[:24]
                 start=datetime.fromisoformat(original[0]["created_at"].replace("Z","+00:00"))
                 end=datetime.fromisoformat(original[-1]["created_at"].replace("Z","+00:00"))
                 revisions=[]
-                for path in (display_folder(RUNTIME,key)/"revisions").glob("*.json"):
+                for path in (display_folder(runtime,key)/"revisions").glob("*.json"):
                     revision=load_json(path)
                     if revision.get("attempt_id")!=origin["display_attempt_id"] or revision.get("source_version")!=origin.get("lesson_sha256") or not revision.get("issued_at"):continue
                     stamp=datetime.fromisoformat(revision["issued_at"].replace("Z","+00:00"))
@@ -372,17 +643,24 @@ def seal(repo,state,tr,folder,b,intent,rows):
                     first_exposure=min(exposures,key=lambda r:(r[0],r[1]))
                     if first_exposure not in selected:
                         selected.append(first_exposure)
+                for r in earlier:
+                    if (r[3].get("reading_target") or r[3].get("training_chart")) and r not in selected:
+                        selected.append(r)
                 for _,_,path,revision in sorted(selected,key=lambda x:(x[0],x[1])):
+                    valid(revision.get("entity_key")==key and revision.get("lesson_id")==u["task"]["task_id"],
+                          "课堂显示修订不属于该作文任务")
                     extras.append({"path":str(path),"sha256":file_sha256(path)})
                     image=(revision.get("page_release") or {}).get("sha256")
-                    if image:extras.append({"path":str(RUNTIME/"writing-pages"/(image+".webp")),"sha256":image})
+                    if image:extras.append({"path":str(runtime/"writing-pages"/(image+".webp")),"sha256":image})
+                    exercise = exercise_source(revision)
                     figure = (revision.get("training_chart") or {}).get("figure")
                     if figure:
-                        asset = {"path": str(RUNTIME / "figures" / (figure + ".html")), "sha256": figure}
+                        asset = {"path": str(runtime / "figures" / (figure + ".html")), "sha256": figure}
                         if asset not in extras:
                             extras.append(asset)
                     offered.append({"revision":revision["revision"],"issued_at":revision["issued_at"],"stage":revision.get("stage"),
-                                    "page_released":bool(image),"released":revision.get("status")=="active"})
+                                    "page_released":bool(image),"released":revision.get("status")=="active",
+                                    **({"exercise":exercise} if exercise else {})})
 
             if getattr(tr,"export_nodes",None):
                 native=tmp/"original-messages.json"
@@ -398,6 +676,8 @@ def seal(repo,state,tr,folder,b,intent,rows):
             parents=intent["parents"]
             binding=dict(schema=SCHEMA,host=tr.host,session_id=tr.session,attempt_id=u["attempt_id"],task=u["task"],
                          missing_attachments=gaps, display_exposure=offered, observed_stages={mid:b["annotations"][mid] for mid in intent["ids"] if b["annotations"].get(mid,{}).get("original_sha256")==intent["digests"][mid]})
+            if u.get("question_source"):
+                binding["question_source"] = u["question_source"]
             if intent.get("versions"):
                 binding["message_versions"]=intent["versions"]
             if u.get("transfer_evidence"):
@@ -405,6 +685,12 @@ def seal(repo,state,tr,folder,b,intent,rows):
             source=dict(source_id=SOURCE+u["sha256"][:32],source_hash=u["sha256"],unit_id=u["task"]["task_id"],
                         knowledge_point_id=u["task"]["task_id"],source_sentence=u["task"]["prompt"],
                         source_kind="explanation",answer_exposure="protected",review_route="local",writing_session=binding)
+            if (not gaps and not offered and not parents and not intent.get("versions") and not getattr(tr,"export_nodes",None)
+                    and not any(r["stage"] in {"feedback","model","estimate"} for r in binding["observed_stages"].values())
+                    and all(pure_question(u, m) for m in original)):
+                q = u["question_source"]
+                source.update(source_kind="question",answer_exposure="answer_free",
+                              **{k:q[k] for k in ("course_id","module_id","question_id")})
             if parents:
                 source.update(prior_package_ids=parents,prior_package_sha256s={p:history[p] for p in parents})
             last=original[-1]
@@ -419,7 +705,7 @@ def seal(repo,state,tr,folder,b,intent,rows):
     b["intent"]=None;persist(folder,b)
     return entry
 
-def checkpoint(repo,state,tr,*,stage=None,message_id=None,candidates=(),closing=False,repair=False,admin_tail=False,only_day=None):
+def checkpoint(repo,state,tr,*,stage=None,message_id=None,stages=None,candidates=(),closing=False,repair=False,admin_tail=False,only_day=None):
     folder=directory(state,tr);rows=row_by_id(tr)
     with exclusive_lock(folder/"capture.lock"):
         b=read_book(folder,tr);scope=scope_rows(b,tr)
@@ -431,8 +717,13 @@ def checkpoint(repo,state,tr,*,stage=None,message_id=None,candidates=(),closing=
             return {"status":"scope_review_required","source":review_source(tr),"formal_write_count":0}
         if b.get("paused") and not closing:
             return {"status":"automatic_capture_paused","formal_write_count":0}
-        mark=staged(scope,rows,stage,message_id)
-        if mark:
+        marks = dict(stages or {})
+        if stage or message_id:
+            valid(stage and message_id and message_id not in marks, "观察须绑定一条消息和一个阶段")
+            marks[message_id] = stage
+        declared = {**b["annotations"],**marks}
+        for message_id, label in marks.items():
+            mark=staged(scope,rows,label,message_id,transcript=tr,marks=declared)
             prior=b["annotations"].get(message_id)
             if prior and prior["original_sha256"]!=mark["original_sha256"]:
                 b.setdefault("annotation_history",{}).setdefault(message_id,{})[prior["original_sha256"]]=prior
@@ -453,7 +744,10 @@ def checkpoint(repo,state,tr,*,stage=None,message_id=None,candidates=(),closing=
         saved=evidence_index(b)
         # Freeze only uncovered bytes. Each permanent boundary survives a timeout or later appended turns.
         pending=[m for m in tr.messages if m["message_id"] in scope and m["message_id"] not in saved]
-        for (aid,day),group in groupby(pending,key=lambda m:(scope[m["message_id"]]["attempt_id"],study_day(m))):
+        def boundary(m):
+            unit = scope[m["message_id"]]
+            return unit["attempt_id"], study_day(m), pure_question(unit, m)
+        for (aid,day,_),group in groupby(pending,key=boundary):
             group=list(group);ids=[m["message_id"] for m in group]
             prev=[c["package_id"] for c in b["captures"] if c["attempt_id"]==aid]
             if not prev and scope[ids[0]]["task"].get("transfer_from"):
@@ -515,4 +809,5 @@ def checkpoint(repo,state,tr,*,stage=None,message_id=None,candidates=(),closing=
              saved_messages=len(set(saved)&set(scope)),last_message_id=last["message_id"],last_role=last["role"],
              last_assistant_id=next((m["message_id"] for m in reversed(tr.messages) if m["message_id"] in scope and m["role"]=="assistant"),None),
              waiting_for_feedback=waiting,packages=[{"package_id":c["package_id"],"study_date":c["study_date"],"sha256":c["sha256"]} for c in b["captures"] if not only_day or c["study_date"]==only_day],
-             candidate_count=len(b["candidates"]),gaps=gaps,formal_write_count=0)
+             candidate_count=len(b["candidates"]),gaps=gaps,formal_write_count=0,
+             evidence_review=review_inventory(scope,rows,b))

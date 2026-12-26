@@ -1,14 +1,18 @@
 """Short writing inside the existing versioned writing workspace. No formal writes."""
 import os
+import sqlite3
 from contextlib import nullcontext
 from datetime import datetime, timezone
+from types import SimpleNamespace
 from uuid import UUID, uuid4
 
 from . import writing_workspace as workspace
-from .errors import ValidationError
+from .constants import REPO_ROOT
+from .errors import PipelineError, ValidationError
+from .guided_points import assignment_prompt, recalling_parent
 from .reading_writing_tasks import (VERSION, anchor, check, completion, judge, metrics, observation,
                                     source_return, task_contract, SUPPORT)
-from .util import atomic_write_json, exclusive_lock, load_json, object_sha256, text_sha256
+from .util import LOCAL_ZONE, atomic_write_json, exclusive_lock, load_json, object_sha256, text_sha256
 
 
 def now():
@@ -24,32 +28,89 @@ def attempts(root, key):
     return latest
 
 
-def start(repo, root, key, request):
+def _checked_sentence(repo, task, source, foundation):
+    """Re-run the native selector. The tutor still judges the actual sentence in context."""
+    from scripts.select_bbdc_foundation import check_example
+    check(isinstance(foundation, dict) and isinstance(foundation.get("proposal"), dict),
+          "post-reading sentence practice needs its selected example and source references")
+    proposal = foundation["proposal"]
+    review = foundation.get("naturalness_check")
+    example = proposal.get("example")
+    check(isinstance(example, str) and example.strip() and isinstance(review, dict)
+          and review.get("status") == "passed" and review.get("example_sha256") == text_sha256(example)
+          and isinstance(review.get("reason"), str) and review["reason"].strip(),
+          "review naturalness for the exact proposed sentence")
+    args = SimpleNamespace(root=repo, today=datetime.now(LOCAL_ZONE).date().isoformat(),
+                           source_article=task["source_ref"]["source_id"], source_sentence=source["text"],
+                           mode=task["task_genre"] if task["task_genre"] in {"letter", "notice"} else "argumentative",
+                           max_old_words=8, max_patterns=6, max_writing_vocab=8, max_syllabus=8, max_sp=4,
+                           **{k: foundation.get(k, "") for k in ("item", "meaning", "pos", "theme", "user_wording", "user_evidence")})
+    check(all(isinstance(v, str) for v in (args.item, args.meaning, args.pos, args.theme,
+                                          args.user_wording, args.user_evidence)), "invalid selector context")
+    try:
+        checked = check_example(args, proposal)
+    except SystemExit as exc:
+        raise ValidationError("the post-reading selector or its source material is unavailable") from exc
+    check(checked["status"] == "pending_model_review" and not checked["errors"] and
+          checked["formal_sources_unchanged"] and checked["formal_write_count"] == 0,
+          "post-reading sentence is unavailable: " + ", ".join(checked["errors"]))
+    return {**foundation, "selector_status": checked["status"], "evidence_sha256": object_sha256(checked["evidence"])}
+
+
+def continuation_task(prior):
+    """Keep the original guided assignment and rubric when the course feature is disabled."""
+    previous = prior["micro"]["task"]
+    task = {k:v for k,v in previous.items() if k not in
+            {"course_point", "training_chart_request", "base_course_task_sha256"}}
+    task.update(teaching_mode="reading_micro", task_id="WCV2-"+object_sha256(prior["attempt_id"])[:24],
+                task_relation="same_task", previous_attempt=prior["attempt_id"], opportunity="not_applicable",
+                prompt=assignment_prompt(prior))
+    if not task.get("source_ref"):
+        task["task_type"] = "genre"
+    if previous["course_point"].get("reading_target"):
+        task["target_description"] = "Continue the current writing task."
+    task["surfaces"] = {**task["surfaces"],
+                        "prompt": {**task["surfaces"]["prompt"], "text": task["prompt"]},
+                        "adjacent": {**task["surfaces"]["adjacent"], "support": "unknown"}}
+    return task
+
+
+def start(repo, root, key, request, *, reader=False, continuation=None):
     if os.environ.get("KAOYAN_ENGLISH_MICRO_WRITING","on") == "off":
         return {"status":"disabled"}
+    reader = reader or repo.resolve() == REPO_ROOT.resolve()
     spec = request["task"]
     check("course_point" not in spec and spec.get("teaching_mode")!="guided_course_point","use the verified lesson-point entry")
+    if continuation is not None:
+        from .guided_points import enabled, read_scope
+        check(not enabled(root) and continuation == workspace.current(root,key)
+              and continuation["micro"].get("guided") and request.get("expected_revision") == continuation["revision"]
+              and workspace.spec_for(repo,continuation) == continuation["micro"]["task"]
+              and spec == continuation_task(continuation), "only the current frozen guided task can be resumed")
+        read_scope(repo,root,continuation["micro"]["task"])
     ref = spec.get("source_ref")
     if ref:
         if not request.get("reading_completed"):
             return {"status":"reading_in_progress"}
         completion(repo,ref,root)
-        source_return(repo,root,ref)
+        source = source_return(repo,root,ref)
     check(ref or spec["task_type"] == "genre" or spec["mode"] == "open", "reading or writing task context required")
     task = task_contract(spec)
     if ref and task["mode"] == "training":
+        if continuation is None and (task["task_genre"] == "sentence" or "sentence_foundation" in task):
+            task["sentence_foundation"] = _checked_sentence(repo, task, source, task.get("sentence_foundation"))
         claim = root / "writing" / "reading-offers" / (object_sha256([ref["source_id"],ref["completion_id"]])+".json")
         with exclusive_lock(claim.with_suffix(".lock")):
             if claim.exists() and load_json(claim)["key"]!=key:
                 return {"status":"reading_offer_already_used"}
-            result=_start(root,repo,key,request,task,ref)
+            result=_start(root,repo,key,request,task,ref,reader=reader)
             if result["status"] in {"offered","already_offered"}:
                 atomic_write_json(claim,dict(key=key,attempt_id=result["attempt_id"]))
             return result
-    return _start(root,repo,key,request,task,ref)
+    return _start(root,repo,key,request,task,ref,reader=reader)
 
 
-def _start(root,repo,key,request,task,ref):
+def _start(root,repo,key,request,task,ref,*,reader=False):
     directory = workspace.folder(root,key)
     chart_req = task.get("training_chart_request")
     if chart_req is not None:
@@ -107,6 +168,8 @@ def _start(root,repo,key,request,task,ref):
         sha=object_sha256(task)
         micro=dict(task=task,request_hash=sha,relation=relation,opened_at=stamp,events=[],drafts=[],reviews=[],feedback=None,
                    skipped=False,switched=False,unsubmitted="",corrections=[])
+        if reader:
+            micro["surface_proof_required"] = True
         if request.get("guided_practice_id"):
             from .guided_points import initial
             prior_guide=(old.get("micro",{}).get("guided") if old else None)
@@ -118,7 +181,8 @@ def _start(root,repo,key,request,task,ref):
         chart_fields={}
         if chart_req is not None:
             from .writing_charts import prepare
-            chart_fields["training_chart"]=prepare(repo,root,key,chart_req,(old or {}).get("training_chart"))
+            chart_fields["training_chart"]=prepare(repo,root,key,chart_req,(old or {}).get("training_chart"),
+                                                  reading_target=task["course_point"]["reading_target"])
         spec_path=workspace.lesson_file(repo,sha)
         if spec_path.exists():
             check(load_json(spec_path)==task,"immutable task collision")
@@ -138,6 +202,54 @@ def help_level(events):
 
 def current_draft(micro):
     return micro["drafts"][-1] if micro["drafts"] else None
+
+
+def hint_limit(m):
+    # An ordinary attempt freezes one target. Editing the draft never resets that target.
+    return sum(e["kind"] == "feedback" and not e.get("requested_by") for e in m["events"]) >= 2
+
+
+def pending_feedback(m):
+    """Match the fields actually rendered by drawPractice, not all saved tutor events."""
+    draft = current_draft(m)
+    current = (m["feedback"] or {}).get("id")
+    review = next((r["id"] for r in reversed(m["reviews"]) if draft and r["draft_id"] == draft["id"]), None)
+    return [e for e in m["events"] if e.get("visible_text") and not e.get("seen_at") and
+            (e["id"] in (current, review) or e["kind"] == "help" or
+             e["kind"] in ("example", "rewrite") and current and e.get("feedback_id") == current)]
+
+
+def _observed_scope(directory, state):
+    """A live reader needs an observed prompt, blank or matched mirror, and adjacent native chat."""
+    from .writing_sources import read_source, digest_message
+    task = state["micro"]["task"]
+    if task.get("observed_scope_complete") is not True:
+        return None
+    if not state["micro"].get("surface_proof_required"):
+        # Legacy standalone tasks did not have a live dual-reader or a display receipt.
+        return {"scope": "standalone"}
+    try:
+        shown = load_json(directory / "observations" / (state["attempt_id"] + ".json"))
+        session = shown["session"]
+        if ("WRITING-" + object_sha256(session)[:24] != state["entity_key"]
+                or shown["metadata"] != workspace.metadata(state) or str(UUID(session)) != session):
+            return None
+        transcript = read_source(session)
+        if transcript.native != session or transcript.gaps or transcript.live_tail or not transcript.messages:
+            return None
+        opened = datetime.fromisoformat(state["micro"]["opened_at"])
+        adjacent = [r for r in transcript.messages if r["role"] == "assistant"
+                    and datetime.fromisoformat(r["created_at"].replace("Z","+00:00")) >= opened]
+        if any(r.get("original_attachments") or r.get("attachment_refs") for r in adjacent):
+            return None
+        observed = {"prompt": shown["prompt"], "sidebar": shown["sidebar"],
+                    "adjacent": "\n".join(r["content"] for r in adjacent)}
+        if any(text != task["surfaces"][channel]["text"] for channel, text in observed.items()):
+            return None
+        return dict(scope="reader", metadata=shown["metadata"], surfaces_sha256=object_sha256(observed),
+                    adjacent=[digest_message(r) for r in adjacent])
+    except (KeyError, TypeError, ValueError, OSError, sqlite3.Error, PipelineError):
+        return None
 
 
 def operate(repo, root, key, posted, *, coach=False, native=None):
@@ -183,18 +295,31 @@ def operate(repo, root, key, posted, *, coach=False, native=None):
         elif coach:
             check(op in {"feedback","assess","correct_opportunity","exposure"}, "unknown tutor action")
         else:
-            check(op in {"save_draft","submit","help","example","rewrite","accept","decline","skip","locate","select_draft"}, "unknown learner action")
-        if op in {"submit","save_draft","help"}:
+            check(op in {"save_draft","submit","help","example","rewrite","accept","decline","skip","locate","select_draft",
+                         "feedback_seen","pause","resume","explain","request_example"}, "unknown learner action")
+        check(not m.get("paused") or op == "resume", "resume the paused writing task first")
+        if op in {"submit","save_draft","help","pause","explain","request_example"}:
             text=posted.get("text","")
             check(isinstance(text,str) and len(text)<=20000, "writing text too long")
         if op=="point_turn":
             points.resolve_turn(m,state,posted,event)
         elif op=="point_decision":
             points.decide(m,state,posted,event)
+        elif op=="feedback_seen" and not guided:
+            ids = posted["feedback_ids"]
+            pending = {e["id"]: e for e in pending_feedback(m)}
+            check(isinstance(ids, list) and ids and all(isinstance(i, str) and i in pending for i in ids)
+                  and len(set(ids)) == len(ids), "feedback is not in the current projection")
+            for ident in ids:
+                pending[ident]["seen_at"] = stamp
+            event["feedback_ids"] = ids
         elif op=="feedback_seen":
             points.confirm_feedback(m,posted["feedback_id"],event,posted.get("_message_id"))
         elif op=="question_seen":
-            points.mark_sent(guided,posted,event)
+            if state.get("training_chart"):
+                from .writing_practice_cli import verify_training_chart
+                verify_training_chart(root, state, workspace.projection(repo, root, key))
+            points.mark_sent(guided,posted,event,displayed_text=points.displayed_question(state)["text"])
             points.confirm_feedback(m,posted.get("feedback_id"),event,posted.get("_message_id"))
         elif op=="point_control":
             if not coach and posted["control"]=="explain":
@@ -225,12 +350,39 @@ def operate(repo, root, key, posted, *, coach=False, native=None):
             m["focus_anchor"]=fb["anchor"] if op=="locate" else None
         elif op=="save_draft":
             m["unsubmitted"]=text
+        elif op in ("pause", "resume", "explain", "request_example"):
+            if op == "resume":
+                check(m.get("paused"), "writing task is not paused")
+                m["paused"] = False
+            else:
+                m["unsubmitted"] = text
+                if op == "pause":
+                    m["paused"] = True
+                else:
+                    check(draft and not m.get("help_request"), "one learner request per current draft")
+                    m["help_request"] = dict(kind=op, id=eid, draft_id=draft["id"])
+            event["submitted_text"] = {"pause":"暂停", "resume":"继续", "explain":"直接讲解",
+                                       "request_example":"看一个例子"}[op]
         elif op=="skip":
             check(not draft,"an existing submission cannot be counted as skipped")
             m["skipped"]=True
         elif op=="feedback":
             check(draft and posted["target_skill_id"]==task["target_skill_id"] and posted["direction"].strip(),
                   "feedback needs one current target and a submitted draft")
+            requested = m.get("help_request")
+            check(requested or not hint_limit(m),
+                  "two unsolicited hints already offered for this target; wait for pause, explanation or example")
+            if requested:
+                check(requested["draft_id"] == draft["id"] and
+                      (requested["kind"] != "request_example" or posted.get("example")),
+                      "the learner requested an example for the current draft")
+                event["requested_by"] = m.pop("help_request")["id"]
+            if posted.get("example") and task.get("source_ref") and task["task_genre"] not in ("chart", "argument"):
+                foundation = posted.get("sentence_foundation", task.get("sentence_foundation"))
+                source = source_return(repo, root, task["source_ref"])
+                checked = _checked_sentence(repo, task, source, foundation)
+                check(checked["proposal"]["example"] == posted["example"], "example differs from the checked sentence")
+                event["sentence_foundation"] = checked
             m["selected_draft"]=draft["id"]
             m["focus_anchor"]=anchor(draft,posted["anchor"])
             m["feedback"]={"id":eid,"anchor":anchor(draft,posted["anchor"]),"direction":posted["direction"],
@@ -272,14 +424,20 @@ def operate(repo, root, key, posted, *, coach=False, native=None):
             normalized=lambda v:" ".join(v.casefold().split())
             copied=any(e.get("visible_text") and e.get("support") in {"example","ai_rewrite"}
                        and normalized(e.get("example_text") or e["visible_text"]) in normalized(text) for e in m["events"])
-            known=task.get("observed_scope_complete") is True
+            proof = _observed_scope(directory, state) if support == "none" and not draft else None
+            known = bool(proof) if not draft else draft["conditions"]["answer_support"] == "none"
             conditions=dict(task_cue=task["task_cue"],answer_support=support if known or support!="none" else "unknown",
                             task_relation=m["relation"],production_origin="ai_or_mixed" if op=="accept" or copied else
                             "human_revision" if draft else "human_initial")
             doc=dict(id=eid,parent=base,text=text,sha256=text_sha256(text),at=stamp,conditions=conditions,
                      feedback_id=fb["id"] if fb else None,help_ids=[e["id"] for e in m["events"] if e.get("support")])
+            if m.get("surface_proof_required"):
+                doc["observed_scope_complete"] = bool(proof and proof["scope"] == "reader")
+                if doc["observed_scope_complete"]:
+                    doc["scope_observation"] = proof
             if guided:points.recorded_submission(m,doc,posted)
             m["drafts"].append(doc);m["unsubmitted"]=""
+            m.pop("help_request", None)
             if fb and op=="submit" and fb["decision"]=="pending":
                 fb["decision"]="self_revised"
         elif op=="decline":
@@ -351,7 +509,7 @@ def report(root,key):
 def projection(repo, root, state, meta):
     m=state["micro"];task=m["task"];fb=m["feedback"];draft=current_draft(m)
     # Choose fields before serialization. Hidden teacher material never reaches DOM, ARIA or network payloads.
-    public={"phase":"skipped" if m["skipped"] else "writing","prompt":task["prompt"],"drafts":[
+    public={"phase":"skipped" if m["skipped"] else "writing","prompt":assignment_prompt(state),"drafts":[
         {k:d[k] for k in ("id","parent","text","sha256")} for d in m["drafts"]],"feedback":None,
         "unsubmitted":m["unsubmitted"],"selected_draft":m.get("selected_draft"),"exposed":[],"reviews":[]}
     if m.get("guided"):
@@ -364,8 +522,16 @@ def projection(repo, root, state, meta):
         from .guided_points import enabled
         public["guided"]["enabled"]=enabled(root)
         public["prompt"]=view["question"]["text"] if view["status"]=="needs_practice" else ""
-    if (task["mode"]=="training" or m["switched"] or draft) and not (
-            task.get("course_point",{}).get("reading_target") and not draft):
+    else:
+        request = (m.get("help_request") or {}).get("kind")
+        public.update(paused=bool(m.get("paused")), hint_limit=hint_limit(m) and not request and not m.get("paused"),
+                      explanation_requested=request == "explain", example_requested=request == "request_example",
+                      pending_feedback_ids=[] if m.get("paused") else [e["id"] for e in pending_feedback(m)])
+    if recalling_parent(m):
+        public.update(drafts=[], selected_draft=None)
+    elif (task["mode"]=="training" or m["switched"] or draft) and not (
+            (task.get("course_point",{}).get("reading_target") or
+             (state.get("training_chart") or {}).get("purpose") in workspace.CHART_TASKS) and not draft):
         public["goal"]=task["target_description"]
         if task.get("source_ref"):
             try:
@@ -377,10 +543,10 @@ def projection(repo, root, state, meta):
         public["feedback"].update(has_example=bool(fb["example"]),has_rewrite=bool(fb["rewrite"]))
     for e in m["events"]:
         if e.get("visible_text") and (e["kind"]=="help" or fb and e.get("feedback_id")==fb["id"]):
-            public["exposed"].append(dict(kind=e["kind"],text=e["visible_text"]))
-    if draft:
+            public["exposed"].append(dict(id=e["id"],kind=e["kind"],text=e["visible_text"]))
+    if draft and not recalling_parent(m):
         for r in m["reviews"]:
-            public["reviews"].append(dict(draft_id=r["draft_id"],result=r["target_result"],
+            public["reviews"].append(dict(id=r["id"],draft_id=r["draft_id"],result=r["target_result"],
                 findings=[x["reason"] for x in r["criteria"].values()],language=[x["reason"] for x in r["language_findings"]]))
     return {**meta,"schema":VERSION,"stage":"micro","stage_label":"短写","session_id":state["entity_key"],
             "lesson_id":state["attempt_id"],"course":"考研英语一","section":"短写","goal":"","cards":[],"micro":public}

@@ -7,6 +7,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from .article_workspace import metadata
+from . import writing_card_evidence as evidence
 from .util import atomic_write_bytes, atomic_write_json, exclusive_lock, load_json, object_sha256, file_sha256, utc_now
 from .writing_contract import TASKS, VERSION, lesson, source_id
 from .writing_materials import COURSE, EDITION, edition_path, inside, lines, require
@@ -14,6 +15,12 @@ from .writing_materials import COURSE, EDITION, edition_path, inside, lines, req
 KEY = re.compile(r"(?:SYN-)?WRITING-[a-f0-9]{24}")
 STAGES = {"course":"跟课", "attempt":"独立练习", "guided":"提示与修订", "review":"本节回看"}
 ACTIVE = "active"
+CHART_TASKS = {
+    "p1": "请自己选择要概括的特征和数据，写出图表描述的第一段。",
+    "p2": "请围绕图中的一个现象，自选理由，写出第二段。",
+    "p3": "请结合原图，自选结论或建议，写出第三段。",
+    "essay": "请自行选择要点和数据，完成本题整篇作文。",
+}
 
 def folder(root, key):
     require(KEY.fullmatch(key), "invalid writing session")
@@ -57,17 +64,19 @@ def commit(directory, state):
 
 def standby(repo, root, key):
     directory = folder(root,key)
-    catalog = load_json(edition_path(repo,EDITION))
+    path = edition_path(repo, EDITION)
+    catalog = load_json(path) if path.is_file() else None
+    version = catalog["source_manifest_sha256"] if catalog else object_sha256({"edition": EDITION, "available": False})
     from .writing_plan import screen_plan
     schedule=screen_plan(repo)
     with exclusive_lock(directory/"display.lock"):
         old = current(root,key) if (directory/"current.json").exists() else None
         if old and old["status"]=="standby":
-            if old.get("schedule")==schedule:return old
-            return commit(directory,{**old,"revision":old["revision"]+1,"schedule":schedule})
+            if old.get("schedule")==schedule and old["source_version"]==version:return old
+            return commit(directory,{**old,"revision":old["revision"]+1,"schedule":schedule,"source_version":version})
         require(not old or old["status"] in {"closed","standby_closed"}, "resume the existing course instead")
         return commit(directory, dict(entity_key=key, revision=1 if not old else old["revision"]+1,
-            source_version=catalog["source_manifest_sha256"],attempt_id=uuid4().hex,access_epoch=uuid4().hex,
+            source_version=version,attempt_id=uuid4().hex,access_epoch=uuid4().hex,
             status="standby",lesson_id="COURSE-STANDBY",stage="standby",schedule=schedule))
 
 def pause(root,key):
@@ -114,6 +123,20 @@ def page_bytes(root,key,epoch,sha):
     return path.read_bytes()
 
 def enter(repo, root, key, request, *, expected=None):
+    require(isinstance(request, dict), "invalid writing lesson")
+    required = ("course", "section", "goal", "task_profile", "source_id", "lesson_id")
+    material = request.get("video_material") if "video_material" in request else request
+    fields = ("path", "sha256") if "video_material" in request else ("source_sha256", "pdf_page")
+    def missing(data, names):
+        return any(data.get(k) is None or isinstance(data[k], str) and not data[k].strip() for k in names)
+    if missing(request, required) or material is None or isinstance(material, dict) and missing(material, fields):
+        directory = folder(root, key)
+        if (directory / "current.json").is_file():
+            prior = current(root, key)
+            require(prior["status"] == "standby", "incomplete lesson cannot replace an existing course")
+            return prior
+        return standby(repo, root, key)
+    require(isinstance(material, dict), "invalid lesson source")
     spec = lesson(repo, request)
     sha = object_sha256(spec)
     directory = folder(root, key)
@@ -133,82 +156,95 @@ def enter(repo, root, key, request, *, expected=None):
             lesson_id=spec["lesson_id"], stage="course", notes=[], templates=[], started_at=utc_now(),
             page_release=release_page(repo,root,spec,request.get("page_permission"))))
 
-def update(repo, root, key, expected, stage, notes, *, page_permission=None, practice=None, reading_variant=None, training_chart=None):
+def update(repo, root, key, expected, stage, notes, *, page_permission=None, practice=None,
+           reading_variant=None, training_chart=None, review_drafts=None, question_vocabulary=None, draft_source=None):
     directory = folder(root, key)
     chart_lock = exclusive_lock(root/"writing-chart.lock") if training_chart is not None else nullcontext()
     with chart_lock, exclusive_lock(directory / "display.lock"):
         s = current(root,key)
         require(s["revision"] == expected and s["status"] == ACTIVE, "revision_conflict")
-        require(not s.get("micro"),"use version-bound short writing feedback for this task")
-        # Only the revision that offers an exercise shows its question alongside the lesson.
-        # Later feedback keeps the original offer in revision history.
-        s.pop("reading_target", None)
+        require(not s.get("micro"), "use version-bound short writing feedback for this task")
+        require(stage in STAGES and isinstance(notes, list), "invalid writing stage or note")
+        teaching = stage in {"guided", "review"} and reading_variant is None
+        require(teaching or not notes and review_drafts is None and question_vocabulary is None and draft_source is None,
+                "an exercise cannot include feedback, suggested vocabulary or draft material")
+        require(page_permission is None or stage != "attempt" and reading_variant is None,
+                "practice cannot include a teaching page")
+        spec = spec_for(repo, s)
+        task = s.get("practice") or {"phase": "first_draft", "prompt": spec["prompt"]}
+        if practice is not None:
+            require(stage == "attempt" and isinstance(practice, dict) and set(practice) == {"phase", "prompt"}
+                    and practice["phase"] in {"first_draft", "transfer"} and isinstance(practice["prompt"], str)
+                    and practice["prompt"].strip(), "invalid practice task")
+            require(practice["phase"] != "transfer" or practice["prompt"] != spec["prompt"],
+                    "transfer requires a new context")
+        # A changed assignment revokes both the last question and its private preparation.
+        previous_target = s.pop("reading_target", None)
+        if previous_target and "assigned_target" not in s:
+            s["assigned_target"] = {k: previous_target[k] for k in ("theme_items", "prediction_id") if k in previous_target}
+            prior_chart = s.get("training_chart", {})
+            if prior_chart.get("purpose") in CHART_TASKS:
+                s["chart_offer"] = {"at": s["issued_at"], "chart_id": prior_chart["id"],
+                                    "purpose": prior_chart["purpose"], "revision": s["revision"]}
+        if reading_variant is not None or practice is not None and practice != task:
+            s.pop("assigned_target", None)
+            s.pop("chart_offer", None)
+            s.pop("chart_draft_receipt", None)
+            if training_chart is None:
+                s.pop("training_chart", None)
+        if practice is not None:
+            task = practice
         if reading_variant is not None:
             from .reading_to_writing import bind_variant
-            require(stage == "guided" and practice is None and (s.get("practice") or {}).get("phase") != "transfer",
+            require(stage == "guided" and practice is None and task["phase"] != "transfer",
                     "use reading substitutions in a guided course exercise")
             require(isinstance(reading_variant, dict) and "targets" in reading_variant,
                     "cite the Chinese wording for each reading substitution")
             prompt, target = bind_variant(repo, reading_variant, "function")
             s["reading_target"] = target
-            s["practice"] = {"phase": "first_draft", "prompt": prompt}
+            s["assigned_target"] = {k: target[k] for k in ("theme_items", "prediction_id") if k in target}
+            task = {"phase": "first_draft", "prompt": prompt}
         if training_chart is not None:
             from .writing_charts import prepare
-            require(reading_variant is not None, "新图练习需随 reading_variant 提交本题的备课句与所选词项")
-            s["training_chart"] = prepare(repo,root,key,training_chart,s.get("training_chart"))
-        elif reading_variant is not None or stage=="attempt":
-            s.pop("training_chart",None)
-        max_notes = 24 if (s.get("training_chart") or {}).get("purpose") == "essay" else 8
-        require(stage in STAGES and isinstance(notes, list) and len(notes) <= max_notes, "invalid writing stage or note")
-        require(not notes or stage in {"guided","review"}, "independent view cannot include feedback")
-        for index, n in enumerate(notes, 1):
-            require(isinstance(n, dict) and set(n)-{"corrections","original_text"} in ({"title","body"},{"title","body","diagram"},{"title","body","diagram","figure"})
-                    and all(isinstance(n[k],str) and 0<len(n[k])<=12000 for k in ("title","body")), "invalid note")
-            original = n.get("original_text")
-            if "original_text" in n:
-                require(isinstance(original, str) and 0 < len(original) <= 12000 and n.get("corrections"),
-                        "invalid correction source")
-            if "corrections" in n:
-                fields = {"label","original","replacement","reason"}
-                require(isinstance(n["corrections"],list) and all(isinstance(row,dict)
-                        and (set(row)==fields or (original is not None and set(row)==fields|{"offset"}))
-                        and all(isinstance(row[k],str) and row[k].strip() for k in fields)
-                        for row in n["corrections"]), "invalid corrections")
-                if original is not None:
-                    spans = []
-                    for row in n["corrections"]:
-                        quote = row["original"]
-                        offset = row.get("offset")
-                        if "offset" not in row:
-                            offset = original.find(quote)
-                            require(offset >= 0 and original.find(quote, offset + 1) == -1,
-                                    "correction needs a unique source or offset")
-                        require(type(offset) is int and offset >= 0 and original[offset:offset+len(quote)] == quote,
-                                "correction does not match its source")
-                        row["offset"] = offset
-                        spans.append((offset, offset+len(quote)))
-                    spans.sort()
-                    require(all(a[1] <= b[0] for a,b in zip(spans,spans[1:])), "overlapping correction sources")
-            if "diagram" in n:
-                from .article_figures import native_renderer, store_asset
-                renderer = native_renderer(repo)
-                # The renderer uses the output path to scope its HTML IDs.
-                output = directory / f"sentence-{expected + 1}-{index}.html"
-                _, fragment = renderer.sentence_fragment(n["diagram"], output)
-                n["figure"] = store_asset(root / "figures", fragment.encode())
-        spec = spec_for(repo, s)
-        require(stage!="attempt" or page_permission is None,"practice cannot include a whole teaching page")
-        task=s.get("practice") or {"phase":"first_draft","prompt":spec["prompt"]}
-        if practice is not None:
-            require(stage=="attempt" and isinstance(practice,dict) and set(practice)=={"phase","prompt"}
-                    and practice["phase"] in {"first_draft","transfer"} and isinstance(practice["prompt"],str)
-                    and practice["prompt"].strip(),"invalid practice task")
-            require(practice["phase"]!="transfer" or practice["prompt"]!=spec["prompt"],"transfer requires a new context")
-            task=practice
-        page=release_page(repo,root,spec,page_permission)
+            require(reading_variant is not None, "bind the chart to this exercise")
+            chart = prepare(repo, root, key, training_chart, s.get("training_chart"),
+                            reading_target=s["reading_target"])
+            s["training_chart"] = chart
+            # A privately prepared translation can select the answer. Independent tasks use only the scope.
+            if chart["purpose"] in CHART_TASKS:
+                task["prompt"] = CHART_TASKS[chart["purpose"]]
+                s["chart_offer"] = {"at": utc_now(), "chart_id": chart["id"], "purpose": chart["purpose"],
+                                    "revision": expected + 1}
+        require(stage != "attempt" or task["prompt"].strip(), "independent practice needs the complete prompt")
+        awaiting_chart = s.get("chart_offer") and not s.get("chart_draft_receipt")
+        if awaiting_chart:
+            require(stage != "course", "the independent chart task is still open")
+        require(draft_source is None or awaiting_chart, "no chart submission to verify")
+        if teaching:
+            limit = 24 if (s.get("training_chart") or {}).get("purpose") == "essay" else 8
+            require(len(notes) <= limit, "too many writing notes in one update")
+            prior = s.get("review_drafts", [])
+            drafts = evidence.merge_drafts(spec, prior, review_drafts)
+            if awaiting_chart and (notes or drafts or stage == "review" or question_vocabulary or draft_source or page_permission):
+                s["chart_draft_receipt"] = evidence.chart_submission(s, notes, drafts, draft_source)
+            changed = {d["id"] for d in prior if d not in drafts}
+            existing = [n for n in s["notes"] if n.get("draft_id") not in changed]
+            notes = evidence.merge_notes(repo, root, directory, spec, existing, notes, drafts, expected + 1)
+            s["review_drafts"] = drafts
+            if question_vocabulary is not None:
+                s["question_vocabulary"] = evidence.question_vocabulary(repo, s.get("assigned_target"), question_vocabulary)
+            evidence.prepare_evidence(repo, s, spec, notes, f"{key}:{expected}")
+        else:
+            for field in ("review_drafts", "question_vocabulary", "question_use_review", "material_counts",
+                          "correction_evidence"):
+                s.pop(field, None)
+        page = release_page(repo, root, spec, page_permission)
         templates = template_cards(repo, spec) if stage == "review" else []
-        return commit(directory, {**s, "access_epoch":uuid4().hex if practice is not None or reading_variant is not None or stage!=s["stage"] or page!=s.get("page_release") else s["access_epoch"],
-            "revision":expected+1, "stage":stage, "notes":notes, "templates":templates, "practice":task,"page_release":page, "status":ACTIVE})
+        boundary = (practice is not None or reading_variant is not None or stage != s["stage"]
+                    or page != s.get("page_release"))
+        return commit(directory, {**s, "access_epoch": uuid4().hex if boundary else s["access_epoch"],
+            "revision": expected + 1, "stage": stage, "notes": notes, "templates": templates,
+            "practice": task, "page_release": page, "status": ACTIVE})
 
 def template_cards(repo, spec):
     path = repo / "intake" / "writing-view" / "current.json"
@@ -217,6 +253,18 @@ def template_cards(repo, spec):
     view = load_json(path)
     return [r for r in view["modules"] if r["asset_id"] in spec["assets"] and r["task_profile"] == spec["task_profile"]
             and r["source_id"] == source_id(spec)]
+
+
+def _chart_card(chart, *, question_only):
+    from .writing_charts import chart_card
+    card = chart_card(chart)  # Keep the original chart and lesson validation in both views.
+    if question_only and not chart.get("source_id"):
+        # Lesson targets and forecast titles can give away the intended comparison.
+        card["body"] = chart.get("source_label") or "自拟练习图 · " + chart["theme"]
+        if not chart.get("source_label") and chart.get("prototype"):
+            card["body"] += " · 真题原型 " + chart["prototype"]
+    return card
+
 
 def projection(repo, root, key, *, meta_only=False):
     s = current(root, key)
@@ -228,77 +276,93 @@ def projection(repo, root, key, *, meta_only=False):
         from .writing_practice import projection as practice_projection
         projected = practice_projection(repo,root,s,meta)
         if s.get("training_chart"):
-            from .writing_charts import chart_card
-            projected["cards"].append(chart_card(s["training_chart"]))
+            public = projected["micro"]
+            guided = public.get("guided") or {}
+            asking = not public["drafts"] or guided.get("status") == "needs_practice"
+            projected["cards"].append(_chart_card(s["training_chart"], question_only=asking))
         return projected
     if s["status"]=="standby":
         meta["writing_standby"]=True
         if meta_only:return meta
         today=s.get("schedule") or {}
-        catalog=load_json(edition_path(repo,EDITION))
+        path = edition_path(repo, EDITION)
+        catalog = load_json(path) if path.is_file() else {"sources": {}}
         return {**meta, "schema":VERSION,"session_id":key,"lesson_id":s["lesson_id"],"stage":"standby","stage_label":"待开课",
                 "course":"考研英语一 · 写作","section":today.get("section","作文随课资料"),"goal":today.get("goal","开课后，这里跟随老师正在讲的小节。"),
                 "source":None,"video":None,"cards":today.get("cards",[]),"inventory":[{"id":k,"name":v["filename"],"pages":v["pages"]}
                     for k,v in catalog["sources"].items()]}
     spec = spec_for(repo,s)
+    src = spec["source"]
+    chart = s.get("training_chart")
+    question_only = s["stage"] == "attempt" or "reading_target" in s or (
+        s["stage"] == "guided" and "assigned_target" in s and not s["notes"] and not s.get("chart_draft_receipt"))
+    if not question_only and s["stage"] in {"guided", "review"}:
+        evidence.verify_templates(repo, s["notes"])
     if meta_only:
         return meta
-    src = spec["source"]
-    if s["stage"]=="attempt" and (s.get("practice") or {}).get("phase")=="transfer":
-        return {**meta, "schema":VERSION,"session_id":key,"lesson_id":s["attempt_id"],
-                "course":"考研英语一","section":"写作练习","goal":"","source":None,"video":None,
-                "stage":"attempt","stage_label":"独立练习","cards":[{"id":"task","title":"题目","body":s["practice"]["prompt"]}]}
+    cards = [_chart_card(chart, question_only=question_only)] if chart else []
+    if question_only:
+        # The ordinary guided projection may contain answers. An offer is a task-only view.
+        task = s.get("practice") or {"phase": "first_draft", "prompt": spec["prompt"]}
+        prompt = CHART_TASKS.get((chart or {}).get("purpose"), task["prompt"])
+        cards.append({"id": "task", "title": "题目" if not chart else "本轮练写", "body": prompt})
+        return {**meta, "schema": VERSION, "session_id": key,
+                "lesson_id": s["attempt_id"] if task["phase"] == "transfer" else spec["lesson_id"],
+                "course": "考研英语一", "section": "写作练习", "goal": "", "source": None, "video": None,
+                "stage": s["stage"], "stage_label": STAGES[s["stage"]], "cards": cards}
     result = {**meta, "schema":VERSION, "session_id":key, "lesson_id":spec["lesson_id"], "course":spec["course"],
               "section":spec["section"], "goal":spec["goal"], "stage":s["stage"], "stage_label":STAGES[s["stage"]],
               "source":{k:src[k] for k in ("filename","sha256","pdf_page","source_id")},
-              "video":spec["video"], "cards":[]}
-    if s.get("page_release") and s["stage"]!="attempt":
-        result["page_image"]=s["page_release"]["sha256"]
-    cards = result["cards"]
-    if s.get("training_chart"):
-        from .writing_charts import chart_card
-        cards.append(chart_card(s["training_chart"]))
-    exercise = {"id":"task", "title":"本轮练写" if s.get("training_chart") else "中译英",
-                "body":s["practice"]["prompt"]} if s.get("reading_target") else None
-    if s["stage"]=="guided" and any("corrections" in note for note in s["notes"]):
-        cards[:0] = [
-            {"id": "current-feedback" if index == 0 else f"note-{index}",
-             **{k: v for k, v in note.items() if k != "diagram"}}
-            for index, note in enumerate(s["notes"])
-        ]
-        if exercise:
-            result["cards"].append(exercise)
+              "video":spec["video"], "cards":cards}
+    if s.get("page_release"):
+        result["page_image"] = s["page_release"]["sha256"]
+    if s["stage"] == "course":
+        cards.append({"id": "task", "title": TASKS[spec["task_profile"]][0], "body": spec["task_constraint"]})
         return result
-    def card(key, title, body):
-        if body:
-            cards.append(dict(id=key,title=title,body=body))
-    if exercise:
-        cards.append(exercise)
-    else:
-        card("task", TASKS[spec["task_profile"]][0], (s.get("practice") or {"prompt":spec["prompt"]})["prompt"] if s["stage"]=="attempt" else spec["task_constraint"])
-    if s["stage"] in {"guided","review"}:
-        for key,a in spec["assets"].items():
-            card(key,a["lemma"]+" · "+a["sense"],"\n".join([a["collocation"],a["function"],a.get("usage",""),a.get("restriction","")]).strip())
-            for link in a["reading_sources"]:
-                card(key+"-"+link["unit_id"],link["reference_id"]+" · "+link["unit_id"],link["sentence"])
-        for i,n in enumerate(s["notes"]):
-            card("note-"+str(i),n["title"],n["body"])
-            if n.get("figure"):
-                cards[-1]["figure"] = n["figure"]
-        for t in s["templates"]:
-            card("template-"+t["asset_id"],"个人模板 · 第 "+str(t["version"])+" 版",
-                 t["expression"]+"\n"+t["applies_when"]+"\n"+t["avoid_when"])
+    note_cards = evidence.project_notes(s)
+    if s.get("review_drafts"):
+        result["review_drafts"] = s["review_drafts"]
+    if s.get("question_vocabulary"):
+        result["question_vocabulary"] = s["question_vocabulary"]
+        lines = []
+        for term in s["question_vocabulary"]["items"]:
+            hits, texts = term["exact_hits"], term["exact_texts"]
+            counts = f"{hits} hits in {texts} texts" if None not in (hits, texts) else "Unverified"
+            lines.append(f'{term["en"]} · {term["zh"]} · {term["label"]} · {counts}')
+        cards.append({"id": "question-vocabulary", "title": "Reading A · English I (2010–2026) · Exact forms",
+                      "body": "\n".join(lines)})
+    if s["stage"] == "review":
+        pending = evidence.attach_templates(s, note_cards)
+        if pending:
+            result["templates_awaiting_diagrams"] = pending
+    cards.extend(note_cards)
+    # A focused correction should not open any unrelated lesson examples.
+    if s["stage"] == "guided" and any(n.get("corrections") for n in note_cards):
+        return result
+    for ident, asset in spec["assets"].items():
+        fields = (asset["collocation"], asset["function"], asset.get("usage", ""), asset.get("restriction", ""))
+        counts = s.get("material_counts", {})
+        cards.append({"id": ident, "title": asset["lemma"] + " · " + asset["sense"],
+                      "body": "\n".join(fields).strip(),
+                      "reading_evidence": [counts[v] for v in (asset["lemma"], asset["collocation"]) if v in counts]})
+        for link in asset["reading_sources"]:
+            cards.append({"id": ident + "-" + link["source_id"] + "-" + link["unit_id"],
+                          "title": link["reference_id"] + " · " + link["unit_id"], "body": link["sentence"]})
     return result
 
-def actions(root, key, *, posted=None, ack=None):
+def actions(root, key, *, posted=None, ack=None, coach_read=False):
     directory = folder(root,key)
     with exclusive_lock(directory / "display.lock"):
         s = current(root,key)
         require(s["status"] == ACTIVE,"scope_expired")
         path = directory / "actions.json"
-        rows = load_json(path)["actions"] if path.exists() else []
-        scope = dict(session_id=key, lesson_id=s["lesson_id"], payload_revision=s["revision"], access_epoch=s["access_epoch"])
+        ledger = load_json(path) if path.exists() else {"actions": []}
+        rows = ledger["actions"]
+        transfer = s["stage"] == "attempt" and (s.get("practice") or {}).get("phase") == "transfer"
+        scope = dict(session_id=key, lesson_id=s["attempt_id"] if transfer else s["lesson_id"],
+                     payload_revision=s["revision"], access_epoch=s["access_epoch"])
         eligible = [r for r in rows if all(r.get(k)==v for k,v in scope.items())]
+        require(sum((posted is not None, ack is not None, bool(coach_read))) <= 1, "conflicting action modes")
         if posted is not None:
             require(isinstance(posted,dict) and set(posted)==set(scope)|{"action_id","kind"}
                     and isinstance(posted["action_id"],str) and re.fullmatch(r"[0-9a-f-]{36}",posted["action_id"])
@@ -308,14 +372,19 @@ def actions(root, key, *, posted=None, ack=None):
                 require(existing in eligible,"stale_or_invalid_action")
                 return existing
             row = {**posted,"status":"queued"}
-            atomic_write_json(path,{"actions":[*rows,row]})
+            atomic_write_json(path, {**ledger, "actions": [*rows, row]})
             return row
-        if ack:
+        if ack is not None:
             row = next((r for r in eligible if r["action_id"]==ack),None)
-            require(row is not None,"stale_or_invalid_action")
+            require(row is not None and (ack in ledger.get("events_read", []) or row["status"] == "coach_read"),
+                    "stale_or_unread_action")
             row["status"]="coach_read"
-            atomic_write_json(path,{"actions":rows})
+            atomic_write_json(path, ledger)
             return row
+        # The reader polls the same route for delivery status. Only CLI events counts as a coach read.
+        offered = [r["action_id"] for r in eligible]
+        if coach_read and offered != ledger.get("events_read", []):
+            atomic_write_json(path, {**ledger, "events_read": offered})
         return {"actions":eligible, **scope}
 
 def rebuild(repo, state_root, receipt):
@@ -367,6 +436,8 @@ def rebuild(repo, state_root, receipt):
 def links(repo, *, asset_id=None, source=None, unit=None):
     """Look up either a precise reading location or one sense from writing."""
     require(bool(asset_id) != bool(source and unit),"select an asset or a reading sentence")
+    from .writing_plan import registered_review_dates
+    calendar = registered_review_dates(repo)
     catalog=load_json(repo/COURSE/"shared-language-assets.json")["assets"]
     index=repo/"intake/writing-view/current.json"
     view=load_json(index) if index.exists() else {}
@@ -383,9 +454,28 @@ def links(repo, *, asset_id=None, source=None, unit=None):
         if asset_id and key!=asset_id:continue
         if source and not any(r["source_id"]==source and r["unit_id"]==unit for r in a["reading_sources"]):continue
         directions=view.get("directions",{}).get(key,{})
-        relevant={d:[{k:row[k] for k in ("event_id","outcome","hint_dependence","phase","matched","task_profile")}
-                     for row in directions.get(d,[])] for d in ("reading_recognition","writing_production")}
+        relevant, receipts = {}, {}
+        enabled = ["reading_recognition", "writing_production"]
+        if directions.get("paraphrase_or_summary"):
+            enabled.append("paraphrase_or_summary")
+        for direction in enabled:
+            observations = {}
+            for row in directions.get(direction, []):
+                observation = {k:row[k] for k in ("event_id","outcome","hint_dependence","phase","matched","task_profile")}
+                prior = observations.setdefault(row["event_id"], observation)
+                require(prior == observation, "conflicting observations for the same review direction")
+            relevant[direction] = list(observations.values())
+            # Neither the theme calendar nor a bank-level exclusion binds a plan to this sense and direction.
+            receipts[direction] = {"review_key": object_sha256([key, direction]),
+                                   "event_ids": list(observations), "plan_status": "unverified",
+                                   "readback_sha256": object_sha256([key, direction, relevant[direction]])}
+            item = receipts[direction]
+            dates = calendar.get(item["review_key"], {})
+            matched = sorted(day for day, version in dates.items() if version == item["readback_sha256"])
+            if observations and matched:
+                item.update(plan_status="scheduled", planned_dates=matched)
         # The ordinary reading route receives locators only. Retrieve published body text through its own scope.
         refs=[{k:v for k,v in r.items() if k!="sentence"} for r in a["reading_sources"]]
-        result.append(dict(asset_id=key,**a["identity"],writing_sources=a["sources"],reading_sources=refs,directions=relevant))
+        result.append(dict(asset_id=key,**a["identity"],writing_sources=a["sources"],reading_sources=refs,
+                           directions=relevant, direction_receipts=receipts))
     return {"contract":VERSION,"assets":result,"empty_direction":"not_observed_in_contract"}

@@ -1,9 +1,11 @@
 """Read the dated exam plan, classroom progress and separately reported playback position."""
-from datetime import date, datetime
+import re
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 from .util import LOCAL_ZONE, atomic_write_json, exclusive_lock, load_json, object_sha256, parse_iso_date
 from .writing_materials import COURSE, require
+from .writing_exercises import answers_on, exercise_source, minor_scope, pending_readings
 
 PLAN = COURSE / "考前逐日计划.json"
 BOOKMARKS = Path("intake/views/course-playback/2026-english-writing.json")
@@ -17,9 +19,10 @@ def brief(writing, lessons):
     if writing["mode"] != "course":
         if "tasks" in writing:
             labels = []
-            for item in writing["tasks"]:
+            for item in essay_parts(writing):
                 part = "大作文" if item["part"] == "B" else "小作文"
-                labels.append(f'{item["year"]} {part}（{item["genre"]}，{item["activity"]}）')
+                detail = "，".join(item[k] for k in ("genre", "activity") if item.get(k))
+                labels.append(f'{item["year"]} {part}' + (f"（{detail}）" if detail else ""))
             return " / ".join(labels)
         tag = "闭卷重写" if writing["mode"] == "rewrite" else "真题实写"
         return f'{writing["year"]} 英一大作文 1 篇、小作文 1 篇 · {tag}'
@@ -29,6 +32,153 @@ def brief(writing, lessons):
         if nums:
             groups.append(f"{name}第{nums[0]}–{nums[-1]}节" if len(nums)>1 else f"{name}第{nums[0]}节")
     return " → ".join(groups)
+
+def essay_parts(writing):
+    """Use the part's own year, including on mixed-year genre practice days."""
+    tasks = writing.get("tasks") or [dict(part=part, year=writing["year"]) for part in ("B", "A")]
+    require(all(type(t["year"]) is int and 2020 <= t["year"] <= 2026 and t["part"] in {"A", "B"}
+                for t in tasks), "daily essay practice requires a 2020–2026 paper")
+    return sorted(tasks, key=lambda t:t["part"] != "B")
+
+
+def _writing_tasks(repo, day, writing, study_course):
+    if writing["mode"] == "complete":
+        return []
+    if writing["mode"] == "course":
+        return [] if not study_course else [{"kind":"writing", "unit":study_course["unit"],
+                                           "position":study_course["position"]}]
+    from .writing_sessions import essay_submissions
+    tasks = essay_parts(writing)
+    completed = essay_submissions(repo, day, tasks)
+    return [dict(kind="writing", part=t["part"], year=t["year"]) for t in tasks if t["part"] not in completed]
+
+
+def _essay_assignment(repo, snapshot, schedule):
+    """Resolve the first unfinished dated pair, keeping its original receipt date."""
+    day, first = snapshot["date"], snapshot.get("practice_starts")
+    rule = snapshot.get("essay_start_rule")
+    calendar = snapshot.get("scheduled_writing", snapshot["writing"])
+    if calendar is None:
+        calendar = dict(mode="complete", minutes=[0,0], course_label="整篇练习日程已结束")
+    if calendar["mode"] == "course":
+        return day, calendar, _writing_tasks(repo, day, calendar, snapshot.get("study_course")), "course"
+    sequence = []
+    if first and rule == "after_course":
+        start = date.fromisoformat(first)
+        sequence = [((start + timedelta(days=i)).isoformat(), w)
+                    for i,w in enumerate(schedule.get("post_course_essays", []))]
+    elif first and rule == "fixed_date":
+        sequence = [(r["date"], r["writing"]) for r in schedule.get("days", [])
+                    if r["writing"]["mode"] not in {"course", "complete"} and r["date"] >= first]
+    # A legacy stand-alone assignment does not imply a four-paper curriculum.
+    if len(sequence) >= 2:
+        for index, (due, writing) in enumerate(sequence):
+            if due > day:
+                break
+            if len(sequence) >= 4 and index < 4:
+                require({t["year"] for t in essay_parts(writing)} == {2026-index},
+                        "recent essay sequence does not match the four scheduled papers")
+            pending = _writing_tasks(repo, due, writing, None)
+            if pending or due == day:
+                return due, writing, pending, "pending" if pending else "complete"
+        if calendar["mode"] == "complete":
+            return day, calendar, [], "complete"
+    if calendar["mode"] == "complete":
+        if len(sequence) == 1 and sequence[0][0] < day:
+            due, writing = sequence[0]
+            pending = _writing_tasks(repo, due, writing, None)
+            if len(pending) == 1:
+                return due, writing, pending, "pending"
+            if not pending:
+                return day, calendar, [], "complete"
+        return day, calendar, [], "schedule_exhausted"
+    pending = _writing_tasks(repo, day, calendar, None)
+    return day, calendar, pending, "pending" if pending else "complete"
+
+
+def due_essay_progress(repo, plan):
+    """Use one receipt read for the effective date, task, pending parts and completion status."""
+    if not (repo / PLAN).is_file():
+        plan = {**plan, "date":plan.get("writing_date", plan["date"]), "scheduled_writing":plan["writing"]}
+        return _essay_assignment(repo, plan, {})
+    return _essay_assignment(repo, plan, load_json(repo / PLAN))
+
+
+def due_essays(repo, plan):
+    return due_essay_progress(repo, plan)[:2]
+
+
+def _daily_tasks(repo, plan, row, readings, lessons, video, progress):
+    day = row["date"]
+    scope = minor_scope(row["minor"])
+    answers = answers_on(repo, day) if readings or scope else {}
+    reading = pending_readings(repo, readings, day, answers)
+    minor = []
+    if scope:
+        completed = answers.get(scope["paper_id"], {})
+        scope["questions"] = [n for n in scope["questions"] if n not in completed]
+        if scope["questions"]:
+            minor.append({"kind":"minor", **scope})
+    if video:
+        require(video["sequence"] in {"before", "after"}, "unknown method lesson order")
+        unit = "method:" + row["method_video"]["key"]
+        reports = [o for o in progress.get("method_observations", []) if o["unit"] == unit
+                   and video.get("if_unfinished_since", plan.get("start", day)) <= parse_iso_date(o["observed_at"]) <= day]
+        watched = any(o["state"] == "watched" for o in reports)
+        video.update(training_paper_year=row["minor"].get("year"), watched=watched, unit=unit)
+        if video["sequence"] == "after" and (not scope or minor):
+            video.pop("url")
+        elif not watched:
+            minor.insert(0, dict(kind="method", unit=unit))
+    groups = {"reading":reading, "writing":lessons, "minor":minor}
+    preferred = row.get("first_task")
+    if preferred in {"method", "specialty"}:
+        preferred = "minor"
+    order = ([preferred] if preferred in groups else []) + [g for g in groups if g != preferred]
+    current = next((groups[g][0] for g in order if groups[g]), None)
+    counts = dict(readings=len(reading), reading_questions=sum(len(r["questions"]) for r in reading),
+                  writing=len(lessons), specialty_questions=len(scope["questions"]) if scope else 0)
+    original = plan.get("original_papers", {}).get(str(row["minor"].get("year")), {})
+    selection = exercise_source(repo, original, scope, release=bool(current and current["kind"] == "minor"))
+    return current, counts, selection
+
+
+def _language_reviews(row):
+    """Read explicitly registered review receipts only. A theme ID is not a sense."""
+    slots = row.get("language_reviews", [])
+    require(isinstance(slots, list), "expected a list of language reviews")
+    seen = {}
+    for item in slots:
+        require(isinstance(item, dict) and set(item) == {"review_key", "readback_sha256"}
+                and all(isinstance(v, str) and re.fullmatch(r"[0-9a-f]{64}", v)
+                        for v in item.values()), "invalid language review identity")
+        previous = seen.setdefault(item["review_key"], item)
+        require(previous == item, "conflicting language review versions on one day")
+    return list(seen.values())
+
+
+def registered_review_dates(repo):
+    """Group identical same-day entries without creating or moving any assignments."""
+    path = repo / PLAN
+    dates = {}
+    if path.is_file():
+        rows = load_json(path).get("days", [])
+        require(isinstance(rows, list), "invalid study dates")
+        for row in rows:
+            require(isinstance(row, dict), "invalid study date")
+            for slot in _language_reviews(row):
+                day = row.get("date")
+                try:
+                    valid = isinstance(day, str) and date.fromisoformat(day).isoformat() == day
+                except ValueError:
+                    valid = False
+                require(valid, "language review needs its registered study date")
+                days = dates.setdefault(slot["review_key"], {})
+                revision = slot["readback_sha256"]
+                require(days.setdefault(day, revision) == revision,
+                        "conflicting language review versions on one day")
+    return dates
+
 
 def current_plan(repo, day=None):
     plan=load_json(repo/PLAN)
@@ -90,9 +240,21 @@ def current_plan(repo, day=None):
             opened = progress.get("first_essay_day")
             first_essays = opened if opened and opened <= today.isoformat() else None
             offset = (today - date.fromisoformat(first_essays)).days if first_essays else 0
-            writing = plan["post_course_essays"][offset]
-        minutes = [row["reading_minutes"][i] + row["specialty_minutes"][i] + writing["minutes"][i] for i in (0,1)]
-        row = {**row, "writing": writing, "minutes": minutes}
+            papers = plan["post_course_essays"]
+            writing = papers[offset] if offset < len(papers) else dict(
+                mode="complete", minutes=[0,0], course_label="整篇练习日程已结束")
+    calendar = writing if writing["mode"] != "complete" else None
+    snapshot = dict(date=row["date"], writing=writing, practice_starts=first_essays,
+                    essay_start_rule=basis.get("essay_start_rule"), study_course=study_course)
+    writing_date, writing, pending_tasks, essay_status = _essay_assignment(repo, snapshot, plan)
+    if "reading_minutes" in row and "specialty_minutes" in row and "minutes" in writing:
+        base = [row["reading_minutes"][i] + row["specialty_minutes"][i] for i in (0,1)]
+        scheduled_minutes = snapshot["writing"].get("minutes", [0,0])
+        row = {**row, "scheduled_minutes":[base[i] + scheduled_minutes[i] for i in (0,1)],
+               "minutes":[base[i] + writing["minutes"][i] for i in (0,1)]}
+    row = {**row, "writing":writing, "writing_date":writing_date, "scheduled_writing":calendar,
+           "essay_schedule_exhausted":calendar is None, "essay_status":essay_status,
+           "pending_parts":[t["part"] for t in pending_tasks if "part" in t]}
     play=[dict(unit=k,**lessons[k]) for k in writing.get("lessons",[])]
     for entry in play:
         if entry["unit"] in writing.get("segments",{}):
@@ -106,47 +268,36 @@ def current_plan(repo, day=None):
         if block["start_seconds"]:url+=("&" if "?" in url else "?")+"t="+str(block["start_seconds"])
         video=dict(label=v["label"],uploader=v["up"],url=url,start_seconds=block["start_seconds"],
                    end_seconds=block["end_seconds"],full_duration_seconds=v["duration_seconds"],
+                   published_date=v.get("date_published"), lesson_paper_year=v.get("lesson_paper_year"),
                    sequence=block.get("sequence","before"))
+        if block.get("if_unfinished_since"):
+            video["if_unfinished_since"] = block["if_unfinished_since"]
     readings = row.get("readings")
     if readings is None:
         readings = [row["reading"]] if row.get("reading") else []
-    first_task = "reading" if readings else "writing"
-    if writing["mode"] == "course":
-        first_task = row.get("first_task", first_task)
+    current, counts, selection = _daily_tasks(repo, plan, row, readings, pending_tasks, video, progress)
+    first_task = current["kind"] if current else "complete"
     day_row = {**row, "readings": readings, "reading": readings[0] if readings else None,
                "reading_count": len(readings), "reading_question_count": sum(r["questions"] for r in readings),
-               "first_task": first_task}
-    selection={}
-    if row["minor"].get("year") and row["minor"]["section"] in {"C","T","N"}:
-        year=row["minor"]["year"]
-        part={"C":"section1","T":"section2-part-c","N":"section2-part-b"}[row["minor"]["section"]]
-        original=plan.get("original_papers",{}).get(str(year),{})
-        selection=dict(paper_id=f"{year}-I",section=part,questions=row["minor"]["questions"],
-                       pdf=original.get("pdf"),sha256=original.get("sha256"),
-                       physical_page=original.get("verified_heading_pages",{}).get(part))
-        if original.get("native_html"):
-            selection.update(native_html=original["native_html"], native_html_sha256=original["native_html_sha256"],
-                             question_url=original["section_urls"][part])
-    if video:
-        video["published_date"] = v.get("date_published")
-        video["lesson_paper_year"] = v.get("lesson_paper_year")
-        if block.get("if_unfinished_since"):
-            video["if_unfinished_since"] = block["if_unfinished_since"]
+               "first_task": first_task, "current_task": current, "remaining_counts": counts}
     from .writing_themes import scheduled
     from . import writing_forecast
+    if "language_reviews" in row:
+        day_row["language_reviews"] = _language_reviews(row)
     theme_plan = scheduled(plan, today, writing_forecast.load(repo))
     if theme_plan:
         day_row["large_essay_themes"] = theme_plan
-    return dict(status="planned",version=plan["version"],**day_row,today_method=video,exercise_source=selection,writing_label=brief(writing,lessons),
+    status = "post_course_complete" if writing["mode"] == "complete" else "planned"
+    return dict(status=status,version=plan["version"],**day_row,today_method=video,exercise_source=selection,writing_label=brief(writing,lessons),
                 planned_lectures=play,resume_course=cursor,last_bookmark=latest,
                 study_course=study_course, writing_day=writing_day, practice_starts=first_essays, essay_start_rule=basis.get("essay_start_rule"),
-                practice_parts=["B","A"] if writing["mode"]!="course" else [])
+                practice_parts=["B","A"] if writing["mode"] not in {"course", "complete"} else [])
 
 def record_essay_open(repo, day):
     """Anchor the paper sequence on its first real prompt, independently of course completion."""
     path = repo / BOOKMARKS
     with exclusive_lock(path.with_suffix(".lock")):
-        progress = load_json(path)
+        progress = load_json(path) if path.is_file() else {"role":"course_position_self_report","observations":[]}
         if not progress.get("first_essay_day"):
             progress["first_essay_day"] = day
             atomic_write_json(path, progress)
@@ -157,9 +308,13 @@ def record_bookmark(repo, unit, state, quote, position=None, playlist_complete=F
     message=Conversation(session).current_user()
     require(isinstance(quote,str) and quote.strip() and quote in message["content"],"course bookmark requires the learner's exact report")
     plan=load_json(repo/PLAN)
-    require(unit in plan["lessons"] and state in {"paused","watched"},"invalid course bookmark")
+    method = unit.startswith("method:")
+    units = plan.get("method_videos", {}) if method else plan["lessons"]
+    ident = unit.removeprefix("method:") if method else unit
+    require(ident in units and state in {"paused","watched"} and not (method and playlist_complete),
+            "invalid course bookmark")
     if position is not None:
-        require(type(position) is int and 0<=position<=plan["lessons"][unit]["duration_seconds"],"invalid observed position")
+        require(type(position) is int and 0<=position<=units[ident]["duration_seconds"],"invalid observed position")
     ref=event_ref(message)
     row=dict(unit=unit,state=state,position=position,quote=quote,observed_at=message["created_at"],session_id=session,**ref)
     if playlist_complete:
@@ -171,7 +326,8 @@ def record_bookmark(repo, unit, state, quote, position=None, playlist_complete=F
     path=repo/BOOKMARKS
     with exclusive_lock(path.with_suffix(".lock")):
         saved=load_json(path) if path.exists() else {"role":"course_position_self_report","observations":[]}
-        same=[x for x in saved["observations"] if (x["session_id"],x["message_id"],x["unit"])==(session,ref["message_id"],unit)]
+        reports = saved.setdefault("method_observations" if method else "observations", [])
+        same=[x for x in reports if (x["session_id"],x["message_id"],x["unit"])==(session,ref["message_id"],unit)]
         if same:
             require(len(same) == 1 and {k:v for k,v in same[0].items() if k != "playlist_complete"} ==
                     {k:v for k,v in row.items() if k != "playlist_complete"}, "bookmark conflicts with the same original report")
@@ -180,14 +336,14 @@ def record_bookmark(repo, unit, state, quote, position=None, playlist_complete=F
                 atomic_write_json(path,saved)
             row = same[0]
         else:
-            saved["observations"].append(row)
+            reports.append(row)
             atomic_write_json(path,saved)
     return {"cursor":row,"formal_write_count":0}
 
 def screen_plan(repo):
     if not (repo/PLAN).exists():return None
     state=current_plan(repo)
-    if state["status"]!="planned":return None
+    if state["status"] not in {"planned", "post_course_complete"}:return None
     w=state["writing"]
     section=f'第 {state["day"]} 天 · {state["date"][5:]}'
     if state["writing_day"] is not None:
@@ -204,6 +360,9 @@ def screen_plan(repo):
         if w.get("practice_target"):
             body += "\n" + w["practice_target"]
         cards=[dict(id="plan-course",title="今天的课 · "+duration(w["duration_seconds"]),body=body)]
+    elif w["mode"] == "complete":
+        goal = state["writing_label"]
+        cards = []
     else:
         goal=state["writing_label"]
         cards=[dict(id="plan-essays",title="先写大作文，再写小作文",body="大作文 30–35 分钟，小作文 15–20 分钟。两篇写完留 10 分钟核任务、改写一处。")]
@@ -216,13 +375,26 @@ def screen_plan(repo):
     if method:
         span = duration(method["start_seconds"])+"–"+duration(method["end_seconds"])
         issued = method.get("published_date")
-        clip = method["label"]+"（"+(issued+" 发布，" if issued else "")+span+"）"
+        years = [f"发布日期 {issued or '未登记'}", f"示范卷 {method.get('lesson_paper_year') or '未登记'}",
+                 f"训练卷 {method.get('training_paper_year') or '未登记'}"]
+        clip = method["label"]+"（"+"，".join([*years,span])+"）"
         if method["sequence"] == "after":
             description += "\n交卷后看"+clip+"。"
         else:
             instruction = "如尚未看过，先看" if method.get("if_unfinished_since") else "先看"
             description = instruction+clip+"。\n配套练习　"+description
     card=dict(id="plan-english",title="今天的阅读和专项",body=reading_line+"。\n"+description)
-    if method:card.update(href=method["url"],link_label="打开今天的 B 站方法课")
+    if method and method.get("url"):card.update(href=method["url"],link_label="打开今天的 B 站方法课")
     cards.append(card)
+    task = state["current_task"]
+    if not task:
+        goal = "当前日程没有待发练习。" if state["essay_status"] == "schedule_exhausted" else "今天的计划已完成。"
+    elif task["kind"] == "reading":
+        goal = f'英一 {task["year"]} Text {task["text"]} · 还需核对 {len(task["questions"])} 题首答。'
+    elif task["kind"] == "minor":
+        goal = state["minor"]["label"].rstrip("。") + f' · 剩余 {len(task["questions"])} 题。'
+    elif task["kind"] == "method":
+        goal = clip
+    elif task.get("part"):
+        goal = f'{task["year"]} 英一 · ' + ("大作文" if task["part"] == "B" else "小作文")
     return dict(section=section,goal=goal,cards=cards,date=state["date"],fingerprint=object_sha256([state["date"],goal,cards]))
