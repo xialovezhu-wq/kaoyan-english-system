@@ -71,13 +71,37 @@
     return element;
   }
 
+  // Both endpoints echo exam_lexicon.key(form). Keep acronym spelling, including
+  // periods, distinct from ordinary words such as “us” and “it”.
+  const acronyms = new Set(("US USA UK UN EU AI DNA RNA GDP IT CEO BBC NHS FBI NASA WHO OECD IMF WTO " +
+    "IBM MIT MBA MPA GM GPS PC TV ID IQ SAT ACT FDA EPA FCC SEC PR HR R&D").split(" "));
+
+  function frequencyKey(requested) {
+    // form() already normalized whitespace and apostrophes before dispatch.
+    return requested.normalize("NFKC").split(" ").map(part =>
+      acronyms.has(part.replaceAll(".", "")) ? part : part.toLowerCase().replaceAll("ß", "ss")
+    ).join(" ");
+  }
+
+  function verifiedCounts(row, requested) {
+    if (row?.form !== frequencyKey(requested) || !Number.isSafeInteger(row.hits) || row.hits < 0 ||
+        Object.prototype.toString.call(row.years) !== "[object Object]") return null;
+    let total = 0;
+    for (const [year, hits] of Object.entries(row.years)) {
+      if (!/^20(?:1[0-9]|2[0-6])$/.test(year) || !Number.isSafeInteger(hits) || hits < 1) return null;
+      total += hits;
+    }
+    return total === row.hits ? row : null;
+  }
+
   function paint(job, entries) {
     if (job !== current || !job.panel.isConnected) return;
     job.panel.replaceChildren(node("div", "英一阅读 A 正文 · 2010–2026", "exam-frequency-scope"));
-    entries.forEach((row, i) => {
+    job.forms.forEach((requested, i) => {
+      const row = Array.isArray(entries) ? verifiedCounts(entries[i], requested) : null;
       const item = node("div", "", "exam-frequency-entry");
       const label = job.forms.length > 1 ? (i === 0 ? "单词 " : "整组 ") : "";
-      item.append(node("strong", label + job.forms[i] + " · " + (row ? "原样 " + row.hits + " 次" : "词频暂不可用")));
+      item.append(node("strong", label + requested + " · " + (row ? "原样 " + row.hits + " 次" : "词频暂不可用")));
       if (row) {
         const years = Object.entries(row.years).map(([year, hits]) => year + " 年 " + hits + " 次");
         item.append(node("div", years.join("、") || "暂无命中年份"));
