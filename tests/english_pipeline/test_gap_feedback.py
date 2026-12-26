@@ -279,7 +279,7 @@ class FeedbackReadbackTests(MemoryFixture):
         self.assertEqual(result["card_readback"]["status"], "summary_index_unavailable")
         self.assertIsNone(result["card_readback"]["observations"])
 
-    def test_card_change_during_render_cannot_seal_a_stale_ready_page(self):
+    def lexicon_day(self):
         group, entry, _ = fixture()
         entry["cards"][0].pop("observation")
         entry["terms"][1].pop("user_translation")
@@ -296,6 +296,55 @@ class FeedbackReadbackTests(MemoryFixture):
         self.enterContext(patch.object(feedback, "sources_for_day", return_value={"g": group}))
         document = dict(schema_version=feedback.SCHEMA, study_date=DAY, groups=[entry],
                         scope_sha256=scope["scope_sha256"], reviewed_visibility="answer_free", review_plan=PLAN)
+        return path, document
+
+    def test_bad_event_time_and_nested_legacy_values_stay_pending_without_writing(self):
+        eid = write_event(self.state, 1)
+        path = self.state / "events" / DAY / (eid + ".json")
+        original = load_json(path)
+        legacy = dict(original, candidates=[
+            dict(item="birds", candidate_type="单词", meaning="鸟", decision="长期库候选")])
+        invalid = [dict(original, occurred_at=v) for v in (None, True, 7, {}, [], "", "wrong-date")]
+        for field in ("source", "learning"):
+            invalid.extend(dict(legacy, **{field: v}) for v in NON_OBJECTS)
+        invalid.extend(dict(legacy, observed_signals=[v]) for v in NON_OBJECTS)
+        for i, event in enumerate(invalid):
+            with self.subTest(case=i):
+                atomic_write_json(path, event)
+                before = path.read_bytes()
+                result = feedback.after_formal(self.repo, self.state, {"authorization": {"study_date": DAY}},
+                                               {"status": "VERIFIED_CURRENT"})
+                self.assertEqual(result["status"], "FEEDBACK_PENDING")
+                self.assertEqual(result["formal_write_count"], 0)
+                self.assertEqual(path.read_bytes(), before)
+                self.assertFalse((self.state / "migrations").exists())
+        atomic_write_json(path, original)
+        self.assertEqual(feedback.resume_day(self.repo, self.state, DAY)["card_readback"]["captures"], 1)
+
+    def test_bad_dictionary_entries_preserve_prior_page_until_reference_recovers(self):
+        path, document = self.lexicon_day()
+        ready = feedback.publish_day(self.repo, self.state, DAY, document)
+        state = self.state / "evening-feedback" / DAY
+        files = (state / "author.json", state / "current.json", Path(ready["page"]))
+        before = [p.read_bytes() for p in files]
+        malformed = [None, "{", *map(json.dumps, NON_OBJECTS)]
+        malformed += [json.dumps(dict(translations=v)) for v in [None, True, 7, "一群鸟", {"一群鸟": "鸟群"},
+                                                                  [None], ["一群鸟", {}], [["一群鸟"]]]]
+        for value in malformed:
+            with self.subTest(value=value):
+                with closing(sqlite3.connect(path)) as db, db:
+                    db.execute("UPDATE entries SET data=? WHERE item='flock'", (value,))
+                result = feedback.after_formal(self.repo, self.state, {"authorization": {"study_date": DAY}},
+                                               {"status": "VERIFIED_CURRENT"})
+                self.assertEqual(result["status"], "FEEDBACK_PENDING")
+                self.assertEqual(result["formal_write_count"], 0)
+                self.assertEqual([p.read_bytes() for p in files], before)
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute("UPDATE entries SET data=? WHERE item='flock'", (json.dumps(dict(translations=["一群"])),))
+        self.assertEqual(feedback.resume_day(self.repo, self.state, DAY), ready)
+
+    def test_card_change_during_render_cannot_seal_a_stale_ready_page(self):
+        path, document = self.lexicon_day()
         render = evening_render.render
 
         def interrupted(*args):
@@ -309,7 +358,7 @@ class FeedbackReadbackTests(MemoryFixture):
         ready = feedback.resume_day(self.repo, self.state, DAY)
         self.assertEqual(ready["status"], "READY")
         self.assertEqual(ready["card_readback"]["captures"], 1)
-        self.assertEqual(ready["scope_sha256"], scope["scope_sha256"])
+        self.assertEqual(ready["scope_sha256"], document["scope_sha256"])
         self.assertIn("30 分钟复盘", Path(ready["page"]).read_text(encoding="utf-8"))
         self.assertEqual(ready, feedback.resume_day(self.repo, self.state, DAY))
         with closing(sqlite3.connect(path)) as db, db:
@@ -491,6 +540,9 @@ class FeedbackSemanticsTests(unittest.TestCase):
         self.assertEqual(words, [dict(form="flocks", offset=4, meaning="一群", source="dictionary")])
         self.db.execute("INSERT INTO occurrences VALUES ('flocks','flocking','main','verified')")
         self.assertEqual(feedback._glosses(self.db, "Two flocks."), [])
+        for data in ({}, {"translations": []}):
+            self.db.execute("UPDATE entries SET data=? WHERE item='flock'", (json.dumps(data),))
+            self.assertEqual(feedback._glosses(self.db, "A flock."), [])
 
     def test_phrase_cannot_silently_lose_a_word_on_a_new_publication(self):
         self.entry["terms"][1].pop("parts")

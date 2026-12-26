@@ -358,7 +358,11 @@ def _read_capture(state, path):
         validate_event(event)
     except ValidationError:
         candidates = event.get("candidates")
+        signals = event.get("observed_signals", [])
         if (event.get("schema_version") != LEGACY_EVENT_SCHEMA_VERSION
+                or not isinstance(event.get("source"), dict)
+                or not isinstance(event.get("learning"), dict)
+                or not isinstance(signals, list) or not all(isinstance(s, dict) for s in signals)
                 or not isinstance(candidates, list) or not all(isinstance(c, dict) for c in candidates)):
             raise
         identity = migration_receipt_identity(event, file_sha256(path))
@@ -385,7 +389,9 @@ def _day_card_readback(repo, state, day):
     events = []
     for path in sorted((state / "events" / day).glob("*.json")):
         event = _read_capture(state, path)
-        if event["event_id"] != path.stem or parse_iso_date(event["occurred_at"]) != day:
+        occurred_at = event.get("occurred_at")
+        if (event["event_id"] != path.stem or not isinstance(occurred_at, str)
+                or parse_iso_date(occurred_at) != day):
             raise ValidationError("daily capture identity or date changed")
         events.append(event)
     captures = quick_capture_projection_binding(
@@ -544,6 +550,26 @@ def _structure(sentence, raw_nodes):
     return list(nodes.values())
 
 
+class _UnreadableOriginal(ValidationError):
+    """A source verification failure cannot be fixed by editing the author draft."""
+
+
+def _dictionary_translations(data):
+    """An absent gloss is ordinary. Malformed data must not replace a verified page."""
+    if not isinstance(data, (str, bytes)):
+        raise _UnreadableOriginal("invalid dictionary entry")
+    try:
+        entry = json.loads(data)
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise _UnreadableOriginal("unreadable dictionary entry") from exc
+    if not isinstance(entry, dict):
+        raise _UnreadableOriginal("dictionary entry must be an object")
+    translations = entry.get("translations", [])
+    if not isinstance(translations, list) or any(not isinstance(item, str) for item in translations):
+        raise _UnreadableOriginal("dictionary translations must be a list of strings")
+    return translations
+
+
 def _glosses(conn, sentence, supplied=None):
     """Bind optional context glosses by token offset, filling gaps with labelled dictionary glosses."""
     tokens = {m.start(): m.group() for m in WORD.finditer(sentence)}
@@ -578,7 +604,7 @@ def _glosses(conn, sentence, supplied=None):
                     row = conn.execute("SELECT data FROM entries WHERE item=?", (lemmas[0][0],)).fetchone()
             if not row:
                 continue
-            for value in json.loads(row[0]).get("translations", []):
+            for value in _dictionary_translations(row[0]):
                 try:
                     meaning = chinese_text(value)
                 except ValidationError:
@@ -586,10 +612,6 @@ def _glosses(conn, sentence, supplied=None):
                 glosses[start] = dict(form=form, offset=start, meaning=meaning, source="dictionary")
                 break
     return [glosses[i] for i in sorted(glosses)]
-
-
-class _UnreadableOriginal(ValidationError):
-    """A source verification failure cannot be fixed by editing the author draft."""
 
 
 def _check_semantics(repo, state, group, entry, conn, roots, *, restoring=False):
