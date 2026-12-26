@@ -92,7 +92,7 @@ def verified(repo, root, state):
     return source
 
 
-def sentence_round(repo, root, ctx, key, unit):
+def sentence_round(repo, root, ctx, key, unit, *, prepare=None):
     """Read one verified original and the active chat's write preconditions together."""
     with database(root, key) as db:
         state = head(db)
@@ -100,14 +100,37 @@ def sentence_round(repo, root, ctx, key, unit):
             raise ValidationError("article_unavailable")
         if state["session"] != ctx.session:
             raise ValidationError("new_attempt_required")
-        article = verified(repo, root, state)
-        source = article["sections"].get(unit)
-        if source is None or "text" not in source:
+        if unit not in state["originals"]:
+            raise ValidationError("original_outside_scope")
+        if not unit.startswith("S"):
             raise ValidationError("original_sentence_required")
+        receipt = metadata(state)
+        binding = state["binding"]
+        extra = {}
+        if prepare is None:
+            article = verified(repo, root, state)
+            source = article["sections"].get(unit)
+            if source is None or "text" not in source:
+                raise ValidationError("original_sentence_required")
+        else:
+            from .util import sentence_sha256
+            # The context reader verifies the same live record and original in
+            # one bounded unit query. Do not open and segment the article again.
+            if (binding["source_id"] != key or object_sha256(binding) != state["source_version"]
+                    or key.startswith("TEMP-")):
+                raise ValidationError("diagram context requires the current indexed article")
+            prepared = prepare(binding, receipt)
+            scope = prepared["scope"]
+            if (scope["kind"] != "article" or scope["unit_id"] != unit
+                    or any(scope.get(k) != v for k, v in binding.items())):
+                raise ValidationError("diagram_context_mismatch")
+            source = dict(text=prepared["sentence"], text_sha256=scope["text_sha256"],
+                          paragraph_id=prepared["paragraph_id"], sentence_sha256=sentence_sha256(prepared["sentence"]))
+            extra = {k: prepared[k] for k in ("memory", "vocabulary", "context_path", "sense_fields") if k in prepared}
         section = saved_section(db, state, unit)
         user = ctx.current_user()
         return {
-            **metadata(state), "binding": article["binding"],
+            **receipt, **extra, "binding": binding,
             "unit_id": unit, **source, "stage": section["stage"],
             "message_id": user["message_id"], "turn_id": ctx.turn_id,
         }
@@ -131,6 +154,17 @@ def initialize(article, ctx, data, previous=None):
             "access_epoch":uuid4().hex, "session":ctx.session, "start_line":ctx.current_user()["metadata"]["rollout_line"],
             "active_unit_id":uid, "originals":allowed, "sections":{}, "section_hashes":{},
             "revision":previous["revision"] + 1 if previous else 1}
+
+
+def _check_context_grants(changes):
+    """A permission change invalidates the old receipt regardless of block order."""
+    if not any(isinstance(c, dict) and c.get("role") in ("protect", "question_request") for c in changes):
+        return
+    from .diagram_context import _read_context
+    for change in changes:
+        if isinstance(change, dict) and change.get("context"):
+            if "article_receipt" in _read_context(Path(change["context"])):
+                raise ValidationError("article context revision or permission changed")
 
 
 def apply(repo, root, ctx, data):
@@ -214,9 +248,12 @@ def apply(repo, root, ctx, data):
                     state["catalog_mapping"] = {"binding":target["binding"], "units":mapped}
                     state["revision"] += 1
                 else:
+                    # Bind any prepared figure to the revision before this patch.
+                    ctx.article_receipt = metadata(state)
                     changes = data.get("changes")
                     if not isinstance(changes, list) or not 1 <= len(changes) <= 64:
                         raise ValidationError("bounded_section_patch_required")
+                    _check_context_grants(changes)
                     next_unit = data.get("active_unit_id", state["active_unit_id"])
                     allowed = originals(article, data.get("originals", []), next_unit)
                     state["originals"] = list(dict.fromkeys([*state["originals"], *allowed]))

@@ -28,7 +28,7 @@ def _question_scope_matches(question_id: str, questions: list[str], units: list[
     # Older full-review packages use their first question as the file-level
     # label for a range of questions. That label establishes article scope only.
     return set(questions) == {question_id} and all(
-        len(set(_QUESTION_IN_UNIT.findall(unit.upper()))) <= 1 for unit in units)
+        set(_QUESTION_IN_UNIT.findall(unit.upper())) <= {question_id.upper()} for unit in units)
 
 
 def _time(value: str, *, end_of_day: bool = False) -> datetime:
@@ -45,6 +45,16 @@ def _scoped(episode: dict[str, Any], source_id: str | None, unit_id: str | None,
             question_id: str | None = None, *, language_container: bool = False) -> bool:
     if not (source_id or unit_id or question_id):
         return True
+    # Legacy callers can name the tab without passing a separate question_id.
+    # A matching unit string cannot override a conflicting question or sibling tab.
+    tab = re.fullmatch(r"(Q[1-9][0-9]*)(?:-(STEM|[A-D]))?", unit_id or "")
+    if tab:
+        questions = episode["question_ids"] or [tab[1]]
+        if (not source_id or (question_id and question_id != tab[1])
+                or not _question_scope_matches(tab[1], questions, episode["unit_ids"])
+                or (tab[2] and any(other != unit_id and re.fullmatch(r"Q[0-9]+-(?:STEM|[A-D])", other)
+                                   for other in episode["unit_ids"]))):
+            return False
     bindings = episode.get("bindings", [])
     if bindings:
         # One observation can cite multiple contexts. Its prose cannot be
@@ -100,9 +110,11 @@ def _reviewed_reading_unit(witness, scope, source_id, unit_id, question_id, *, p
         return False
     if unit_id.startswith("Q"):
         return (authorized and question_id == unit_id.split("-")[0]
-                and set(scope["question_ids"]) <= {question_id})
+                and set(scope["unit_ids"]) <= {unit_id, question_id, article, source}
+                and _question_scope_matches(question_id, scope["question_ids"], scope["unit_ids"]))
     # Only an already public language observation may be read back in its source sentence.
-    return not protected and question_id is None and re.fullmatch(r"S\d+", unit_id) is not None
+    return (not protected and question_id is None and not scope["question_ids"]
+            and re.fullmatch(r"S\d+", unit_id) is not None)
 
 
 def _article_only(episode: dict[str, Any], source_id: str, container_id: str) -> bool:
@@ -113,17 +125,22 @@ def _article_only(episode: dict[str, Any], source_id: str, container_id: str) ->
         and set(binding["unit_ids"]) <= {container_id, source_id} for binding in bindings))
 
 
-def _lexical_article(episode: dict[str, Any], source_id: str, container_id: str) -> tuple[str, str] | None:
-    """Match one unambiguous article across all verified bindings, never a question or an unscoped note."""
+def _lexical_article(episode: dict[str, Any], source_id: str, container_id: str,
+                     unit_id: str) -> tuple[str, str] | None:
+    """A prior example must precede the current passage or sentence in reading order."""
     bindings = episode["bindings"]
-    if not bindings or episode["question_ids"]:
+    if not bindings or episode["question_ids"] or not re.fullmatch(r"S\d+", unit_id):
         return None
-    families = (r"EXAM-READING-\d{4}-T\d+", r"RAW-ARTICLE-[\w-]+")
+    families = (r"EXAM-READING-(\d{4})-T([1-4])", r"RAW-ARTICLE-[\w-]+")
     for pattern in families:
-        current = next((s for s in (source_id, container_id) if re.fullmatch(pattern, s)), None)
-        if not current:
+        current_ids = {s for s in (source_id, container_id) if re.fullmatch(pattern, s)}
+        if not current_ids:
             continue
+        if len(current_ids) != 1:
+            return None
+        current, = current_ids
         articles = set()
+        sentences = set()
         for binding in bindings:
             sources = set(binding["source_ids"])
             ids = {s for s in sources if re.fullmatch(pattern, s)}
@@ -135,11 +152,20 @@ def _lexical_article(episode: dict[str, Any], source_id: str, container_id: str)
                         for unit in binding["unit_ids"])):
                 return None
             articles.update(ids)
+            sentences.update(int(s[1:]) for s in binding["unit_ids"] if re.fullmatch(r"S\d+", s))
         else:
-            if len(articles) != 1:
+            if len(articles) != 1 or not sentences or min(sentences) < 1:
                 return None
             prior = articles.pop()
-            return ("same_article" if prior == current else "other_article", prior)
+            if prior == current:
+                return ("same_article", prior) if max(sentences) < int(unit_id[1:]) else None
+            # Raw capture IDs have no established cross-article reading order.
+            if pattern == families[0]:
+                previous = tuple(map(int, re.fullmatch(pattern, prior).groups()))
+                boundary = tuple(map(int, re.fullmatch(pattern, current).groups()))
+                if previous < boundary:
+                    return "other_article", prior
+            return None
     return None
 
 
@@ -537,10 +563,15 @@ def query_memory_context(repo: Path, state: Path, *, keys: list[str] | None = No
         except (OSError, ValueError, TypeError, AttributeError, ValidationError):
             result.update(status="unavailable", unavailable=[{"reason": "historical_publication_unavailable"}])
             return _fit(result, max_bytes)
-    def changed(payload: dict[str, Any]) -> dict[str, Any]:
+
+    def review_closed() -> bool:
+        from .question_scope import review_withdrawn
+        return review_withdrawn(source_id, question_id, repo=repo)
+
+    def changed(payload: dict[str, Any], reason: str = "memory_state_changed_during_query") -> dict[str, Any]:
         matched = [point for point in payload["matched"] if point.get("role") == "explicit_preference"]
         return {**payload, "matched": matched, "status": "partial" if matched else "pending",
-                "pending": [*payload["pending"], {"reason": "memory_state_changed_during_query"}],
+                "pending": [*payload["pending"], {"reason": reason}],
                 "coverage": {**payload["coverage"], "points_returned": len(matched)}}
 
     def finish(payload: dict[str, Any], *, check_state: bool = False) -> dict[str, Any]:
@@ -574,6 +605,10 @@ def query_memory_context(repo: Path, state: Path, *, keys: list[str] | None = No
                         fit["coverage"].pop("evidence_bundle")
         if include_evidence and check_state and not stale and _state_identity(state) != initial_state_identity:
             return _fit(changed(payload), max_bytes)
+        # A grant can close while fetching evidence, independently of the memory index.
+        if (source_id and question_id and any(p.get("visibility") == "protected" for p in fit["matched"])
+                and review_closed()):
+            return _fit(changed(payload, "question_review_withdrawn_during_query"), max_bytes)
         return fit
     pref_requested = _PREFERENCE_ID in ids or "preference:" + _PREFERENCE_ID in ids
     if query and not keys and not ids and any(term in query for term in ("偏好", "答案公开", "图解", "选项按钮")):
@@ -677,6 +712,7 @@ def query_memory_context(repo: Path, state: Path, *, keys: list[str] | None = No
         candidates.extend(item for item in native if item[2] != "exact_label_candidate")
         seen, eligible = set(), 0
         claims = None
+        review_allowed = None
         for key, exact, method in candidates:
             if key in seen:
                 continue
@@ -721,6 +757,10 @@ def query_memory_context(repo: Path, state: Path, *, keys: list[str] | None = No
                               else "question_requires_source_scope")
                     result["unavailable"].append({"key": key, "reason": reason})
                 continue
+            if protected and authorized and source_id:
+                if review_allowed is None:
+                    review_allowed = not review_closed()
+                authorized = review_allowed
             if protected and not authorized:
                 if exact:
                     result["unavailable"].append({"key": key, "reason": "protected"})
@@ -774,7 +814,7 @@ def query_memory_context(repo: Path, state: Path, *, keys: list[str] | None = No
                 elif (diagram and article_container_id and not question_id and method == "exact_key"
                       and key.startswith(("word:", "phrase:")) and not protected
                       and audit.get("status") == "verified"):
-                    match = _lexical_article(scoped, source_id, article_container_id)
+                    match = _lexical_article(scoped, source_id, article_container_id, unit_id)
                     if match:
                         episode["article_label"] = match[1]
                         (article_observations if match[0] == "same_article" else other_article_observations).append(episode)
