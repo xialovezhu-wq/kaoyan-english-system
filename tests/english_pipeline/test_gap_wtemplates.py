@@ -147,6 +147,50 @@ class WritingEvidenceTests(unittest.TestCase):
         with self.assertRaises(ValidationError):
             templates._forecast_scenes(self.repo, [prior], "v1")
 
+    def test_core_only_and_unmatched_scenes_still_require_the_bank_edition(self):
+        self.bank["sources"] = {"corpus": "wrong"}
+        self.bank["predictions"]["P01"]["reading"] = []
+        angle = self.catalog["directions"]["F27-A"]
+        for ids in (["F1", "F2"], ["F1", "F2", "N"]):
+            angle["term_ids"] = ids
+            with self.subTest(ids=ids), self.assertRaises(ValidationError):
+                self.select("F27-A")
+        with self.assertRaises(ValidationError):
+            self.select("P01")
+        self.assertEqual(self.select(), [])
+        self.bank["sources"]["corpus"] = "v1"
+        current, old = self.select("F27-A", "P01")
+        self.assertEqual(current["reading_scenes"], [])
+        self.assertEqual(old["reading_scenes"], [])
+        self.assertEqual(current["theme_words"][0]["reading_exact"]["Clean air"]["hits"], 3)
+        # Legacy banks and unversioned indexes have no edition claim to cross-check.
+        del self.bank["sources"]
+        with self.db:
+            self.db.execute("UPDATE meta SET name='old' WHERE name='manifest'")
+        self.assertEqual(self.select("F27-A", "P01"), [current, old])
+
+    def test_trial_cannot_mix_a_cached_skeleton_with_another_edition(self):
+        self.bank["sources"] = {"corpus": "old"}
+        with self.assertRaises(ValidationError):
+            templates.template_trial(self.repo, self.bank, "h1", ["children"])
+
+    def test_actual_inflection_rechecks_the_corpus_after_reference_binding(self):
+        self.guide["P01"]["blocks"].append(["change course", "改道"])
+        self.write(templates.GUIDE, self.guide)
+        forms = sqlite3.connect(":memory:")
+        self.addCleanup(forms.close)
+        forms.executescript("CREATE TABLE forms(surface,lemma); INSERT INTO forms VALUES('courses','course');")
+        switched = []
+        def replace_between_reads(sql):
+            if "FROM forms" in sql and not switched:
+                with self.db:
+                    self.db.execute("UPDATE meta SET value=? WHERE name='manifest'", (json.dumps({"corpus_version":"v2"}),))
+                switched.append(True)
+        forms.set_trace_callback(replace_between_reads)
+        with self.assertRaises(ValidationError):
+            templates.reference_blocks(self.repo, forms, "We change courses.", "P01", [])
+        self.assertEqual(switched, [True])
+
     def test_cached_review_rechecks_the_raw_text_even_when_the_manifest_is_unchanged(self):
         source = {"form": "clean air", "year": 2010, "text": 4, "paragraph": 1}
         entries = {ident: {"id": ident, "kind": kind, "group": group, "order": i, "en": "clean air",
@@ -393,6 +437,8 @@ class WritingEvidenceTests(unittest.TestCase):
             templates.compare_candidates(self.repo, [rows[1], {**rows[2], "position": "noun"}])
         with self.assertRaises(ValidationError):
             templates.compare_candidates(self.repo, [{**rows[1], "corpus_version": "outdated"}])
+        with self.assertRaises(ValidationError):
+            templates.compare_candidates(self.repo, rows, corpus_version="outdated")
 
     def test_review_reads_actual_sources_and_reports_unreviewed_active_templates(self):
         row = {"id": "T", "kind": "theme", "group": "nature", "order": 0, "en": "clean air",

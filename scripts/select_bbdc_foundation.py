@@ -26,6 +26,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from english_pipeline import constants as _constants
+from english_pipeline.answer_safety import contains_answer_signal
 from english_pipeline.errors import PipelineError
 from english_pipeline.events import _capture_receipt_path, validate_event
 from english_pipeline.formal import SP_HEADING_RE
@@ -1104,6 +1105,8 @@ def check_example(args: argparse.Namespace, proposal: Any) -> dict[str, Any]:
                             ("syllabus", selected.get("syllabus_ref", {}).get("item"))):
             if item and not exact_item_occurrences(example, item):
                 errors.append("no_exact_" + label + "_match")
+    if contains_answer_signal([proposal, target, selected, old_words, foundation["current_user_foundation"]]):
+        errors.append("invalid_or_protected_example")
     status = eligibility["bbdc_status"]
     if status == "ready":
         status = "reference_gap" if errors else "pending_model_review"

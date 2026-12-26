@@ -16,13 +16,17 @@ from .errors import ValidationError
 from .exam_lexicon import LEXICON_DB, WORD, connect, key
 from .review_ranges import publisher_ranges, read_question
 from .sources import build_source_catalog, resolve_article_source, plain_practice_text
-from .util import atomic_write_json, bytes_sha256, canonical_bytes, exclusive_lock, file_sha256, load_json, object_sha256, text_sha256
+from .util import atomic_write_json, bytes_sha256, exclusive_lock, file_sha256, load_json, object_sha256, text_sha256
 
 
 SCHEMA = "english_reading_preparation_v1"
 DEFAULT_OUTPUT = Path("intake/reading-preparation")
 _END = re.compile(r"[.!?][\"'’”)]*(?=\s+(?:[\"'‘“(]*[A-Z0-9]))")
 _INITIAL = re.compile(r"\b[A-Z]\.")
+# Keep numeric facts, dates, signs and units in their original positions. Only
+# well-formed thousands groups may lose their typographic separators.
+_GROUPED_NUMBER = re.compile(r"(?<![\d.,])\d{1,3}([, \u00a0\u2009\u202f])\d{3}(?:\1\d{3})*(?!\d)")
+_PAPER_TOKEN = re.compile(WORD.pattern + r"|\d+(?:\.\d+)?|\.\d+|[%‰$£€¥]|[+-](?=\s*\d)|(?<=\d)[/:](?=\d)")
 _NON_ENDINGS = (
     "Mr.", "Mrs.", "Ms.", "Dr.", "Prof.", "Sr.", "Jr.", "St.", "vs.",
     "e.g.", "i.e.", "U.S.", "U.K.", "No.", "Fig.",
@@ -476,7 +480,12 @@ def _check_2025_reading(repo, record):
         manifest = repo / "raw/reference_sources/exam_pdf_manifest.json"
         authorities = [s for s in load_json(manifest)["sources"]
                        if s["year"] == 2025 and s["role"] == "exam_paper_authority"] if manifest.is_file() else []
-        if original.get("truth_pdf") or authorities:
+        extraction = original.get("truth_extraction", {})
+        mirror = isinstance(extraction, dict) and extraction.get("passage") == "registered_paper_mirror"
+        # A mirror-backed passage may also point at a supplementary booklet.
+        # Enforce every registered paper, but do not require a nonexistent PDF
+        # registration for text explicitly sourced from a verified page mirror.
+        if authorities or (original.get("truth_pdf") and not mirror):
             if len(authorities) != 1:
                 raise ValidationError("2025 English I paper authority is missing or ambiguous")
             paper, = authorities
@@ -489,6 +498,18 @@ def _check_2025_reading(repo, record):
             papers = db.execute("SELECT id FROM papers WHERE series='I' AND year=2025").fetchall()
             if len(papers) != 1:
                 raise ValidationError("2025 English I paper is missing or ambiguous in the lexicon")
+            if mirror:
+                paper_id = papers[0][0]
+                raw = db.execute("SELECT source FROM papers WHERE id=?", (paper_id,)).fetchone()
+                page = json.loads(raw[0]) if raw else None
+                if (not isinstance(page, dict) or page.get("role") != "original_question_page_mirror"
+                        or (page.get("year"), page.get("series")) != (2025, "I")
+                        or not (original.get("paper_id") == page.get("paper_id") == paper_id)
+                        or original.get("module_id") != f"mod-section2-part-a-{number}"
+                        or not isinstance(page.get("path"), str)
+                        or not (original.get("mirror_sha256") == page.get("sha256")
+                                == file_sha256(repo / page["path"]))):
+                    raise ValidationError("original paper mirror does not match the selected passage")
             rows = db.execute("""SELECT id,text FROM units WHERE paper_id=? AND kind='passage'
                 AND scope='main' AND id LIKE ?""", (papers[0][0], prefix + "%")).fetchall()
         paragraphs = {}
@@ -497,9 +518,10 @@ def _check_2025_reading(repo, record):
             if not re.fullmatch(r"[1-9][0-9]*", suffix) or int(suffix) in paragraphs:
                 raise ValidationError("2025 English I Part A paragraph identity is ambiguous")
             paragraphs[int(suffix)] = text
-        # Ignore typesetting and paragraph splits, never borrow text from another passage.
+        # Paragraph boundaries may differ between the two transcriptions.
         def words(parts):
-            return [key(word) for part in parts for word in WORD.findall(part)]
+            text = _GROUPED_NUMBER.sub(lambda m: re.sub(r"\D", "", m[0]), " ".join(parts))
+            return [key(token) for token in _PAPER_TOKEN.findall(text.replace("−", "-"))]
 
         expected = words(p["text"] for p in record["paragraphs"])
         if (not expected or expected != words(paragraphs[i] for i in sorted(paragraphs))

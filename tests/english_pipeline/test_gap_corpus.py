@@ -126,6 +126,73 @@ class CorpusTests(unittest.TestCase):
             check()
 
 
+    def test_registered_paper_mirror_is_an_explicit_source_not_a_pdf_fallback(self):
+        sentence = "Wind energy rose by 15 percent."
+        self.passage(2025, 2, sentence)
+        path = self.repo / "local-source.html"
+        path.write_text("<html>" + sentence + "</html>")
+        self.conn.execute("ALTER TABLE papers ADD COLUMN source TEXT")
+        mirror = dict(paper_id="2025-I", series="I", year=2025, path=str(path),
+                      role="original_question_page_mirror", sha256=reading.file_sha256(path))
+        raw = self.repo / "raw/articles/exam-reading-corpus/2025/text-2.json"
+        original = dict(source_id="LOCAL", reference_id="EXAM-READING-2025-T2", year=2025,
+                        visibility="practice_safe", text_no=2, module_id="mod-section2-part-a-2",
+                        paper_id=mirror["paper_id"], mirror_sha256=mirror["sha256"],
+                        truth_extraction={"passage":"registered_paper_mirror"},
+                        truth_pdf="related-booklet.pdf", passage_paragraphs=[sentence])
+        record = dict(source_id="LOCAL",reference_id=original["reference_id"],
+                      canonical_path=raw.relative_to(self.repo).as_posix(),
+                      paragraphs=[{"text":sentence}], units=[{"kind":"article","text":sentence}])
+
+        def check(src=mirror, page=original):
+            self.conn.execute("UPDATE papers SET source=? WHERE id='2025-I'", (json.dumps(src),))
+            atomic_write_json(raw, page)
+            reading._check_2025_reading(self.repo, record)
+
+        check()
+        for edits in ({"module_id":"mod-section2-part-a-1"}, {"paper_id":"2025-II"},
+                      {"truth_extraction":{}}, {"mirror_sha256":"d"*64}):
+            with self.subTest(edits=edits), self.assertRaises(ValidationError):
+                check(page=dict(original,**edits))
+        for altered in (None, dict(mirror,year=2024), dict(mirror,series="II"),
+                        dict(mirror,role="answer_analysis"), dict(mirror,sha256="c"*64)):
+            with self.subTest(row=altered), self.assertRaises(ValidationError):
+                check(src=altered)
+        path.write_text("a replaced mirror")
+        with self.assertRaises(ValidationError):
+            check()
+        path.write_text("<html>" + sentence + "</html>")
+        # An existing PDF registration must never be bypassed by a mirror.
+        paper = self.repo / original["truth_pdf"]
+        paper.write_bytes(b"synthetic related document")
+        atomic_write_json(self.repo/"raw/reference_sources/exam_pdf_manifest.json",
+                          dict(sources=[dict(year=2025, role="exam_paper_authority",
+                                             external_path=str(paper), sha256=reading.file_sha256(paper))]))
+        check()
+        paper.write_bytes(b"changed related document")
+        with self.assertRaises(ValidationError):
+            check()
+
+    def test_2025_text_keeps_amounts_percentages_and_dates_in_order(self):
+        sentence = "On 2025-12-09, costs rose by 15.5% to $1,234,567."
+        uid = self.passage(2025, 2, sentence)
+        source = dict(reference_id="EXAM-READING-2025-T2", canonical_path="articles/synthetic.md",
+                      paragraphs=[dict(text=sentence)], units=[dict(kind="article", text=sentence)])
+
+        def check(text):
+            self.conn.execute("UPDATE units SET text=? WHERE id=?", (text, uid))
+            reading._check_2025_reading(self.repo, source)
+
+        for text in (sentence, sentence.replace("1,234,567", "1234567"), sentence.replace("1,234,567", "1 234 567"),
+                     sentence.replace("1,234,567", "1 234 567"), sentence.replace("15.5%", "15.5 %")):
+            check(text)
+        for before, after in (("15.5", "99.5"), ("15.5", "155"), ("%", ""), ("$1,234,567", "$123,456"),
+                              ("2025-12-09", "2025-09-12"), ("2025", "2024"), ("15.5", "-15.5"),
+                              ("1,234,567", "1,23,4567")):
+            with self.subTest(after=after), self.assertRaises(ValidationError):
+                check(sentence.replace(before, after))
+
+
 class ProtectedTests(unittest.TestCase):
     def setUp(self):
         self.repo = Path(self.enterContext(TemporaryDirectory())).resolve()
@@ -360,8 +427,7 @@ class SelectionTests(unittest.TestCase):
                 self.assertIn("例句", rendered)
         self.assertEqual(json.dumps(doc), original)
 
-    def test_v2_projects_only_rechecked_examples_and_each_item_fails_independently(self):
-        from english_pipeline import candidates
+    def v2_candidate(self):
         doc = self.candidate()
         item, = doc["items"]
         event = load_json(self.root / "intake/events/2031-01-01" / (item["source_event_id"] + ".json"))
@@ -377,6 +443,12 @@ class SelectionTests(unittest.TestCase):
                    observed_signals=event["observed_signals"], signal_outcomes=event["capture_coverage"]["signals"],
                    capture_coverage=event["capture_coverage"], review_exclusion_proposals=[], reactivation_proposals=[],
                    needs_user_decision=[])
+        return doc
+
+    def test_v2_projects_only_rechecked_examples_and_each_item_fails_independently(self):
+        from english_pipeline import candidates
+        doc = self.v2_candidate()
+        item, = doc["items"]
         self.assertIn(examples.EXAMPLE, candidates.render_luna_candidate(doc, repo_root=self.root))
         bad = json.loads(json.dumps(item))
         bad.update(item_id="two", sequence=2)
@@ -391,6 +463,50 @@ class SelectionTests(unittest.TestCase):
         item["card"].pop("old_word_example")
         with patch.object(examples.selector, "check_example", side_effect=AssertionError("unrequested example")):
             self.assertNotIn("example_checks", candidates.validate_luna_candidate(doc, repo_root=self.root))
+
+    def test_legacy_generated_fields_reject_answers_before_validation_and_rendering(self):
+        from english_pipeline import candidates
+        answer = "The correct answer is A."
+        example = "We study culture in our history classes and the correct answer is B."
+        for doc in (self.candidate(), self.v2_candidate()):
+            item, = doc["items"]
+            fields = dict(old_word_example=example, example_translation=answer, structure_breakdown="正确答案为Ｃ。",
+                          review_old_words=["Q31: D"], adopted_pattern="Option B is correct.")
+            for name, value in fields.items():
+                with self.subTest(schema=doc["schema_version"], field=name), patch.dict(item["card"], {name:value}):
+                    checked = candidates.validate_luna_candidate(doc, repo_root=self.root)
+                    self.assertEqual(checked["status"], "BLOCKED")
+                    self.assertIn("invalid_or_protected_example", checked["example_checks"]["one"]["errors"])
+                    rendered = candidates.render_luna_candidate(doc, repo_root=self.root)
+                    self.assertNotIn(value if isinstance(value, str) else value[0], rendered)
+                    self.assertNotIn(examples.EXAMPLE, rendered)
+                    self.assertIn("We learned about local culture.", rendered)
+            self.assertIn(examples.EXAMPLE, candidates.render_luna_candidate(doc, repo_root=self.root))
+        doc = self.candidate()
+        card = doc["items"][0]["card"]
+        card.pop("old_word_example")
+        card["example_translation"] = answer
+        self.assertEqual(candidates.validate_luna_candidate(doc, repo_root=self.root)["status"], "BLOCKED")
+        self.assertNotIn(answer, candidates.render_luna_candidate(doc, repo_root=self.root))
+        denied = self.cli(dict(examples.PROPOSAL, example=example), error=True)
+        self.assertIn("invalid_or_protected_example", denied["errors"])
+        self.assertNotIn(example, str(denied))
+
+    def test_legacy_card_withholds_protected_selector_reference_and_its_own_generated_fields(self):
+        from english_pipeline import candidates
+        run = examples.selector.check_example
+        answer = "The correct answer is A."
+        for doc in (self.candidate(), self.v2_candidate()):
+            def changed(*args):
+                result = run(*args)
+                result["evidence"]["writing_vocab_ref"]["ref"] = answer
+                return result
+            with patch.object(examples.selector, "check_example", side_effect=changed):
+                checked = candidates.validate_luna_candidate(doc, repo_root=self.root)
+                rendered = candidates.render_luna_candidate(doc, repo_root=self.root)
+                self.assertEqual(checked["status"], "BLOCKED")
+                self.assertNotIn(answer, str(checked) + rendered)
+                self.assertNotIn(examples.EXAMPLE, rendered)
 
     def test_newer_reactivation_supersedes_direct_and_bank_id_match(self):
         from english_pipeline.review_status import append_review_status_record

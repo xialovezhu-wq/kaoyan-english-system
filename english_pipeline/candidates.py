@@ -415,6 +415,8 @@ def check_handoff_example(repo, state, doc, observation, choice, *, source_artic
         checked = selector.check_example(args, {k: data[k] for k in refs if k in data})
     except (OSError, ValueError, KeyError, TypeError, PipelineError, SystemExit):
         return gap("local_selector_inputs_unavailable", "needs_reference_graph")
+    if contains_answer_signal(checked):
+        return gap("invalid_or_protected_example")
     if (not isinstance(checked, dict) or not isinstance(checked.get("errors"), list)
             or not isinstance(checked.get("degradation_path"), list) or not isinstance(checked.get("status"), str)):
         return gap("unverified_selector_result")
@@ -447,15 +449,26 @@ def check_handoff_example(repo, state, doc, observation, choice, *, source_artic
 
 def _check_card_example(candidate, item, record, root, state):
     """Replay the local selector from a frozen capture, never from supplied approval flags."""
-    from scripts import select_bbdc_foundation as selector
-
     def gap(reason, status="reference_gap"):
         return {"status": status, "errors": [reason]}
+
+    # v1 can project teaching notes and references even without an English
+    # example. Keep the original article and withhold the entire optional block.
+    grounding, card = item["grounding"], item["card"]
+    fields = [card.get(name) for name in ("old_word_example", "example_translation", "structure_breakdown",
+                                          "adopted_pattern")]
+    cues = card.get("review_old_words") or []
+    if (any(v is not None and not isinstance(v, str) for v in fields)
+            or not isinstance(cues, list) or any(not isinstance(c, str) for c in cues)
+            or contains_answer_signal([fields, cues, grounding])):
+        return gap("invalid_or_protected_example")
+    if not card.get("old_word_example"):
+        return None
+    from scripts import select_bbdc_foundation as selector
 
     if (candidate["validation"]["status"] != "PASS" or item["tier"] not in ("A", "B")
             or item["mastered_status"] != "clear"):
         return gap("not_a_selected_active_target")
-    grounding, card = item["grounding"], item["card"]
     if not isinstance(grounding, dict) or grounding.get("status") != "passed":
         return gap("missing_grounding_review")
     if str(grounding.get("naturalness_check", "")).strip().casefold() not in ("pass", "passed", "通过"):
@@ -516,6 +529,8 @@ def _check_card_example(candidate, item, record, root, state):
     old = grounding.get("old_word_sources", [])
     proposal["old_word_refs"] = [s["id"] for s in old]
     checked = selector.check_example(args, proposal)
+    if contains_answer_signal(checked):
+        return gap("invalid_or_protected_example")
     if checked["errors"]:
         return {k: checked[k] for k in ("status", "errors", "degradation_path")}
     for field, selected in checked["evidence"].items():
@@ -525,7 +540,6 @@ def _check_card_example(candidate, item, record, root, state):
                 any(row[name] != selected.get(name) for name in ("template", "item", "skeleton", "source_ref",
                                                                 "usage_constraints") if name in row)):
             return gap("changed_" + field)
-    cues = card.get("review_old_words", [])
     if (bool(cues) != bool(old) or any(row["item"] != actual["item"] or
             not any(selector.exact_item_occurrences(cue, actual["item"]) for cue in cues)
             for row, actual in zip(old, checked["old_word_sources"], strict=True))):
@@ -543,14 +557,13 @@ def validate_luna_candidate(candidate: dict[str, Any], *, state_dir: Path | None
     state = state_dir or root / "intake"
     checks = {}
     for item in candidate["items"]:
-        if not item["card"].get("old_word_example"):
-            continue
         record = records[item["sentence_record_id"]] if records else item
         try:
             check = _check_card_example(candidate, item, record, root, state)
         except (OSError, KeyError, TypeError, AttributeError, ValueError, ValidationError, SystemExit):
             check = {"status": "reference_gap", "errors": ["invalid_or_unavailable_local_foundation"]}
-        checks[item["item_id"]] = check
+        if check is not None:
+            checks[item["item_id"]] = check
     if checks:
         result["example_checks"] = checks
         if any(row["status"] != "passed" for row in checks.values()):
@@ -559,6 +572,8 @@ def validate_luna_candidate(candidate: dict[str, Any], *, state_dir: Path | None
 
 
 def _example_references(check):
+    if contains_answer_signal(check):
+        return []
     lines = ["例句依据", " · ".join(check["references"].values())]
     if check["old_word_sources"]:
         lines.extend(["复习词来源", " · ".join(f'{r["id"]}｜{r["item"]}' for r in check["old_word_sources"])])

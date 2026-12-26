@@ -11,7 +11,7 @@ from unittest.mock import patch
 from english_pipeline import writing_common as common, writing_forecast as forecast
 from english_pipeline import writing_habits as habits, writing_history as history, writing_themes as themes
 from english_pipeline.errors import ValidationError
-from english_pipeline.util import atomic_write_json, file_sha256, load_json, object_sha256
+from english_pipeline.util import atomic_write_json, file_sha256, object_sha256
 from tests.english_pipeline import test_reading_counts, test_writing_session_memory
 
 
@@ -128,20 +128,40 @@ class EvidenceTests(unittest.TestCase):
             with self.assertRaises(ValidationError):
                 themes.reference_targets(self.repo, db, "They thanked us.", [{"id":"p","span":"US"}])
 
-    def test_only_intact_registered_source_page_can_exempt_a_rare_term(self):
+    def _registered_page(self, form, text):
         from english_pipeline.writing_materials import EDITION, edition_path
-        book = {"groups":[{"id":"B","items":[{"id":"p","page":2,"en":"made progress","zh":"取得了进步"}]}],
+        book = {"groups":[{"id":"B","items":[{"id":"p","page":2,"en":form,"zh":"合成词条"}]}],
                 "sha256":"a"*64}
         atomic_write_json(self.repo / themes.BOOK, book)
         bundle = self.repo / "book"
-        (bundle / "indexes").mkdir(parents=True)
+        (bundle / "indexes").mkdir(parents=True, exist_ok=True)
         page = bundle / "page.txt"
-        page.write_text("We made progress today.")
+        page.write_text(text)
         atomic_write_json(edition_path(self.repo, EDITION), {"bundle":str(bundle), "sources":{
             "S":{"sha256":book["sha256"], "page_index":{"2":"page.md"}}}})
         row = {"source_id":"S", "source_sha256":book["sha256"], "pdf_page":2,
                "native_text_path":"page.txt", "native_text_sha256":file_sha256(page)}
         (bundle / "indexes/pages.jsonl").write_text(json.dumps(row))
+        return page
+
+    def test_registered_page_preserves_acronym_identity_and_sentence_case(self):
+        cases = [
+            ("US", "They thanked us for our help.", "The US economy expanded.", []),
+            ("us", "The US economy expanded.", "They thanked us.", []),
+            ("WHO", "Who can help?", "The WHO responded.", []),
+            ("US", "They thanked us. The US economy expanded.", "The US economy expanded.", [(4,6)]),
+            ("work", "Work matters.", "We work together.", [(3,7)]),
+            ("it", "It matters.", "We found it.", [(9,11)]),
+        ]
+        for form, text, reference, expected in cases:
+            with self.subTest(form=form, text=text), closing(sqlite3.connect(":memory:")) as db:
+                self._registered_page(form, text)
+                target, spans = themes.reference_targets(self.repo, db, reference, [{"id":"p","span":form}])
+                self.assertEqual((target[0]["source_check"], spans),
+                                 ("verified_page" if expected else "catalog_only", expected))
+
+    def test_only_intact_registered_source_page_can_exempt_a_rare_term(self):
+        page = self._registered_page("made progress", "We made progress today.")
         def bind():
             with closing(sqlite3.connect(":memory:")) as db:
                 return themes.reference_targets(self.repo, db, "We made progress.", [{"id":"p","span":"made progress"}])

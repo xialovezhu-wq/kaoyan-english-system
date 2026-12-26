@@ -39,6 +39,16 @@ def tokens(text):
     return [key(m.group()) for m in WORD.finditer(text)]
 
 
+def _literal_matches(text, phrase):
+    """Allow ordinary sentence capitalization, but retain the lexicon's acronym distinctions."""
+    expected = tokens(phrase)
+    if expected:
+        pattern = r"(?<![\w'’-])" + re.escape(phrase) + r"(?![\w'’-])"
+        for match in re.finditer(pattern, text, re.I):
+            if tokens(match.group()) == expected:
+                yield match
+
+
 def _page_check(repo, digest, page, printed):
     """A catalog locator alone cannot attest the words on a physical page."""
     if type(page) is not int or page < 1 or not isinstance(digest, str) or not digest:
@@ -65,7 +75,7 @@ def _page_check(repo, digest, page, printed):
     except FileNotFoundError:
         return "catalog_only"
     fragment = " ".join(printed.split())
-    if not re.search(r"(?<![\w'’-])" + re.escape(fragment) + r"(?![\w'’-])", original, re.I):
+    if not any(_literal_matches(original, fragment)):
         return "catalog_only"
     return "verified_page"
 
@@ -99,8 +109,7 @@ def reference_targets(repo, db, reference, requested):
                         and all(same_form(db, x, y) for x, y in zip(tokens(form), b))), None)
         if matched is None:
             raise ValidationError("所引英文与讲义词条不符：" + entry["id"])
-        matches = [m for m in re.finditer(r"(?<![\w'’-])" + re.escape(span) + r"(?![\w'’-])", reference, re.I)
-                   if tokens(m.group()) == b]
+        matches = list(_literal_matches(reference, span))
         if not matches:
             raise ValidationError("备课英文里缺少所引词条：" + entry["id"])
         digest = target.get("source_sha256") or book["sha256"]

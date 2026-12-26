@@ -1,6 +1,6 @@
 """Coach-side writing choices, syllabus and reading evidence. Learner events stay with their native writer."""
 from collections import defaultdict
-from contextlib import closing
+from contextlib import closing, contextmanager
 from copy import deepcopy
 from datetime import date, timedelta
 from pathlib import Path
@@ -86,7 +86,16 @@ def _same_use(runs, lemmas, review):
             "hits": len(accepted), "texts": len(texts), "examples": accepted}
 
 
-def compare_candidates(repo, reviews):
+@contextmanager
+def _bank_corpus(repo, version):
+    """Keep freshly counted forms in the same edition as the supplied template bank."""
+    with closing(connect(repo / LEXICON_DB)) as source:
+        if version is not None and source_version(source) != version:
+            raise ValidationError("本题与模板所用阅读语料版次不同")
+        yield source
+
+
+def compare_candidates(repo, reviews, *, corpus_version=None):
     """Rank one coach-verified function. Read raw, merged and same-use counts independently."""
     if (not isinstance(reviews, list) or not reviews or
             any(not isinstance(row, dict) or any(not isinstance(row.get(k), str) or not row[k].strip()
@@ -97,7 +106,7 @@ def compare_candidates(repo, reviews):
     if any(" ".join(WORD.findall(r["form"])) != r["form"] for r in normalized):
         raise ValidationError("候选须是可以连续核对的英文词块")
     forms = {w for r in normalized for w in [r["form"], *r["form"].split()]}
-    with closing(connect(repo / LEXICON_DB)) as source:
+    with _bank_corpus(repo, corpus_version) as source:
         version = source_version(source)
         if any(r.get("corpus_version", version) != version for r in normalized):
             raise ValidationError("候选核定所用正文版本已变化")
@@ -648,7 +657,7 @@ def template_trial(repo, bank, event_id, fills=None, *, incoming_letter=None):
         complete = SLOT.sub(lambda _: next(parts), item["expression"])
         expressions = language(complete)["forms"]
         forms = {w for f in expressions for w in [f, *f.split()]}
-        with closing(connect(repo / LEXICON_DB)) as source:
+        with _bank_corpus(repo, bank.get("sources", {}).get("corpus")) as source:
             counts = {"terms": {**bank["terms"], **reading_counts(source, forms)},
                       "exact_terms": {**bank["exact_terms"], **reading_counts(source, forms, exact=True)}}
         result["completed_evidence"] = [proof(counts, f, cores=item["phrases"]) for f in expressions]
@@ -705,7 +714,7 @@ def reference_blocks(repo, db, reference, prediction, phrases):
     missing = {b["actual_form"] for b in bound if b["actual_form"] not in bank["exact_terms"]}
     if missing:
         forms = missing | {w for f in missing for w in f.split()}
-        with closing(connect(repo / LEXICON_DB)) as source:
+        with _bank_corpus(repo, bank.get("sources", {}).get("corpus")) as source:
             actual_counts = {"terms": reading_counts(source, forms),
                              "exact_terms": reading_counts(source, forms, exact=True)}
     for row in bound:
@@ -799,11 +808,11 @@ def _forecast_scenes(repo, selections, corpus_version):
             for form, exact in word["reading_exact"].items():
                 if exact["hits"] and exact["examples"]:
                     candidates.append((item, word, form, exact))
-    if not candidates and not reviewed:
+    # A core-only selection still combines fresh frequencies and cached evidence.
+    # Unversioned legacy banks may omit the corpus if no scene needs a readback.
+    if not selections or (corpus_version is None and not candidates and not reviewed):
         return
-    with closing(connect(repo / LEXICON_DB)) as source:
-        if corpus_version is not None and source_version(source) != corpus_version:
-            raise ValidationError("本题场景与模板所用阅读语料版次不同")
+    with _bank_corpus(repo, corpus_version) as source:
         ids = [uid for _, _, _, e in candidates for uid in e["examples"]]
         passages = vocabulary.paragraphs(source, [*ids, *(ref["unit_id"] for ref in reviewed)])
         # An index can be replaced between forecast selection and source retrieval.
@@ -928,7 +937,8 @@ def lookup(repo, state, *, prediction=None, query=None, trial=None, candidates=N
             raise ValidationError("试套须指定已选模板和对应的实填片段")
         result["trial"] = template_trial(repo, bank, **trial)
     if candidates is not None:
-        result["ranked_candidates"] = compare_candidates(repo, candidates)
+        result["ranked_candidates"] = compare_candidates(repo, candidates,
+                                                         corpus_version=bank.get("sources", {}).get("corpus"))
     if forecast:
         result["active_forecast"] = {"edition": forecast["edition"], "source": forecast["source"],
                                      "counts": forecast["counts"], "directions": len(forecast["directions"])}
