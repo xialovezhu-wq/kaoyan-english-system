@@ -192,6 +192,39 @@ class CorpusTests(unittest.TestCase):
             with self.subTest(after=after), self.assertRaises(ValidationError):
                 check(sentence.replace(before, after))
 
+    def test_2025_numeric_suffixes_keep_units_clock_markers_and_magnitudes(self):
+        sentence = "Costs fell by 15% while weight rose from 5kg to 15kg."
+        uid = self.passage(2025, 2, sentence)
+
+        def check(original, indexed):
+            self.conn.execute("UPDATE units SET text=? WHERE id=?", (indexed, uid))
+            reading._check_2025_reading(self.repo, dict(
+                reference_id="EXAM-READING-2025-T2", canonical_path="articles/synthetic.md",
+                paragraphs=[dict(text=original)], units=[dict(kind="article", text=original)]))
+
+        check(sentence, sentence)
+        check(sentence, sentence.replace("kg", " kg"))
+        check(sentence.replace("kg", " kg"), sentence)
+        for before, after in (("5kg", "5lb"), ("5kg", "5g"), ("5kg", "5"), ("15kg", "15 g")):
+            with self.subTest(after=after), self.assertRaises(ValidationError):
+                check(sentence, sentence.replace(before, after, 1))
+
+        for original, spaced, changed in (
+            ("9:30am", "9:30 AM", "9:30pm"),
+            ("9:30 p.m.", "9:30PM", "9:30 a.m."),
+            ("2h30min", "2 h 30 min", "2h30s"),
+            ("1,024MB", "1024 MB", "1,024GB"),
+            ("5MW", "5 MW", "5mW"),
+            ("12Mbps", "12 Mbps", "12MBps"),
+            ("2.5million", "2.5 million", "2.5billion"),
+            ("5M", "5 M", "5m"),
+            ("25µg", "25 μg", "25g"),
+        ):
+            with self.subTest(original=original):
+                check("Reported " + original, "Reported " + spaced)
+                with self.assertRaises(ValidationError):
+                    check("Reported " + original, "Reported " + changed)
+
 
 class ProtectedTests(unittest.TestCase):
     def setUp(self):
