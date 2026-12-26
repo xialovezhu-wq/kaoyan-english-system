@@ -467,19 +467,21 @@ async function poll(g) {
   if (g !== generation || document.hidden) return;
   busy = true; queued = false;
   const controller = new AbortController(); aborter = controller;
+  // A source can be invalidated without replacing the current event stream.
+  const current = () => g === generation && aborter === controller && !document.hidden;
   const timeout = setTimeout(() => controller.abort(), 2600);
   try {
     const query = meta ? "?since=" + meta.revision + "&epoch=" + meta.access_epoch : "";
     const response = await fetch(base + "/projection" + query, {cache:"no-store",signal:controller.signal});
     if (!response.ok) throw Error("scope");
     const next = await response.json();
-    if (g !== generation || document.hidden) return;
+    if (!current()) return;
     if (next.entity_key !== key) throw Error("entity changed");
     if (!meta || next.access_epoch !== meta.access_epoch) {
       const head = await fetch(base + "/revision", {cache:"no-store",signal:controller.signal});
       if (!head.ok) throw Error("revision unavailable");
       const latest = await head.json();
-      if (g !== generation || document.hidden) return;
+      if (!current()) return;
       if (["entity_key","source_version","attempt_id","access_epoch","revision","content_hash"].some(k => latest[k] !== next[k]))
         throw Error("scope changed");
     }
@@ -519,15 +521,18 @@ async function poll(g) {
       } else if (reset && location.hash && !location.hash.startsWith("#sd?")) {
         const [unit,version,sha,question]=location.hash.slice(1).split("~");
         if (version) {
-          const row=memory.get(unit);
+          const row=memory.get(unit), navigation=diagramRequest;
           const bytes=typeof row?.text==="string" ? await crypto.subtle.digest("SHA-256",new TextEncoder().encode(row.text)) : null;
-          const digest=bytes && Array.from(new Uint8Array(bytes),b=>b.toString(16).padStart(2,"0")).join("");
-          if (version===next.source_version && sha===digest && (!question || memory.has(question))) jump(unit,true);
-          else by("version").textContent="原句版本或授权已变化";
+          if (!current() || meta !== next) return;
+          if (navigation === diagramRequest) {
+            const digest=bytes && Array.from(new Uint8Array(bytes),b=>b.toString(16).padStart(2,"0")).join("");
+            if (version===next.source_version && sha===digest && (!question || memory.has(question))) jump(unit,true);
+            else by("version").textContent="原句版本或授权已变化";
+          }
         } else if (!y) jump(unit);
       }
       await new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)));
-      if (g !== generation || document.hidden) return;
+      if (!current() || meta !== next) return;
       document.documentElement.dataset.revision = String(next.revision);
       document.documentElement.dataset.renderedRevision = String(next.revision);
       performance.clearMarks("english-revision-painted");
@@ -551,7 +556,7 @@ async function poll(g) {
       saveLayout();
     }
   } catch {
-    if (g === generation) clearPage("当前阅读范围待核对，连接恢复后重新读取");
+    if (g === generation && aborter === controller) clearPage("当前阅读范围待核对，连接恢复后重新读取");
   } finally {
     clearTimeout(timeout);
     if (g === generation && !document.hidden) {
@@ -580,7 +585,9 @@ function resume() {
     if (meta?.content_hash !== update.content_hash || update.page_version !== document.documentElement.dataset.pageVersion) wake(g);
   });
   stream.addEventListener("invalidated", () => {
-    if (g === generation) { clearPage("当前来源已更新"); wake(g); }
+    if (g !== generation) return;
+    aborter?.abort(); aborter = null;
+    clearPage("当前来源已更新"); wake(g);
   });
   stream.onerror = () => wake(g);
   wake(g);
