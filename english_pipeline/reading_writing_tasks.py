@@ -62,6 +62,29 @@ def source_return(repo, runtime, ref):
                 question_id=question, sentence_sha256=sentence["text_sha256"])
 
 
+def _expanded_completion(text):
+    """Check the declaration separately from a courtesy and a question about what comes next."""
+    article = r"(?:本文|(?:这(?:一)?篇|本篇)(?:文章|阅读)?)(?:的内容)?"
+    speaker = r"我(?:自己)?"
+    when = r"(?:现在)?(?:已经|已|刚刚|刚才|刚)?"
+    action = r"(?:全部|都)?(?:读完|学完)"
+    topic = rf"(?:{article}[，,]?)?(?:{speaker})?{when}(?:{action}|精读结束|阅读完成)[了啦]?"
+    obj = rf"{speaker}{when}(?:把{article}{action}[了啦]?|{action}(?:了{article}|{article}[了啦]?))"
+
+    sep = r"[，,。！!](?:\r?\n)?"
+    thanks = r"(?:谢谢(?:你|您|老师)?|多谢)"
+    opening = rf"(?:(?:好的?|嗯|{thanks}){sep})?"
+    step = r"(?:(?:开始|接着|继续)(?:写作(?:练习)?|练习)|继续(?:下一篇)?|下一篇)"
+    request = rf"(?:请|可以|接下来)?{step}[吧了]?"
+    question = rf"(?:可以{step}吗|(?:下一步|接下来)(?:呢|做什么))[？?]?"
+    closing = rf"(?:{sep}{thanks})?(?:(?:{sep}{request})?(?:[。！!]+|\.)?|{sep}{question})"
+
+    body = re.sub(r"[ \t\u3000]+", "", text.strip())
+    match = re.fullmatch(rf"{opening}(?P<claim>{topic}|{obj}){closing}", body)
+    # A later 可以开始练习了 cannot supply the missing completion marker in the claim.
+    return bool(match and re.search(r"[了啦已刚]", match["claim"]))
+
+
 def completion(repo, ref, runtime=None):
     if "completion_message" in ref:
         from .writing_sources import read_source, digest_message
@@ -73,12 +96,17 @@ def completion(repo, ref, runtime=None):
             state=head(db)
             opened=db.execute("SELECT min(written_at) FROM revisions WHERE attempt=?",(state["attempt_id"],)).fetchone()[0]
         row=next((m for m in tr.messages if m["message_id"]==mark["message_id"] and m["role"]=="user"),None)
+        # A verbatim excerpt may omit a negation, question or another article's name.
+        statement = r"(?:这篇|本篇|这篇阅读|本篇阅读|这篇文章)?(?:我)?(?:已|已经)?(?:读完了?|学完了?|精读结束了?|阅读完成了?)"
         check(state["session"]==tr.native and row and digest_message(row)==mark["sha256"]
               and datetime.fromisoformat(row["created_at"].replace("Z","+00:00")).timestamp()>=opened
               and isinstance(mark.get("quote"),str) and mark["quote"] in row["content"]
-              and re.fullmatch(r"(?:这篇|本篇|这篇阅读|本篇阅读|这篇文章)?(?:我)?(?:已|已经)?(?:读完了?|学完了?|精读结束了?|阅读完成了?)",mark["quote"].strip()),
+              and re.fullmatch(statement, mark["quote"].strip()),
               "learner completion must bind this article, attempt and exact original message")
         check(ref["completion_id"]==object_sha256([state["attempt_id"],mark["sha256"]]),"completion identity mismatch")
+        check(re.fullmatch(statement + r"(?:[。！!]+|\.)?", row["content"].strip())
+              or _expanded_completion(row["content"]),
+              "learner completion requires a standalone affirmative message")
         return ref["completion_id"]
     date, ident = ref["completion_day"], checked_id(ref["completion_id"])
     check(re.fullmatch(r"\d{4}-\d\d-\d\d", date), "invalid reading completion date")
