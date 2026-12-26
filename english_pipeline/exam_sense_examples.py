@@ -7,7 +7,8 @@ import sqlite3
 
 from .answer_safety import contains_answer_signal
 from .errors import ValidationError
-from .exam_lexicon import LEXICON_DB, WORD, connect, key
+from .exam_lexicon import (LEXICON_DB, WORD, connect, key, validate_example_source, validate_teaching_meaning,
+                           vocabulary_key, vocabulary_references)
 from .reading_preparation import DEFAULT_OUTPUT, _sentences, query
 
 
@@ -157,11 +158,46 @@ def example_diagram(row, layout, prepare_example):
     return diagram
 
 
+def _teaching_examples(repo, entry, sentence):
+    """Keep complete examples on refresh without exposing stale or unfinished rows."""
+    meanings = entry.get("meanings", [])
+    if contains_answer_signal(meanings):
+        raise ValidationError("protected_teaching_example")
+    checked = []
+    reference = entry.get("reference")
+    # A saved public diagram omits dictionary senses. Reopen the original index
+    # only for such rows, and never replace a present but conflicting reference.
+    if (isinstance(reference, dict) and "senses" not in reference and reference.get("status") == "ready"
+            and reference.get("corpus_version") and isinstance(meanings, list)
+            and any(isinstance(m, dict) and str(m.get("source", "")).startswith("oewn-") for m in meanings)):
+        try:
+            fresh = vocabulary_references([entry], db=repo / LEXICON_DB)[vocabulary_key(entry)]
+            if (fresh.get("status") == "ready" and fresh.get("item") == reference.get("item")
+                    and fresh.get("corpus_version") == reference["corpus_version"]):
+                reference = fresh
+        except (KeyError, TypeError, ValueError):
+            pass
+    if isinstance(meanings, list):
+        for meaning in meanings:
+            try:
+                validate_teaching_meaning(meaning)
+                validate_example_source(meaning, sentence, reference)
+            except ValueError:
+                continue
+            checked.append(meaning)
+    return checked
+
+
 def attach(repo, model, source_id, unit, supplied=None, *, prepare_example):
     entries = [w for n in model["nodes"] for field in ("vocabulary", "comparison_vocabulary")
                for w in n.get(field, [])]
     if not entries:
         return
+    if model.get("translation_protected") or any(
+            (node.get("vocabulary") or node.get("comparison_vocabulary"))
+            and (node.get("translation_protected") or any(p.get("translation_protected") for p in node.get("parts", [])))
+            for node in model["nodes"]):
+        raise ValidationError("protected_teaching_example")
     supplied = {} if supplied is None else supplied
     if not isinstance(supplied,dict) or set(supplied) - {key(e["item"]) for e in entries}:
         raise ValidationError("exam_examples_outside_current_vocabulary")
@@ -176,10 +212,10 @@ def attach(repo, model, source_id, unit, supplied=None, *, prepare_example):
     catalog = json.loads(path.read_text()) if path.is_file() else {}
     for entry in entries:
         entry["current_locator"] = label
-        entry["meanings"] = []
-        reference = entry.get("reference",{})
-        for field in ("senses","translations","exam_examples"):
-            reference.pop(field,None)
+        entry["meanings"] = _teaching_examples(repo, entry, model["sentence"])
+        if isinstance(entry.get("reference"), dict):
+            entry["reference"] = {k: v for k, v in entry["reference"].items()
+                                  if k not in ("senses", "translations", "exam_examples")}
         if not before:
             entry["exam_usages"] = []
     if not before:
