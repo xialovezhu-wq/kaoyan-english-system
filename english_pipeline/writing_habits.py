@@ -1,8 +1,10 @@
 """The learner's confirmed writing choices, kept separately from teaching style and performance."""
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 import re
 
+from .errors import PipelineError
 from .util import (atomic_write_bytes, canonical_bytes, atomic_write_json, exclusive_lock, file_sha256, learner_quote_at,
                    load_json, object_sha256, parse_iso_date, text_sha256)
 from .writing_sources import digest_message, valid
@@ -127,6 +129,38 @@ def current_entries(events):
     return [w for w in latest.values() if w["choice"]["action"]=="select"]
 
 
+def selection_history(events):
+    """A withdrawal closes the history of that slot, even across conversations."""
+    history = {}
+    for wrapper in sorted(events.values(), key=lambda w: (w["choice"]["at"], w["choice"]["event_id"])):
+        row = wrapper["choice"]
+        group = row["kind"], row["slot"]
+        if row["action"] == "select":
+            history.setdefault(group, []).append(row)
+        else:
+            history.pop(group, None)
+    return history
+
+
+def _previous_choices(repo, state, history, current):
+    from .writing_history import sealed_package
+    selected = history.get((current["kind"], current["slot"]), [])
+    if not selected or selected[-1]["event_id"] != current["event_id"]:
+        return []
+    previous = []
+    for row in selected[:-1]:
+        if (row.get("host"), row.get("session_id")) != (current.get("host"), current.get("session_id")):
+            continue
+        try:
+            proof = row["confirmation"]
+            root = sealed_package(repo, state, proof["package_id"], proof["package_sha256"])
+            if from_package(repo, state, root, row) == row:
+                previous.append(row)
+        except (KeyError, OSError, TypeError, ValueError, PipelineError):
+            continue
+    return previous
+
+
 def summary_text(events):
     rows = current_entries(events)
     lines = ["# 个人作文习惯", "", "先看本人已选的常用词、词组和模板。另列随课委托选练、实际练用与订正，便于改稿时沿用熟悉的表达。"]
@@ -210,7 +244,11 @@ def read_summary(repo, state, query=None, *, evidence=False, include_templates=F
     """Read the compact coach projection without parsing the journal or the Markdown mirror."""
     path=state/CURRENT
     result={"path":str(path),"items":[],"count":0}
-    with exclusive_lock((state/EVIDENCE).with_suffix(".lock")):
+    lock = (state/EVIDENCE).with_suffix(".lock")
+    # A first read or a legacy projection must not create a journal or lock.
+    # A publisher creates the lock before it can start changing the projection.
+    guarded = include_templates or lock.exists()
+    with exclusive_lock(lock) if guarded else nullcontext():
         if not path.is_file():
             return {**result,"status":"pending" if (state/EVIDENCE).exists() or (repo/SUMMARY).exists() else "empty"}
         obj=current_projection(state)
@@ -223,11 +261,17 @@ def read_summary(repo, state, query=None, *, evidence=False, include_templates=F
         if evidence:
             valid(bool(query and query.strip()), "查看原话时请指定场景或词句")
             events=state_events(state)
+            history = selection_history(events)
             items=[{**r,"source":events[r["event_id"]]["choice"]["confirmation"],
-                    "reference":events[r["event_id"]]["choice"]["reference"]} for r in items]
+                    "reference":events[r["event_id"]]["choice"]["reference"],
+                    "previous_choices":_previous_choices(repo,state,history,events[r["event_id"]]["choice"])}
+                   for r in items]
         if not evidence:
             items=[{k:v for k,v in row.items() if k!="event_id"} for row in items]
-        result = dict(path=str(path),status="ready",sha256=file_sha256(path),
+        digest = file_sha256(path)
+        if not guarded and (lock.exists() or current_projection(state) != obj):
+            return {**result,"status":"pending"}
+        result = dict(path=str(path),status="ready",sha256=digest,
                       count=len(obj["items"]),items=items)
         if include_templates:
             from .writing_templates import enabled, refresh_locked, overview
