@@ -2,14 +2,15 @@
 from collections import defaultdict
 from contextlib import closing
 from datetime import date, datetime, timedelta
+from pathlib import Path
 import argparse
 import json
 import re
 import sqlite3
 
 from .errors import PipelineError, ValidationError
-from .util import LOCAL_ZONE, load_json
-from .writing_materials import COURSE
+from .util import LOCAL_ZONE, file_sha256, load_json
+from .writing_materials import COURSE, EDITION, edition_path, inside, lines
 from . import writing_theme_vocab as vocabulary
 from . import writing_forecast
 
@@ -20,7 +21,11 @@ RESULTS = SENTENCES | {"fragment", "needs_work"}
 
 
 def items_by_id(book):
-    return {item["id"]: item for group in book["groups"] for item in group["items"]}
+    items = [item for group in book["groups"] for item in group["items"]]
+    catalog = {item["id"]: item for item in items}
+    if len(catalog) != len(items):
+        raise ValidationError("讲义条目编号重复，不能合并不同练写记录")
+    return catalog
 
 
 def same_form(db, printed, used):
@@ -34,8 +39,50 @@ def tokens(text):
     return [key(m.group()) for m in WORD.finditer(text)]
 
 
+def _literal_matches(text, phrase):
+    """Allow ordinary sentence capitalization, but retain the lexicon's acronym distinctions."""
+    expected = tokens(phrase)
+    if expected:
+        pattern = r"(?<![\w'’-])" + re.escape(phrase) + r"(?![\w'’-])"
+        for match in re.finditer(pattern, text, re.I):
+            if tokens(match.group()) == expected:
+                yield match
+
+
+def _page_check(repo, digest, page, printed):
+    """A catalog locator alone cannot attest the words on a physical page."""
+    if type(page) is not int or page < 1 or not isinstance(digest, str) or not digest:
+        raise ValidationError("主题词缺少可定位的原页或版次")
+    path = edition_path(repo, EDITION)
+    if not path.is_file():
+        return "catalog_only"
+    edition = load_json(path)
+    sources = {sid for sid, row in edition["sources"].items() if row["sha256"] == digest}
+    if not sources:
+        return "catalog_only"
+    bundle = Path(edition["bundle"]).resolve()
+    try:
+        pages = lines(inside(bundle, "indexes/pages.jsonl"))
+        record = next((p for p in pages if p["source_id"] in sources and p["pdf_page"] == page), None)
+        if not record or record["source_sha256"] != digest:
+            raise ValidationError("主题词的原页与登记版次不符")
+        if not record.get("native_text_path") or not record.get("native_text_sha256"):
+            return "catalog_only"
+        text = inside(bundle, record["native_text_path"])
+        if file_sha256(text) != record["native_text_sha256"]:
+            raise ValidationError("主题词原页内容已变")
+        original = " ".join(text.read_text().split())
+    except FileNotFoundError:
+        return "catalog_only"
+    fragment = " ".join(printed.split())
+    if not any(_literal_matches(original, fragment)):
+        return "catalog_only"
+    return "verified_page"
+
+
 def reference_targets(repo, db, reference, requested):
     """Bind the current writing form or the historical printed form to its actual English span."""
+    from .exam_lexicon import key
     if not isinstance(requested, list) or not isinstance(reference, str):
         raise ValidationError("讲义练句需提供词条清单及备课英文")
     book = vocabulary.apply_book(load_json(repo / BOOK), vocabulary.load_review(repo))
@@ -54,21 +101,67 @@ def reference_targets(repo, db, reference, requested):
         seen.add(entry["id"])
         printed = target.get("printed_form", target["en"])
         b = tokens(span)
+        if not b or (target.get("kind") == "forecast_word" and (
+                len(span) > 200 or " ".join(b) != key(span))):
+            raise ValidationError("预测词频需绑定连续的英文词块")
         matched = next((form for form in (target["en"], printed, *target.get("production_forms", []))
                         if len(tokens(form)) == len(b)
                         and all(same_form(db, x, y) for x, y in zip(tokens(form), b))), None)
         if matched is None:
             raise ValidationError("所引英文与讲义词条不符：" + entry["id"])
-        matches = list(re.finditer(r"(?<![\w'’-])" + re.escape(span) + r"(?![\w'’-])", reference, re.I))
+        matches = list(_literal_matches(reference, span))
         if not matches:
             raise ValidationError("备课英文里缺少所引词条：" + entry["id"])
-        spans.extend(m.span() for m in matches)
+        digest = target.get("source_sha256") or book["sha256"]
+        checked = _page_check(repo, digest, target["page"], printed)
+        if checked == "verified_page":
+            spans.extend(m.span() for m in matches)
         binding = {"id": entry["id"], "span": span, "printed_form": printed,
-                   "pdf_page": target["page"], "source_sha256": target.get("source_sha256", book["sha256"])}
+                   "pdf_page": target["page"], "source_sha256": digest, "source_check": checked}
+        if target.get("kind") == "forecast_word":
+            binding.update(en=target["en"], zh=target["zh"], layer=target["layer"])
         if "reading_review" in target:
             binding.update(current_form=target["en"], matched_form=matched, reading_review=target["reading_review"])
         bound.append(binding)
+    terms = [r for r in bound if "layer" in r]
+    if terms:
+        from .exam_lexicon import LEXICON_DB, connect
+        from .writing_common import reading_counts, source_version
+        with closing(connect(repo / LEXICON_DB)) as source:
+            version = source_version(source)
+            counts = reading_counts(source, [key(r["span"]) for r in terms], exact=True)
+        for row in terms:
+            row.update(reading_exact=counts[key(row["span"])], corpus_version=version)
     return bound, spans
+
+
+def validate_prediction_targets(current, selected):
+    """Only the current new prompt has a two-to-three core word requirement."""
+    terms = [r for r in selected if "layer" in r]
+    core = [r for r in terms if r["layer"] == "core"]
+    if (any(t["id"] not in current["term_ids"] for t in terms)
+            or not 2 <= len(core) <= 3 or len({t["id"] for t in core}) != len(core)
+            or len({tuple(tokens(t["span"])) for t in core}) != len(core)
+            or any(not t["zh"].strip() or not t["en"].strip()
+                   or not t.get("reading_exact") or not t.get("corpus_version") for t in core)):
+        raise ValidationError("新仿题须选本方向两至三个不同的核心词，附中英词条及本题整组原样词频")
+
+
+def question_use_review(reading_target, original_text):
+    """Locate literal uses in this revision. Neither a hit nor a miss grades the learner."""
+    if not reading_target or not reading_target.get("prediction_id"):
+        return []
+    rows = []
+    for term in reading_target.get("theme_items", []):
+        if term.get("layer") != "core":
+            continue
+        phrase = r"\s+".join(re.escape(word) for word in term["span"].split())
+        matches = [{"offset": m.start(), "quote": m.group()} for m in
+                   re.finditer(r"(?<![\w'’-])" + phrase + r"(?![\w'’-])", original_text, re.I)
+                   if tokens(m.group()) == tokens(term["span"])]
+        rows.append({"id":term["id"], "span":term["span"], "matched_spans":matches,
+                     "status":"literal_match" if matches else "not_found"})
+    return rows
 
 
 def safe_results(uses):
@@ -133,11 +226,15 @@ def scheduled(plan, day, forecast=None):
         slot = index - lag
         row = rotation["first_pass"][slot] if existing and 0 <= slot < len(rotation["first_pass"]) else {}
         angles = row.get("predictions", [])
+        legacy = []
         if latest:
             ident = writing_forecast.assigned(forecast, day - timedelta(days=lag))
+            if lag and not ident:
+                legacy = angles
             angles = [ident] if ident else []
         if row or angles:
-            rounds.append({"days_since_introduction": lag, "groups": row.get("groups", []), "predictions": angles})
+            rounds.append({"days_since_introduction": lag, "groups": row.get("groups", []), "predictions": angles,
+                           **({"legacy_review":legacy} if legacy else {})})
     result = {"date": day.isoformat(), "rounds": rounds, "coach_entry": "themes day"}
     if latest:
         result.update(edition=forecast["edition"], primary_prediction=latest, parts=["A", "B"])
@@ -202,6 +299,92 @@ def progress(identifiers, rows, day):
     return result
 
 
+def image_by_number(images, number):
+    """Modern image IDs are independent of order. Only an entirely unnumbered edition is positional."""
+    if (type(number) is not int or number < 1 or not isinstance(images, list)
+            or not all(isinstance(row, dict) for row in images)):
+        return None
+    if not any("number" in row for row in images):
+        return images[number - 1] if number <= len(images) else None
+    indexed = {}
+    for row in images:
+        ident = row.get("number")
+        if type(ident) is not int or ident < 1 or ident in indexed:
+            return None
+        indexed[ident] = row
+    return indexed.get(number)
+
+
+def _materials(angle, materials):
+    """Resolve only links explicitly assigned to this angle, never a neighboring topic's image."""
+    record = image_by_number(materials.get("images", []), angle.get("image_number"))
+    image = record.get("image") if record else None
+    linked = {"screenshot": image, "recent_exam": materials.get("exam_models", {}).get(angle.get("model_question")),
+              "real_example": materials.get("cases", {}).get(angle.get("case"))}
+    for name in linked:
+        if angle.get(name) and not (name == "screenshot" and "image_number" in angle):
+            linked[name] = angle[name]
+    return {**linked, "material_status": {k:"linked" if v else "unavailable" for k, v in linked.items()}}
+
+
+def _today_submissions(state, day):
+    """Private, day-bounded recovery from Capture. No theme credit or grading is inferred."""
+    from .packages import validate_conversation_package
+    from .util import learner_message_spans, object_sha256, parse_iso_date
+    from .writing_sessions import SCHEMA
+    from .writing_sources import digest_message
+    result = {"status":"ready", "study_date":day.isoformat(), "items":[], "formal_write_count":0}
+    journals = {}
+    for root in sorted((state / "packages" / day.isoformat()).glob("EN-PKG-*")):
+        try:
+            source = load_json(root / "source.json")["identity"]
+            binding = source.get("writing_session", {})
+            if binding.get("schema") != SCHEMA:
+                continue
+            manifest = validate_conversation_package(root)
+            if (manifest["study_date"] != day.isoformat() or manifest["package_id"] != root.name
+                    or manifest["source_identity"] != source):
+                raise ValidationError("作文作答与本地学习日或原包不符")
+            task = binding["task"]
+            # A checkpoint can classify a previously sealed message without resealing it.
+            journal_id = object_sha256(binding["host"] + ":" + binding["session_id"])
+            journal = state / "writing-sessions" / journal_id / "session.json"
+            if journal_id not in journals:
+                journals[journal_id] = load_json(journal) if journal.is_file() else {}
+            book = journals[journal_id]
+            capture = next((c for c in book.get("captures", []) if c["package_id"] == root.name and
+                            c["sha256"] == manifest["package_canonical_sha256"] and
+                            c["attempt_id"] == binding["attempt_id"]), None)
+            for index, message in enumerate(load_json(root / "conversation.json")["messages"]):
+                mid = message["message_id"]
+                mark = binding.get("observed_stages", {}).get(mid, {})
+                if not mark and capture:
+                    current = book.get("annotations", {}).get(mid, {})
+                    if current and current.get("original_sha256") == capture["messages"].get(mid):
+                        mark = current
+                if mark.get("stage") not in {"first_draft","revision","transfer"}:
+                    continue
+                version = binding.get("message_versions", {}).get(mid, {})
+                at = version.get("source_updated_at") or message["created_at"]
+                if (message["role"] != "user" or digest_message(message) != mark["original_sha256"]
+                        or parse_iso_date(at) != day.isoformat()):
+                    raise ValidationError("本日原答的作者、版本或日期待核")
+                authored = list(learner_message_spans(message, task["prompt"]))
+                if not authored and not message.get("attachment_refs"):
+                    continue
+                result["items"].append({"package_id":root.name, "package_sha256":manifest["package_canonical_sha256"],
+                    "attempt_id":binding["attempt_id"], "task_id":task["task_id"], "prompt":task["prompt"],
+                    "message_id":mid, "pointer":f"conversation.json#/messages/{index}", "at":at,
+                    "original_sha256":mark["original_sha256"], "stage":mark["stage"], "authored":authored,
+                    "attachment_refs":message.get("attachment_refs", [])})
+        except (OSError, ValueError, KeyError, TypeError, PipelineError):
+            result["status"] = "partial"
+    result["items"].sort(key=lambda r:datetime.fromisoformat(r["at"].replace("Z","+00:00")))
+    if not result["items"] and result["status"] == "ready":
+        result["status"] = "no_verified_submission"
+    return result
+
+
 def coach_day(repo, state, day, *, detailed=False, group_id=None):
     review = vocabulary.load_review(repo)
     book = vocabulary.apply_book(load_json(repo / BOOK), review)
@@ -212,13 +395,21 @@ def coach_day(repo, state, day, *, detailed=False, group_id=None):
     rotation = scheduled(plan, day, forecast)
     groups = {g["id"]: g for g in book["groups"]}
     targets = items_by_id(book)
-    predictions = {r["id"]: r for r in materials["predictions"]}
+    legacy = {r["id"]: r for r in materials["predictions"]}
+    syllabus = plan.get("large_essay_themes")
+    if syllabus:
+        group_ids = {gid for slot in syllabus["first_pass"] for gid in slot["groups"]}
+        angle_ids = {pid for slot in syllabus["first_pass"] for pid in slot["predictions"]}
+        if (len(groups) != len(book["groups"]) or group_ids != set(groups) or angle_ids != set(legacy)
+                or len(legacy) != len(materials["predictions"])):
+            raise ValidationError("作文轮练与已登记的讲义组、原预测方向不符")
+    predictions = legacy
     forecast_words = {}
     if latest:
         predictions = forecast["directions"]
         forecast_words = writing_forecast.vocabulary(forecast)
     status, rows = verified_uses(state, day)
-    observed = progress([*targets, *predictions, *forecast_words], rows, day) if status == "ready" else {}
+    observed = progress([*targets, *legacy, *predictions, *forecast_words], rows, day) if status == "ready" else {}
     if group_id:
         if group_id not in groups:
             raise ValidationError("未知讲义组：" + group_id)
@@ -227,6 +418,8 @@ def coach_day(repo, state, day, *, detailed=False, group_id=None):
     out = {"date": day.isoformat(), "source_rows": sum(book["row_counts"].values()),
            "practice_items": len(targets), "prediction_angles": len(predictions),
            "progress_status": status, "schedule": rotation}
+    if detailed:
+        out["today_submissions"] = _today_submissions(state, day)
     if observed:
         out["whole_sentence_items"] = sum(bool(observed[k]["sentence_days"]) for k in targets)
         out["whole_sentence_angles"] = sum(bool(observed[k]["sentence_days"]) for k in predictions)
@@ -256,10 +449,12 @@ def coach_day(repo, state, day, *, detailed=False, group_id=None):
             a["themes"] = [t for t in a["themes"] if form_keys[t["id"]].isdisjoint(used_forms)]
             if "theme_words" in a:
                 a["theme_words"] = a["themes"]
+            if "question_vocabulary" in a:
+                a["question_vocabulary"] = templates.question_vocabulary(a)
         out["template_bank"] = {**templates.overview(repo, state, bank), "selections": selections}
         if latest:
             out["template_bank"].update(angles=len(predictions), coach_entry="themes bank --prediction " + latest)
-    example = plan["large_essay_themes"].get("guided_examples", {}).get(day.isoformat())
+    example = (syllabus or {}).get("guided_examples", {}).get(day.isoformat())
     if not latest and example and all(form_keys[t["id"]].isdisjoint(used_forms) for t in example["reading_variant"]["theme_items"]):
         out["prepared_exercise"] = example
     if latest:
@@ -272,27 +467,34 @@ def coach_day(repo, state, day, *, detailed=False, group_id=None):
         for item in out["prediction_materials"]:
             item["theme_words"] = [t for t in item["theme_words"] if form_keys[t["id"]].isdisjoint(used_forms)]
             item["practice"] = observed.get(item["id"])
+            item.update(_materials(item, materials))
+        old_ids = dict.fromkeys(k for r in rotation["rounds"] for k in r.get("legacy_review", []))
+        out["legacy_review_materials"] = [{**legacy[k], **_materials(legacy[k], materials),
+                                           "practice":observed.get(k)} for k in old_ids]
     else:
         out["prediction_materials"] = [{**predictions[k], "practice": observed.get(k),
-            "screenshot": materials["images"][predictions[k]["image_number"] - 1]["image"],
-            "recent_exam": materials["exam_models"][predictions[k]["model_question"]],
-            "real_example": materials["cases"][predictions[k]["case"]]} for k in angles]
-    start = date.fromisoformat(plan["large_essay_themes"]["from"])
-    scheduled_before = plan["large_essay_themes"]["first_pass"][:(day - start).days]
+            **_materials(predictions[k], materials)} for k in angles]
+    start = date.fromisoformat(syllabus["from"]) if syllabus else day
+    scheduled_before = (syllabus or {}).get("first_pass", [])[:max(0, (day - start).days)]
     earlier = {s for slot in scheduled_before for s in slot["groups"] + slot["predictions"]}
     if latest:
         elapsed = (day - date.fromisoformat(forecast["effective_from"])).days
         earlier.update(forecast["rotation"][:elapsed])
-    backlog = {}
+        out["legacy_outstanding_predictions"] = [k for k in legacy if k in earlier and
+            (not observed[k]["last_result"] or observed[k]["due"])] if observed else None
+    backlog, deferred = {}, {}
     for g in groups.values():
         selected = []
         overdue = []
         for item in g["items"]:
-            if not form_keys[item["id"]].isdisjoint(used_forms):
-                continue
             p = observed.get(item["id"])
             if p and (p["due"] or (g["id"] in earlier and not p["last_result"])):
                 overdue.append(item["id"])
+            if not form_keys[item["id"]].isdisjoint(used_forms):
+                if p and not p["used_today"] and (p["due"] or not p["last_result"]) and (
+                        g["id"] in assigned or g["id"] in earlier):
+                    deferred.setdefault(g["id"], []).append(item["id"])
+                continue
             if g["id"] in assigned and (p is None or not p["used_today"] and (not p["last_result"] or p["due"] or not p["sentence_days"])):
                 selected.append(item)
         if selected:
@@ -301,6 +503,7 @@ def coach_day(repo, state, day, *, detailed=False, group_id=None):
         if overdue:
             backlog[g["id"]] = overdue
     out["outstanding_items"] = backlog if observed else None
+    out["deferred_today"] = deferred if observed else None
     out["outstanding_predictions"] = [k for k in predictions if k in earlier and
         (not observed[k]["last_result"] or observed[k]["due"])] if observed else None
     return out
@@ -318,9 +521,13 @@ def main(repo, argv):
     group = bank.add_mutually_exclusive_group()
     group.add_argument("--prediction")
     group.add_argument("--query")
+    bank.add_argument("--trial", type=json.loads, default=argparse.SUPPRESS, help="个人模板试套 JSON")
+    bank.add_argument("--candidates", type=json.loads, default=argparse.SUPPRESS, help="同义同位置的候选及逐处核读 JSON")
+    bank.add_argument("--rewrite", type=json.loads, default=argparse.SUPPRESS, help="旧题复写原图与词项依据 JSON")
     args = parser.parse_args(argv)
     if args.command == "bank":
         from .writing_templates import lookup
-        return lookup(repo, repo / "intake", prediction=args.prediction, query=args.query)
+        extra = {k:vars(args)[k] for k in ("trial","candidates","rewrite") if k in vars(args)}
+        return lookup(repo, repo / "intake", prediction=args.prediction, query=args.query, **extra)
     day = args.date or datetime.now(LOCAL_ZONE).date()
     return coach_day(repo, repo / "intake", day, detailed=args.command == "day", group_id=getattr(args, "group_id", None))

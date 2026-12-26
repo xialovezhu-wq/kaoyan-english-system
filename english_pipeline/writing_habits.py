@@ -1,10 +1,12 @@
 """The learner's confirmed writing choices, kept separately from teaching style and performance."""
 from datetime import datetime, timezone
 from pathlib import Path
+import json
 import re
 
+from .errors import PipelineError
 from .util import (atomic_write_bytes, canonical_bytes, atomic_write_json, exclusive_lock, file_sha256, learner_quote_at,
-                   load_json, object_sha256, parse_iso_date, text_sha256)
+                   load_json, normalize_sentence, object_sha256, parse_iso_date, text_sha256)
 from .writing_sources import digest_message, valid
 
 CURRENT = Path("writing-sessions/habits-current.json")
@@ -223,8 +225,14 @@ def read_summary(repo, state, query=None, *, evidence=False, include_templates=F
         if evidence:
             valid(bool(query and query.strip()), "查看原话时请指定场景或词句")
             events=state_events(state)
+            history = {}
+            for wrapper in sorted(events.values(), key=lambda w:(w["choice"]["at"], w["choice"]["event_id"])):
+                choice = wrapper["choice"]
+                history.setdefault((choice["kind"],choice["slot"]), []).append(choice)
             items=[{**r,"source":events[r["event_id"]]["choice"]["confirmation"],
-                    "reference":events[r["event_id"]]["choice"]["reference"]} for r in items]
+                    "reference":events[r["event_id"]]["choice"]["reference"],
+                    "previous_choices":[c for c in history[r["kind"],r["slot"]]
+                                        if c["event_id"] != r["event_id"]]} for r in items]
         if not evidence:
             items=[{k:v for k,v in row.items() if k!="event_id"} for row in items]
         result = dict(path=str(path),status="ready",sha256=file_sha256(path),
@@ -234,6 +242,62 @@ def read_summary(repo, state, query=None, *, evidence=False, include_templates=F
             if enabled(repo, state):
                 result["template_bank"] = overview(repo, state, refresh_locked(repo, state, obj))
         return result
+
+
+def _template_binding(projection, bank, event_id):
+    from .writing_templates import projected_item
+    selected = next((r for r in projection["items"] if r["event_id"] == event_id and r["kind"] == "template"), None)
+    item = bank["habits"].get(event_id)
+    valid(selected and item and all(item.get(k) == v for k, v in selected.items())
+          and bank["sources"].get("habits") == projection["items_sha256"] and bank["sources"].get("corpus"),
+          "个人模板已撤回、改选或与本版阅读依据不一致")
+    return {"event_id":event_id, "slot":selected["slot"], "expression":selected["expression"],
+            "habit_revision":object_sha256(selected), "bank_revision":bank["revision"],
+            "corpus_version":bank["sources"]["corpus"], "reading_evidence":projected_item(bank, item)["reading_evidence"]}
+
+
+def template_revision(repo, state, event_id, sentence):
+    """Bind a diagram to the active choice and the same edition of its Reading A comparison."""
+    from .writing_templates import enabled, refresh_locked
+    with exclusive_lock((state / EVIDENCE).with_suffix(".lock")):
+        projection = current_projection(state)
+        valid(projection and enabled(repo, state), "个人背诵版及阅读对照暂不可核")
+        binding = _template_binding(projection, refresh_locked(repo, state, projection), event_id)
+        valid(isinstance(sentence, str) and normalize_sentence(sentence).rstrip(".!?") ==
+              normalize_sentence(binding["expression"]).rstrip(".!?"), "句图不是本场景已选定的原句")
+        return binding
+
+
+def _diagram_status(repo, choice, binding):
+    """Check only a compiled snapshot in the selecting conversation. This cannot prove screen visibility."""
+    from .writing_practice_evidence import runtime_for
+    from .writing_workspace import current
+    from .article_figures import SENTENCE_PAYLOAD
+    if choice["host"] != "codex":
+        return "pending"
+    root = runtime_for(repo)
+    key = "WRITING-" + object_sha256(choice["session_id"])[:24]
+    try:
+        snapshot = current(root, key)
+        if snapshot.get("stage") not in {"guided","review"} or snapshot.get("status") != "active":
+            return "pending"
+        for note in snapshot.get("notes", []):
+            if note.get("habit_binding") != binding or note.get("habit_event_id") != choice["event_id"]:
+                continue
+            digest = note.get("figure", "")
+            if not re.fullmatch("[0-9a-f]{64}", digest):
+                continue
+            path = root / "figures" / (digest + ".html")
+            if file_sha256(path) != digest:
+                continue
+            payload, = SENTENCE_PAYLOAD.findall(path.read_text())
+            sentence = json.loads(payload)["sentence"]
+            if (sentence == note["diagram"]["sentence"] and normalize_sentence(sentence).rstrip(".!?") ==
+                    normalize_sentence(binding["expression"]).rstrip(".!?") and current(root,key) == snapshot):
+                return "verified_snapshot"
+    except (OSError, KeyError, TypeError, ValueError, PipelineError):
+        pass
+    return "pending"
 
 
 def publish(repo,state,choices,receipt_id=None):
@@ -275,9 +339,29 @@ def publish(repo,state,choices,receipt_id=None):
         valid(load_json(hot)==projection,"作文习惯机器摘要未验回")
         result = dict(status="verified",path=str(hot),sha256=file_sha256(hot),
                       batch_choices=len(choices),active_choices=len(items))
-        from .writing_templates import enabled, refresh_locked, overview
+        from .writing_templates import enabled, refresh_locked, overview, handbook, READER
+        affected = {c["event_id"] for c in choices if c["kind"] == "template"}
+        active = [row for row in items if row["event_id"] in affected]
         if enabled(repo, state):
-            result["template_bank"] = overview(repo, state, refresh_locked(repo, state, projection))
+            bank = refresh_locked(repo, state, projection)
+            result["template_bank"] = overview(repo, state, bank)
+            if affected:
+                reader = handbook(bank)
+                managed(repo / READER, reader)
+                valid(OPEN+"\n"+reader.rstrip()+"\n"+END in (repo / READER).read_text(), "个人背诵版未验回")
+            if active:
+                result["template_sync"] = []
+                for row in active:
+                    eid = row["event_id"]
+                    binding = _template_binding(projection, bank, eid)
+                    result["template_sync"].append({k:v for k,v in binding.items()
+                        if k not in {"expression","reading_evidence"}} | {
+                        "reading_status":"ready" if binding["reading_evidence"] else "no_contiguous_form",
+                        "diagram_status":_diagram_status(repo, events[eid]["choice"], binding),
+                        "physical_display":"unverified"})
+        elif active:
+            result["template_sync"] = [{"event_id":r["event_id"], "slot":r["slot"], "reading_status":"unavailable",
+                                        "diagram_status":"pending", "physical_display":"unverified"} for r in active]
         return result
 
 

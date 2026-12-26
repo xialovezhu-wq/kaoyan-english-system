@@ -26,6 +26,9 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from english_pipeline import constants as _constants
+from english_pipeline.answer_safety import contains_answer_signal
+from english_pipeline.errors import PipelineError
+from english_pipeline.events import _capture_receipt_path, validate_event
 from english_pipeline.formal import SP_HEADING_RE
 from english_pipeline.review_status import (
     effective_mastered_norms,
@@ -35,7 +38,8 @@ from english_pipeline.review_status import (
     load_review_status_ledger,
     review_window as _review_window,
 )
-from english_pipeline.util import file_sha256 as _file_sha256
+from english_pipeline.util import (file_sha256 as _file_sha256, learner_message_spans, load_json,
+                                   object_sha256, parse_iso_date, text_sha256)
 
 
 MASTER_HEADER = _constants.MASTER_HEADER.copy()
@@ -576,8 +580,31 @@ def graph_gate_single_ref_candidates(
         enriched["graph_status"] = node.get("status")
         enriched["graph_automatic_use_allowed"] = True
         enriched["graph_source_ref"] = node.get("source_ref", [])
-        accepted.append(enriched)
+        if _verified_reference(enriched, expected_type):
+            accepted.append(enriched)
+        else:
+            rejected.append({"ref": node_id, "expected_type": expected_type, "reason": "unverified_source_or_status"})
     return accepted, rejected
+
+
+def _verified_reference(row, kind):
+    refs = row.get("graph_source_ref")
+    if (not isinstance(refs, list) or not any(isinstance(s, str) and s.strip() for s in refs)
+            or not isinstance(row.get("ref"), str) or not row["ref"].strip()
+            or row.get("graph_node_id") != row["ref"] or row.get("graph_automatic_use_allowed") is not True):
+        return False
+    if kind == "syllabus_headword":
+        return (str(row.get("verification_status")).startswith("verified_")
+                and str(row.get("graph_status")).startswith("verified_")
+                and isinstance(row.get("source_id"), str) and bool(row["source_id"].strip())
+                and isinstance(row.get("item"), str) and bool(row["item"].strip())
+                and type(row.get("pdf_page")) is int and row["pdf_page"] > 0)
+    if kind == "sentence_pattern_card":
+        return row.get("graph_status") == "formal_card" and bool(row.get("skeleton"))
+    content = row.get("template" if kind == "approved_writing_pattern" else "item")
+    return (row.get("status") in {"approved", "corrected"} and row["graph_status"] == row["status"]
+            and bool(re.fullmatch(r"(?!None#)\S+#p[1-9][0-9]*", row.get("source_ref", "")))
+            and isinstance(content, str) and bool(content.strip()))
 
 
 def graph_gate_old_words(
@@ -591,7 +618,9 @@ def graph_gate_old_words(
             for row_id in candidate.get("all_ids", [])
             if f"LEARNER-{row_id}" in node_by_id
             and node_by_id[f"LEARNER-{row_id}"].get("node_type") == "learner_bank_item"
-            and node_by_id[f"LEARNER-{row_id}"].get("automatic_use_allowed")
+            and node_by_id[f"LEARNER-{row_id}"].get("automatic_use_allowed") is True
+            and node_by_id[f"LEARNER-{row_id}"].get("status") == "active_reference"
+            and node_by_id[f"LEARNER-{row_id}"].get("source_ref")
         ]
         if not graph_ids:
             rejected.append(
@@ -614,6 +643,113 @@ def graph_gate_old_words(
         )
         accepted.append(enriched)
     return accepted, rejected
+
+
+def capture_event_for_example(state: Path, event_id: str):
+    """Resolve one native event. A bare error category is never a history locator."""
+    match = re.fullmatch(r"EVT-(\d{4})(\d{2})(\d{2})-[A-F0-9]{16}", event_id) if isinstance(event_id, str) else None
+    if not match:
+        return None
+    day = "-".join(match.groups())
+    try:
+        event = load_json(state / "events" / day / f"{event_id}.json")
+        validate_event(event)
+        if (event["event_id"] != event_id or parse_iso_date(event["occurred_at"]) != day
+                or event["event_type"] not in ("sentence_captured", "sentence_correction")
+                or event["source"]["source_kind"] == "explanation"
+                or event["learning"]["evidence_origin"] != "live_user"):
+            return None
+        receipt_path = _capture_receipt_path(state, event)
+        if receipt_path.is_file():
+            receipt = load_json(receipt_path)
+            if (receipt.get("capture_id") != event_id
+                    or receipt.get("event_sha256", receipt.get("capture_content_sha256")) != object_sha256(event)):
+                return None
+    except (OSError, PipelineError, ValueError, KeyError, TypeError):
+        return None
+    return event
+
+
+def _package_foundation(args):
+    """Reopen the ranker's frozen package. Never promote a caller's copied quote to evidence."""
+    from english_pipeline.archive import _protected_message_content, _protected_message_sequences
+    from english_pipeline.formal_review_evidence import frozen_messages, message_ref
+
+    doc, obs = args.package_observation
+    root = Path(doc["path"])
+    messages = frozen_messages(doc)
+    manifest = load_json(root / "manifest.json")
+    source = manifest["source_identity"]
+    if (manifest["package_id"] != doc["package_id"] or doc["package_id"] != obs.package_id
+            or doc["package_sha256"] != obs.package_sha256
+            or sha256(root / "source.json") != doc["source_sha256"]
+            or manifest["files"]["source.json"]["sha256"] != doc["source_sha256"]
+            or manifest["files"]["conversation.json"]["sha256"] != doc["conversation_sha256"]
+            or sha256(root / "manifest.json") != doc["manifest_sha256"]
+            or source.get("source_kind") in ("question", "option", "explanation")
+            or source.get("question_id") or source.get("answer_exposure") != "answer_free"
+            or source.get("source_article") not in (None, args.source_article)
+            or (source.get("sentence_id") or source.get("unit_id")) != obs.unit
+            or source.get("source_sentence") != obs.sentence or obs.sentence != args.source_sentence
+            or obs.item != args.item or not exact_item_occurrences(obs.sentence, obs.item)
+            or type(obs.message) is not int or not 0 <= obs.message < len(messages)):
+        return []
+    row = messages[obs.message]
+    metadata = row.get("metadata") or {}
+    if (metadata.get("example_only") is True or metadata.get("learning_evidence") is False
+            or _protected_message_content(row)
+            or row["sequence"] in _protected_message_sequences(messages, manifest.get("attachments", []))
+            or not obs.quote.strip() or args.user_wording != obs.quote
+            or not any(obs.quote in span for span in learner_message_spans(row, obs.sentence))):
+        return []
+    return [dict(source="conversation_package", evidence_kind="user_wording", wording=obs.quote,
+                 evidence_ref=message_ref(doc, obs.message, row)["binding"])]
+
+
+def _user_foundation(args, root):
+    if hasattr(args, "package_observation"):
+        try:
+            return _package_foundation(args)
+        except (OSError, PipelineError, ValueError, KeyError, TypeError):
+            return []
+    wording = args.user_wording.strip()
+    event_id = getattr(args, "user_evidence_ref", "")
+    if wording and not event_id:
+        return [dict(wording=wording, evidence_kind=args.user_evidence or "user_wording",
+                     source="current_user_input", priority="highest",
+                     caution="preserve the learner's intended meaning; correct errors instead of copying them blindly")]
+    event = capture_event_for_example(getattr(args, "state_dir", root / "intake"), event_id)
+    if not event:
+        return []
+    if wording:
+        if (wording != (event["learning"].get("user_evidence_verbatim") or "").strip()
+                or event["article"]["source_article"] != args.source_article
+                or event["source"]["source_sentence"] != args.source_sentence):
+            return []
+        return [dict(wording=wording, evidence_kind="user_wording", source="capture_event",
+                     event_id=event_id, event_sha256=object_sha256(event))]
+    if args.user_evidence not in {"unknown", "mistranslated", "missed"}:
+        return []
+    if args.user_evidence not in event["learning"]["user_evidence"]:
+        return []
+    target = norm(args.item)
+    sentence = event["source"]["source_sentence"]
+    # The legacy event schema has no signals. Only an explicit first breakpoint
+    # locates the error in that case. A candidate label alone cannot supply it.
+    breakpoint = norm(event["learning"].get("first_breakpoint") or "")
+    signals = [row for row in event.get("observed_signals", [])
+               if row["signal_type"] in ("vocabulary", "phrase") and norm(row["canonical_term"]) == target
+               and row["knowledge_state"] == ("unknown" if args.user_evidence == "missed" else args.user_evidence)
+               and exact_item_occurrences(sentence, row["surface_form"])]
+    if event.get("observed_signals"):
+        if len(signals) != 1 or (signals[0]["provenance"] == "explicit_capture_candidate"
+                                and breakpoint != target and len(event.get("candidates", [])) != 1):
+            return []
+    elif not target or breakpoint != target or not exact_item_occurrences(sentence, target):
+        return []
+    return [dict(wording="", evidence_kind=args.user_evidence, source="capture_event",
+                 event_id=event["event_id"], event_sha256=object_sha256(event),
+                 signal_id=signals[0]["signal_id"] if signals else None)]
 
 
 def build_packet(args: argparse.Namespace) -> dict[str, Any]:
@@ -639,50 +775,60 @@ def build_packet(args: argparse.Namespace) -> dict[str, Any]:
         "sp": root / "bank" / "sentence_patterns.md",
         "curve": root / "wiki" / "old_words" / "memory_curve_active_items.csv",
     }
-    missing = [
-        str(path)
-        for name, path in paths.items()
-        if name != "review_status" and not path.exists()
-    ]
-    if missing:
-        raise SystemExit(f"required inputs missing: {missing}")
+    def formal_hashes(files) -> dict[str, str]:
+        return {str(path.relative_to(root)): sha256(path) for path in files if path.is_file()}
 
-    def formal_hashes() -> dict[str, str]:
-        protected = [paths["master"], paths["mastered"], paths["sp"], paths["review_status"],
-                     root / "review/daily_review_log.md", root / "review/weekly_review.md"]
-        return {str(path.relative_to(root)): sha256(path) for path in protected if path.is_file()}
-
-    before_hashes = formal_hashes()
-    graph_public, graph_nodes, graph_lookup = load_graph_runtime(root)
-
-    master_rows = load_csv(paths["master"], MASTER_HEADER)
+    # Mastery and later reactivation are authoritative even when unrelated
+    # recommendation data is missing. Avoid opening any graph for an exclusion.
+    watched = [paths["mastered"], paths["review_status"]]
+    before_hashes = formal_hashes(watched)
     mastered_rows = load_csv(paths["mastered"], MASTERED_HEADER)
     review_records = load_review_status_ledger(paths["review_status"])
     review_status = effective_review_status(review_records)
-    mastered_norms = effective_mastered_norms(mastered_rows, review_records)
+    mastered_norms = {norm(item) for item in effective_mastered_norms(mastered_rows, review_records)}
     mastered_ids = effective_mastered_ids(mastered_rows, review_records)
-    mastered_norms.update(norm(row["item"]) for row in master_rows if row["id"] in mastered_ids)
-    review_excluded_norms = {
-        item_norm
-        for item_norm, row in review_status.items()
-        if row.get("status") == "mastered_sentence_nonreport"
-    }
-    selector_excluded_norms = mastered_norms | review_excluded_norms
+    review_excluded_norms = {norm(item) for item, row in review_status.items()
+                             if row.get("status") == "mastered_sentence_nonreport"}
     target_norm = norm(args.item)
+    direct_exclusion = target_norm in mastered_norms or target_norm in review_excluded_norms
+    master_rows = []
+    if not direct_exclusion:
+        watched.append(paths["master"])
+        before_hashes.update(formal_hashes([paths["master"]]))
+        master_rows = load_csv(paths["master"], MASTER_HEADER)
+        mastered_norms.update(norm(row["item"]) for row in master_rows if row["id"] in mastered_ids)
+    selector_excluded_norms = mastered_norms | review_excluded_norms
     target_bank_rows = [row for row in master_rows if norm(row.get("item", "")) == target_norm]
-    target_independently_mastered = target_norm in mastered_norms or any(row["id"] in mastered_ids for row in target_bank_rows)
+    target_independently_mastered = target_norm in mastered_norms
     target_review_excluded = target_norm in review_excluded_norms
     target_mastered = target_independently_mastered or target_review_excluded
 
-    patterns = load_jsonl(paths["patterns"])
-    writing_vocab_rows = load_jsonl(paths["writing_vocab"])
-    syllabus_unique = load_jsonl(paths["syllabus_unique"])
-    syllabus_entries = load_jsonl(paths["syllabus_entries"])
+    missing_context = [field for field in ("item", "meaning", "pos", "source_article", "source_sentence")
+                       if not getattr(args, field).strip()]
+    current_user_foundation = [] if target_mastered or missing_context else _user_foundation(args, root)
+    stop = ("mastered_excluded" if target_mastered else "needs_context" if missing_context
+            else "needs_user_evidence" if not current_user_foundation else None)
+    patterns, writing_vocab_rows, syllabus_unique, syllabus_entries, cards = [], [], [], [], []
+    graph_public, graph_nodes, graph_lookup = {"status": "not_requested"}, {}, {}
+    if not stop:
+        other_inputs = [paths["sp"], root / "review/daily_review_log.md", root / "review/weekly_review.md"]
+        watched.extend(other_inputs)
+        before_hashes.update(formal_hashes(other_inputs))
+        required = ("patterns", "writing_vocab", "syllabus_unique", "syllabus_entries")
+        missing = [name for name in required if not paths[name].is_file()]
+        if missing:
+            graph_public = {"status": "missing", "missing_inputs": missing}
+        else:
+            graph_public, graph_nodes, graph_lookup = load_graph_runtime(root)
+            patterns, writing_vocab_rows, syllabus_unique, syllabus_entries = (
+                load_jsonl(paths[name]) for name in required)
+            if paths["sp"].is_file():
+                cards = parse_sp_cards(paths["sp"])
     by_syllabus_norm, _, verified_syllabus = syllabus_indexes(syllabus_unique, syllabus_entries)
 
     graph_gate_failures: list[dict[str, Any]] = []
     old_words = select_old_words(
-        master_rows, selector_excluded_norms, today, args.theme,
+        [] if stop else master_rows, selector_excluded_norms, today, args.theme,
         target_norm, args.max_old_words,
     )
     pattern_candidates = select_patterns(patterns, args.mode, args.pos, args.max_patterns)
@@ -711,7 +857,7 @@ def build_packet(args: argparse.Namespace) -> dict[str, Any]:
     syllabus_refs, syllabus_gaps, double_hits = select_syllabus(
         target_norm, writing_vocab, old_words, by_syllabus_norm, verified_syllabus, args.max_syllabus
     )
-    sp_candidates = select_sp(parse_sp_cards(paths["sp"]), target_norm, old_words, args.max_sp)
+    sp_candidates = select_sp(cards, target_norm, old_words, args.max_sp)
     if graph_public.get("status") == "loaded":
         syllabus_refs, rejected = graph_gate_single_ref_candidates(
             syllabus_refs, graph_nodes, "syllabus_headword"
@@ -784,59 +930,30 @@ def build_packet(args: argparse.Namespace) -> dict[str, Any]:
         old_word_path = "OLD-5_no_eligible_active_item"
     sp_path = "SP-0_optional_candidate_available" if sp_candidates else "SP-1_no_compatible_card"
 
-    has_context = bool(args.source_sentence.strip())
-    has_user_foundation = bool(args.user_wording.strip()) or args.user_evidence in {
-        "unknown",
-        "mistranslated",
-        "missed",
-    }
     graph_loaded = graph_public.get("status") == "loaded"
     graph_path = "GRAPH-0_loaded" if graph_loaded else "GRAPH-1_rebuild_required"
-    bbdc_status = (
-        "mastered_excluded"
-        if target_mastered
-        else "needs_context"
-        if not has_context
-        else "needs_user_evidence"
-        if not has_user_foundation
-        else "needs_reference_graph"
-        if not graph_loaded
-        else "ready"
-    )
-    foundation_ready = (
-        bool(has_user_foundation and pattern_candidates and writing_vocab and syllabus_refs)
-        and not target_mastered
-        and graph_loaded
-    )
     reference_gap = []
-    if not pattern_candidates:
-        reference_gap.append("no_syntactically_eligible_approved_writing_pattern")
-    if not writing_vocab:
-        reference_gap.append("no_approved_writing_vocabulary_candidate")
-    if not syllabus_refs:
-        reference_gap.append("no_verified_syllabus_vocabulary_candidate")
-    if not has_context:
-        reference_gap.append("missing_real_source_sentence")
-    if not has_user_foundation:
-        reference_gap.append("missing_user_wording_or_explicit_wrong_word_evidence")
     if target_mastered:
         reference_gap.append("target_already_mastered")
-    if not graph_loaded:
+    elif missing_context:
+        reference_gap.extend("missing_real_source_sentence" if key == "source_sentence" else "missing_" + key
+                             for key in missing_context)
+    elif not current_user_foundation:
+        reference_gap.append("missing_user_wording_or_explicit_wrong_word_evidence")
+    elif not graph_loaded:
         reference_gap.append("relationship_graph_missing_stale_or_invalid")
-
-    current_user_foundation = []
-    if has_user_foundation:
-        current_user_foundation.append(
-            {
-                "wording": args.user_wording.strip(),
-                "evidence_kind": args.user_evidence or "user_wording",
-                "source": "current_user_input",
-                "priority": "highest",
-                "caution": "preserve the learner's intended meaning; correct errors instead of copying them blindly",
-            }
-        )
-
-    after_hashes = formal_hashes()
+    else:
+        if not pattern_candidates:
+            reference_gap.append("no_syntactically_eligible_approved_writing_pattern")
+        if not writing_vocab:
+            reference_gap.append("no_approved_writing_vocabulary_candidate")
+        if not syllabus_refs:
+            reference_gap.append("no_verified_syllabus_vocabulary_candidate")
+    after_hashes = formal_hashes(watched)
+    if before_hashes != after_hashes:
+        reference_gap.append("formal_sources_changed_or_writeback_requested")
+    bbdc_status = stop or ("needs_reference_graph" if not graph_loaded else
+                           "reference_gap" if reference_gap else "ready")
     packet = {
         "schema": "bbdc_foundation_packet_v1",
         "generated_at": today.isoformat(),
@@ -855,7 +972,7 @@ def build_packet(args: argparse.Namespace) -> dict[str, Any]:
         },
         "eligibility": {
             "bbdc_status": bbdc_status,
-            "bank_match": "existing_bank" if target_bank_rows else "new_candidate",
+            "bank_match": "not_checked" if direct_exclusion else "existing_bank" if target_bank_rows else "new_candidate",
             "bank_ids": [row.get("id") for row in target_bank_rows],
             "mastered_check": "excluded" if target_mastered else "clear",
             "mastered_evidence_source": (
@@ -865,10 +982,10 @@ def build_packet(args: argparse.Namespace) -> dict[str, Any]:
                 if target_review_excluded
                 else "none"
             ),
-            "foundation_ready_for_generation_review": foundation_ready and has_context,
+            "foundation_ready_for_generation_review": bbdc_status == "ready",
         },
         "relationship_graph": {**graph_public, "queries": graph_queries},
-        "memory_curve": cache_status(paths["curve"], today),
+        "memory_curve": {"status": "not_requested"} if stop else cache_status(paths["curve"], today),
         "foundation": {
             "current_user_foundation": current_user_foundation,
             "user_old_word_candidates": old_words,
@@ -896,7 +1013,7 @@ def build_packet(args: argparse.Namespace) -> dict[str, Any]:
             "syllabus_vocab_present": None,
             "sp_nodes_pass": None,
             "naturalness": "pending_model_review",
-            "degradation_path": [graph_path, syllabus_path, old_word_path, sp_path],
+            "degradation_path": [stop] if stop else [graph_path, syllabus_path, old_word_path, sp_path],
             "graph_gate_rejections": graph_gate_failures,
             "unreviewed_syllabus_matches": syllabus_gaps,
             "reference_gap": reference_gap,
@@ -936,9 +1053,11 @@ def check_example(args: argparse.Namespace, proposal: Any) -> dict[str, Any]:
     if not eligibility["foundation_ready_for_generation_review"] or eligibility["mastered_check"] != "clear":
         errors.append("foundation_unavailable")
 
-    groups = {"writing_pattern_ref": "writing_pattern_candidates", "writing_vocab_ref": "writing_vocab_candidates",
-              "syllabus_ref": "syllabus_vocab_candidates", "sp_ref": "optional_sp_candidates"}
-    if not isinstance(proposal, dict) or set(proposal) - {"example", *groups}:
+    groups = {"writing_pattern_ref": ("writing_pattern_candidates", "approved_writing_pattern"),
+              "writing_vocab_ref": ("writing_vocab_candidates", "approved_writing_vocabulary"),
+              "syllabus_ref": ("syllabus_vocab_candidates", "syllabus_headword"),
+              "sp_ref": ("optional_sp_candidates", "sentence_pattern_card")}
+    if not isinstance(proposal, dict) or set(proposal) - {"example", "old_word_refs", *groups}:
         errors.append("invalid_example_fields")
         proposal = {}
     example = proposal.get("example")
@@ -949,7 +1068,7 @@ def check_example(args: argparse.Namespace, proposal: Any) -> dict[str, Any]:
         errors.append("copied_source_sentence")
 
     selected = {}
-    for field, group in groups.items():
+    for field, (group, kind) in groups.items():
         if field == "sp_ref" and field not in proposal:
             continue
         ref = proposal.get(field)
@@ -958,39 +1077,46 @@ def check_example(args: argparse.Namespace, proposal: Any) -> dict[str, Any]:
             errors.append("missing_or_unselected_" + field)
             continue
         row, = matches
-        valid = (row.get("graph_node_id") == ref and row.get("graph_automatic_use_allowed") is True
-                 and isinstance(row.get("graph_source_ref"), list)
-                 and any(isinstance(s, str) and s.strip() for s in row["graph_source_ref"]))
-        if field == "syllabus_ref":
-            valid = (valid and str(row.get("verification_status")).startswith("verified_")
-                     and str(row.get("graph_status")).startswith("verified_")
-                     and isinstance(row.get("source_id"), str) and row["source_id"].strip()
-                     and isinstance(row.get("item"), str) and row["item"].strip()
-                     and type(row.get("pdf_page")) is int and row["pdf_page"] > 0)
-        elif field == "sp_ref":
-            valid = valid and row.get("graph_status") == "formal_card" and bool(row.get("skeleton"))
-        else:
-            valid = (valid and row.get("status") in {"approved", "corrected"} and row["graph_status"] == row["status"]
-                     and re.fullmatch(r"(?!None#)\S+#p[1-9][0-9]*", row["source_ref"])
-                     and bool(row.get("template" if field == "writing_pattern_ref" else "item")))
-        if not valid:
+        if not _verified_reference(row, kind):
             errors.append("unverified_" + field)
         else:
             selected[field] = row
 
+    old_ids = proposal.get("old_word_refs", [])
+    old_words = []
+    if (not isinstance(old_ids, list) or not all(isinstance(i, str) and i.strip() for i in old_ids)
+            or len(set(old_ids)) != len(old_ids)):
+        errors.append("invalid_old_word_refs")
+    else:
+        for ref in old_ids:
+            matches = [row for row in foundation["user_old_word_candidates"]
+                       if ref in row["all_ids"] and f"LEARNER-{ref}" in row["graph_node_ids"]]
+            if len(matches) != 1 or not matches[0]["graph_source_refs"]:
+                errors.append("missing_or_unselected_old_word_ref")
+                continue
+            row, = matches
+            if not words or not exact_item_occurrences(example, row["item"]):
+                errors.append("no_exact_old_word_match")
+            else:
+                old_words.append(dict(id=ref, item=row["item"], due_bucket=row["due_bucket"],
+                                      is_due_today=row["is_due_today"]))
     if words:
         for label, item in (("target", target["item"]), ("writing_vocab", selected.get("writing_vocab_ref", {}).get("item")),
                             ("syllabus", selected.get("syllabus_ref", {}).get("item"))):
             if item and not exact_item_occurrences(example, item):
                 errors.append("no_exact_" + label + "_match")
+    if contains_answer_signal([proposal, target, selected, old_words, foundation["current_user_foundation"]]):
+        errors.append("invalid_or_protected_example")
     status = eligibility["bbdc_status"]
     if status == "ready":
         status = "reference_gap" if errors else "pending_model_review"
     result = dict(schema="bbdc_example_evidence_v1", status=status, errors=sorted(set(errors)),
-                  word_count=len(words), naturalness="pending_model_review", formal_sources_unchanged=unchanged,
+                  degradation_path=packet["validation"]["degradation_path"], word_count=len(words),
+                  naturalness="pending_model_review", formal_sources_unchanged=unchanged,
                   formal_write_count=packet["formal_write_count"], formal_writeback=packet["formal_writeback"])
     if not errors:
         result.update(evidence=selected, user_evidence=foundation["current_user_foundation"],
+                      old_word_sources=old_words, target=target, example_sha256=text_sha256(example),
                       double_hits=_double_hits([selected["writing_vocab_ref"]], [selected["syllabus_ref"]]),
                       required_final_checks=packet["validation"]["required_final_checks"])
     return result
@@ -998,6 +1124,12 @@ def check_example(args: argparse.Namespace, proposal: Any) -> dict[str, Any]:
 
 def verify(root: Path) -> dict[str, Any]:
     failures: list[str] = []
+    def snapshots():
+        watched = ("bank/mastered_items.csv", "bank/master_bank.csv", "bank/sentence_patterns.md",
+                   "bank/review_exclusion_ledger.jsonl", "review/daily_review_log.md", "review/weekly_review.md")
+        return {name: sha256(root / name) for name in watched if (root / name).is_file()}
+
+    initial = snapshots()
     pattern_rows = load_jsonl(root / "raw" / "writing_reference" / "reviewed" / "approved_patterns.jsonl")
     vocab_rows = load_jsonl(root / "raw" / "writing_reference" / "reviewed" / "approved_vocabulary.jsonl")
     entries = load_jsonl(root / "raw" / "reference_sources" / "syllabus_vocabulary" / "syllabus_vocabulary_entries.jsonl")
@@ -1045,23 +1177,21 @@ def verify(root: Path) -> dict[str, Any]:
     packet = build_packet(primary_args)
     if packet["formal_writeback"] != "none" or not packet["formal_sources_unchanged"]:
         failures.append("selector violated read-only contract")
-    if packet["eligibility"]["bbdc_status"] == "mastered_excluded":
-        # A future learner action may legitimately master the smoke target.
-        pass
-    elif packet["eligibility"]["bbdc_status"] != "ready":
-        failures.append("context-rich smoke packet is not ready")
-    if not packet["foundation"]["writing_pattern_candidates"]:
-        failures.append("smoke packet has no writing pattern candidates")
-    if not packet["foundation"]["writing_vocab_candidates"]:
-        failures.append("smoke packet has no writing vocabulary candidates")
-    if not packet["foundation"]["syllabus_vocab_candidates"]:
-        failures.append("smoke packet has no verified syllabus candidates")
+    if packet["eligibility"]["bbdc_status"] != "mastered_excluded":
+        if packet["eligibility"]["bbdc_status"] != "ready":
+            failures.append("context-rich smoke packet is not ready")
+        for group in ("writing_pattern_candidates", "writing_vocab_candidates", "syllabus_vocab_candidates"):
+            if not packet["foundation"][group]:
+                failures.append("smoke packet has no " + group)
     if any(
         not str(row.get("verification_status", "")).startswith("verified_")
         for row in packet["foundation"]["syllabus_vocab_candidates"]
     ):
         failures.append("unverified syllabus row entered automatic candidate set")
-    if packet["relationship_graph"].get("status") != "loaded":
+    graph = packet["relationship_graph"]
+    if graph["status"] == "not_requested":
+        graph = load_graph_runtime(root)[0]
+    if graph.get("status") != "loaded":
         failures.append("derived relationship graph is missing or not loadable")
 
     missing_context = build_packet(make_smoke_args(source_sentence=""))
@@ -1098,10 +1228,11 @@ def verify(root: Path) -> dict[str, Any]:
             "unreviewed_syllabus_matches", []
         )
     }
-    if "discern" not in gap_items:
-        failures.append("unreviewed target did not trigger on-demand visual gap")
-    if not unreviewed_target["foundation"]["current_user_foundation"]:
-        failures.append("current user wording/evidence was not preserved")
+    if unreviewed_target["eligibility"]["bbdc_status"] != "mastered_excluded":
+        if "discern" not in gap_items:
+            failures.append("unreviewed target did not trigger on-demand visual gap")
+        if not unreviewed_target["foundation"]["current_user_foundation"]:
+            failures.append("current user wording/evidence was not preserved")
 
     letter_packet = build_packet(
         make_smoke_args(item="inform", meaning="通知", pos="verb", theme="", mode="letter")
@@ -1113,16 +1244,10 @@ def verify(root: Path) -> dict[str, Any]:
     if letter_refs and any(int(ref.rsplit("-", 1)[-1]) < 18 for ref in letter_refs):
         failures.append("letter mode admitted picture/chart/argumentative-only pattern")
 
-    source_hashes = packet["formal_input_hashes_before"]
-    for candidate_packet in (
-        missing_context,
-        missing_user_foundation,
-        unreviewed_target,
-        letter_packet,
-    ):
-        if candidate_packet["formal_input_hashes_after"] != source_hashes:
-            failures.append("multi-scenario verification observed formal input mutation")
-            break
+    packets = (packet, missing_context, missing_user_foundation, unreviewed_target, letter_packet)
+    unchanged = initial == snapshots() and all(p["formal_sources_unchanged"] for p in packets)
+    if not unchanged:
+        failures.append("multi-scenario verification observed formal input mutation")
 
     return {
         "schema": "bbdc_foundation_selector_validation_v1",
@@ -1137,8 +1262,8 @@ def verify(root: Path) -> dict[str, Any]:
         "sp_cards": len(cards),
         "smoke_targets": ["culture", "discern", "inform"],
         "scenario_count": 5,
-        "formal_sources_unchanged": packet["formal_sources_unchanged"],
-        "relationship_graph": packet["relationship_graph"],
+        "formal_sources_unchanged": unchanged,
+        "relationship_graph": graph,
     }
 
 
@@ -1153,6 +1278,8 @@ def main() -> None:
     parser.add_argument("--source-sentence", default="")
     parser.add_argument("--user-wording", default="")
     parser.add_argument("--user-evidence", default="", choices=sorted(ALLOWED_USER_EVIDENCE))
+    parser.add_argument("--user-evidence-ref", default="", metavar="EVT-ID",
+                        help="Existing capture event for an explicit historical error when current wording is absent.")
     parser.add_argument("--mode", default="argumentative", choices=sorted(ALLOWED_MODES))
     parser.add_argument("--today", default=date.today().isoformat())
     parser.add_argument("--max-old-words", type=int, default=8)
@@ -1164,7 +1291,8 @@ def main() -> None:
     operation.add_argument("--verify-only", action="store_true")
     operation.add_argument("--check-example", metavar="FILE", nargs="?", const="-",
                            help="Check JSON from FILE or stdin (-) with example, writing_pattern_ref, "
-                                "writing_vocab_ref, syllabus_ref and optional sp_ref. Leaves naturalness for review.")
+                                "writing_vocab_ref, syllabus_ref, optional sp_ref and optional old_word_refs "
+                                "(formal IDs). Leaves naturalness for review.")
     parser.add_argument("--compact", action="store_true")
     args = parser.parse_args()
 
