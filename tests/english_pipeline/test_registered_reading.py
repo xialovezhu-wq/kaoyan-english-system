@@ -6,9 +6,9 @@ import sqlite3
 from tempfile import TemporaryDirectory
 import unittest
 
-from english_pipeline import exam_lexicon as lex, reading_preparation as reading
+from english_pipeline import exam_lexicon as lex, reading_preparation as reading, sentence_visuals
 from english_pipeline.errors import ValidationError
-from english_pipeline.util import atomic_write_json
+from english_pipeline.util import atomic_write_json, sentence_sha256
 
 
 class RegisteredReadingTests(unittest.TestCase):
@@ -231,3 +231,50 @@ class RegisteredReadingTests(unittest.TestCase):
             for view in ({}, {"unit_id": "S01"}, {"paragraph_id": "P01"}, {"unit_id": "Q26-A"}):
                 with self.subTest(change=change, view=view), self.assertRaises(ValidationError):
                     reading.query(output, repo_root=self.repo, source_id="LEGACY", **view)
+
+    def test_sentence_visuals_recheck_the_registered_passage_and_keep_older_sources_readable(self):
+        sentence = "The stars appeared at 9:30pm."
+        self.passage(2025, 2, sentence)
+        paper = self.repo / "paper.pdf"
+        paper.write_bytes(b"synthetic 2025 paper")
+        atomic_write_json(self.repo / "raw/reference_sources/exam_pdf_manifest.json",
+                          dict(sources=[dict(year=2025, role="exam_paper_authority", external_path=str(paper),
+                                             sha256=reading.file_sha256(paper))]))
+        (self.repo / "articles").mkdir()
+        for year in (2024, 2025):
+            alias = f"EXAM-READING-{year}-T2"
+            article_path = f"articles/{year}-english-i-text-2.md"
+            (self.repo / article_path).write_text("# " + alias)
+            companion = f"synthetic-{year}.md"
+            (self.repo / companion).write_text("Synthetic companion.")
+            atomic_write_json(self.repo / f"raw/articles/exam-reading-corpus/{year}/text-2.json", dict(
+                schema="exam_reading_practice_safe_v1", visibility="practice_safe", year=year, text_no=2,
+                reference_id=alias, source_id=f"SYN-{year}", article_path=article_path,
+                passage_paragraphs=[sentence], questions=[], protected_analysis_path=companion,
+                **({"truth_pdf": str(paper)} if year == 2025 else {})))
+        output = self.repo / reading.DEFAULT_OUTPUT
+        reading.build(self.repo, output)
+
+        def source(year):
+            sid = f"SYN-{year}"
+            binding = reading.resolve_article_source(self.repo, f"articles/{year}-english-i-text-2.md")
+            identity = dict(source_id=sid, source_kind="article", source_hash=binding["source_hash"],
+                            sentence_id="S01", source_sentence=sentence, sentence_sha256=sentence_sha256(sentence),
+                            answer_exposure="answer_free")
+            support = dict(answer_safe=True, source_identity=identity, latest_episode={})
+            return sentence_visuals._source(self.repo, self.repo / "intake", support, {})
+
+        for indexed in (True, False):
+            if not indexed:
+                (output / "index.json").unlink()
+            for year in (2024, 2025):
+                with self.subTest(indexed=indexed, year=year):
+                    locator, deps, refs = source(year)
+                    self.assertEqual(locator["reference_id"], f"EXAM-READING-{year}-T2")
+                    self.assertEqual((locator["sentence_id"], locator["paragraph_id"]), ("S01", "P01"))
+                    self.assertEqual([row["kind"] for row in deps], ["canonical_source", "article_binding"])
+                    self.assertEqual([row["kind"] for row in refs], ["practice_sentence"])
+        self.conn.execute("UPDATE units SET text='The stars appeared at 9:30am.'")
+        with self.assertRaises(ValidationError):
+            source(2025)
+        self.assertEqual(source(2024)[0]["reference_id"], "EXAM-READING-2024-T2")
