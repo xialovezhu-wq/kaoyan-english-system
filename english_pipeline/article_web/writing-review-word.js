@@ -24,13 +24,25 @@
       cards.find(c => c.id === sentence) || cards.find(c => c.corrections.length) || cards.at(-1);
     if (mark && !card) return false;
     const row = card?.corrections.find(r => r.id === mark) || card?.corrections[0];
+    const versionChanged = selected?.version !== version;
     selected = {version, mark: row?.id || null, sentence: card?.id || null};
     if (analysis) {
       picker.value = version;
       for (const el of drafts.querySelectorAll(".review-draft")) el.hidden = el.dataset.draft !== version;
-      for (const el of analysis.querySelectorAll("article")) {
+      const articles = analysis.querySelectorAll("article");
+      for (const el of articles) {
         el.hidden = !!el.dataset.version && el.dataset.version !== version;
         el.toggleAttribute("data-selected", el.id === selected.sentence);
+      }
+      // A newly revealed map may not have received a ResizeObserver delivery yet.
+      // Finish all visibility changes before measuring any of the new draft's diagrams.
+      if (versionChanged) {
+        for (const el of articles) {
+          if (el.hidden) continue;
+          for (const map of el.querySelectorAll(".sentence-map")) {
+            if (map.getClientRects().length) map.dispatchEvent(new Event("writing-review-layout"));
+          }
+        }
       }
       for (const a of drafts.querySelectorAll(".draft-mark")) {
         if (a.hash === "#" + selected.mark) a.setAttribute("aria-current", "true");

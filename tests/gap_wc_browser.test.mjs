@@ -83,9 +83,21 @@ async function exercise(pages){
     check(left!==right && apart(...frames.map(rect)) && left.innerWidth>720 && right.innerWidth<right.innerHeight,
       'paired viewports');
     const aligned=version=>released.cards.filter(c=>c.draft_id===version);
-    async function inspect(version){
-      await waitFor(()=>all('#review-analysis>article:not([hidden]) .sentence-edges').every(svg=>
-        svg.querySelector(':scope>path')),'SVG paint');
+    function painted(version){
+      const graphs=all('#review-analysis>article:not([hidden]) .sentence-edges');
+      check(graphs.length>=aligned(version).length && graphs.every(svg=>svg.querySelector(':scope>path')),
+        'SVG paint '+version);
+      return aligned(version).map(card=>{
+        const svg=doc.getElementById(card.model.root).querySelector('.sentence-edges');
+        const paths=[...svg.querySelectorAll(':scope>path')];
+        check(paths.length===card.model.edges.length && paths.every(p=>p.getTotalLength()>0) &&
+          Math.abs(svg.viewBox.baseVal.width-rect(svg).width)<=1 &&
+          Math.abs(svg.viewBox.baseVal.height-rect(svg).height)<=1,'SVG geometry '+version);
+        return paths;
+      });
+    }
+    function inspect(version){
+      painted(version);
       const view=left.inspectReview(), detail=right.inspectReview(), cards=aligned(version);
       check(view?.visible && detail.visible && view.layout && detail.fits && view.token===detail.token,'visible paired layout');
       check(view.version===version && view.draft.id===version &&
@@ -107,7 +119,7 @@ async function exercise(pages){
         equal(m,view.marks[i],['id','original','offset'])),'redline color, offset or coverage');
     }
     step='layout';
-    await inspect('first');
+    inspect('first');
     const a=rect(main), b=rect(draft);
     check(Math.abs(a.width/(a.width+b.width)-.6)<.02 && a.right<=b.left+1 && Math.abs(a.top-b.top)<2,
       'column ratio');
@@ -181,16 +193,22 @@ async function exercise(pages){
       check(draft.scrollTop===held && !left.scrollY && doc.activeElement===picker && left.fixture.lookups.length===1,
         'selection moved original or pronounced an extra word');
     }
-    step='version-round-trip';
+    step='reveal-rewrite';
     const before=left.WritingReview.capture();
+    const previousPaths=painted('first').flat();
     check(left.WritingReview.switchDraft('rewrite'),'rewrite control');
+    // No timer, resize delivery or remote acknowledgement can run before this assertion.
+    painted('rewrite');
     await waitFor(()=>right.inspectReview().noteVisible,'zero-error detail');
-    await inspect('rewrite');
+    inspect('rewrite');
     check(!right.inspectDetail().active && !right.inspectDetail().original && right.inspectReview().body===aligned('rewrite')[0].body,
       'stale correction on rewritten text');
+    step='return-to-first';
     check(left.WritingReview.switchDraft('first'),'first draft control');
+    painted('first');
+    check(previousPaths.every(path=>!path.isConnected),'previous draft paths were not recomputed');
     await waitFor(()=>right.inspectDetail().recordedMark===before.mark,'selection not restored');
-    await inspect('first');
+    inspect('first');
     check(equal(left.WritingReview.capture(),before,['analysis','draft','mark','sentence','focus']),'reading position changed');
 
     step='authorization';

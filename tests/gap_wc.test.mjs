@@ -74,7 +74,16 @@ function setup(lesson = data) {
     if (side==="overview") {
       const pane=new Element("review-analysis"),drafts=new Element("review-draft-pane");
       new Element("review-version");
-      pane.routes.article=lesson.cards.map(c=>{const e=new Element(c.id);e.dataset.version=c.draft_id;return e;});
+      pane.routes.article=lesson.cards.map(c=>{
+        const el=new Element(c.id);
+        el.dataset.version=c.draft_id;
+        const map=new Element("map-"+c.id);
+        map.getClientRects=()=>el.hidden?[]:[{}];
+        map.draws=0;
+        map.addEventListener("writing-review-layout",()=>map.draws++);
+        el.routes[".sentence-map"]=[map];
+        return el;
+      });
       drafts.routes[".review-draft"]=lesson.drafts.map(d=>{const e=new Element(d.id,d.text);e.dataset.draft=d.id;return e;});
       const anchor=lesson.cards[0].draft_id;
       drafts.routes[".draft-mark"]=[];
@@ -336,4 +345,26 @@ test("standalone phrase controls acknowledge each click and show only the curren
   assert.equal(detail.ids["review-evidence"].textContent,"Exact form unverified");
   assert.equal(overview.ids["link-reason-two"].attributes["aria-current"],"true");
   assert.equal(overview.ids["link-reason-one"].attributes["aria-current"],undefined);
+});
+
+
+test("switching drafts notifies only the visible diagram before returning, without relying on a resize tick",()=>{
+  const {page}=setup(),overview=page("overview");
+  const first=overview.ids["map-note-0"],rewrite=overview.ids["map-note-1"];
+  const draws=()=>[first.draws,rewrite.draws];
+  assert.deepEqual(draws(),[1,0]);
+  overview.ids["review-version"].focus();
+  overview.ids["review-draft-pane"].scrollTop=82;
+  overview.click("link-reason-2");
+  assert.deepEqual(draws(),[1,0]);
+  assert.equal(overview.ctx.WritingReview.switchDraft("missing"),false);
+  assert.deepEqual(draws(),[1,0]);
+  overview.ctx.WritingReview.switchDraft("rewrite");
+  assert.deepEqual(draws(),[1,1]);
+  overview.ctx.WritingReview.switchDraft("rewrite");
+  assert.deepEqual(draws(),[1,1]);
+  overview.ctx.WritingReview.switchDraft("first");
+  assert.deepEqual(draws(),[2,1]);
+  assert.equal(overview.view().focus,"review-version");
+  assert.equal(overview.view().draft,82);
 });
