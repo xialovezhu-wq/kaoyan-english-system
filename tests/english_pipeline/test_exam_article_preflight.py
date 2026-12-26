@@ -83,3 +83,40 @@ class ArticlePreflightTests(unittest.TestCase):
         with self.assertRaises(FileExistsError):
             corpus.build(self.args)
         self.assertEqual(target.read_bytes(), b"late")
+
+    def test_partial_rebuild_cannot_drop_years_from_either_index(self):
+        self.args.start_year, self.args.end_year = 2012, 2013
+        corpus.build(self.args)
+        self.extract.reset_mock()
+        self.args.end_year = 2012
+        with self.assertRaisesRegex(FileExistsError, "existing article"):
+            corpus.build(self.args)
+        self.extract.assert_not_called()
+        self.args.overwrite_generated = True
+        for name in ("raw/articles/exam-reading-corpus/index.md", "wiki/reading/历年真题阅读总索引.md"):
+            data = (self.root / name).read_bytes()
+            for selected, excluded in ((2012, 2013), (2013, 2012)):
+                root = self.root / f"only-{selected}-{Path(name).stem}"
+                with self.subTest(index=name, year=selected), patch.object(corpus, "ROOT", root):
+                    index = root / name
+                    index.parent.mkdir(parents=True)
+                    index.write_bytes(data)
+                    self.args.start_year = self.args.end_year = selected
+                    self.extract.reset_mock()
+                    with self.assertRaisesRegex(ValueError, f"indexed year {excluded}"):
+                        corpus.build(self.args)
+                    self.extract.assert_not_called()
+                    self.assertEqual(index.read_bytes(), data)
+                    self.assertEqual([p for p in root.rglob("*") if p.is_file()], [index])
+
+    def test_empty_index_equal_range_and_expansion_keep_working(self):
+        self.args.start_year = self.args.end_year = 2012
+        orphan = corpus.raw_json_path(2014, 1)
+        orphan.parent.mkdir(parents=True)
+        orphan.write_text("unindexed material", encoding="utf-8")
+        self.assertEqual(corpus.build(self.args)["records"], 4)
+        self.assertEqual(orphan.read_text(encoding="utf-8"), "unindexed material")
+        self.args.overwrite_generated = True
+        self.assertEqual(corpus.build(self.args)["records"], 4)
+        self.args.end_year = 2013
+        self.assertEqual(corpus.build(self.args)["records"], 8)

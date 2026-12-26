@@ -610,6 +610,32 @@ def build_manifest(years: Iterable[int]) -> list[dict[str, object]]:
     return manifest
 
 
+def _check_index_scope(years: list[int]) -> None:
+    omitted = set(range(2010, 2025)).difference(years)
+    if not omitted:
+        return
+    # Only the rows emitted by write_indexes establish membership. Both headings
+    # mention the full range even for the first build of a single year.
+    indexes = (
+        ("raw/articles/exam-reading-corpus/index.md",
+         r"\| [^|]+ \| EXAM-READING-(?P<year>\d{4})-T(?P<text>[1-4]) \| (?P=year) \| Text (?P=text) \| "),
+        ("wiki/reading/历年真题阅读总索引.md",
+         r"\| Text (?P<text>[1-4]) \| \[\[articles/[^|]+\|(?P<year>\d{4}) Text (?P=text)\]\] \| "),
+    )
+    for name, pattern in indexes:
+        path = ROOT / name
+        if not path.is_file():
+            continue
+        with path.open(encoding="utf-8", errors="replace") as rows:
+            for line in rows:
+                match = re.match(pattern, line)
+                if not match:
+                    continue
+                year, text_no = int(match["year"]), int(match["text"])
+                if year in omitted and f"`{protected_analysis_path(year, text_no)}`" in line:
+                    raise ValueError(f"Rebuilding this range would drop indexed year {year} from {name}")
+
+
 def build(args: argparse.Namespace) -> dict[str, object]:
     ingest_date = date.fromisoformat(args.date)
     years = list(range(args.start_year, args.end_year + 1))
@@ -628,6 +654,7 @@ def build(args: argparse.Namespace) -> dict[str, object]:
             for text_no in TEXTS:
                 generated_target(year, text_no, article_path(year, text_no, ingest_date))
 
+    _check_index_scope(years)
     corpus: list[dict[str, object]] = []
     for year in years:
         truth = truth_pdf(year)
