@@ -20,6 +20,7 @@ import sys
 import tempfile
 import unicodedata
 from collections import Counter, defaultdict
+from functools import cache
 from itertools import zip_longest
 from pathlib import Path
 from typing import Any, Iterable
@@ -756,6 +757,8 @@ def build_graph() -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str,
     # statuses can be auto-used; OCR consensus is still a locator, not proof.
     entry_by_id = {row["entry_id"]: row for row in syllabus_entries}
     syllabus_token_index: dict[str, str] = {}
+    # Resolve each path on first use, scoped to this build and its current root.
+    syllabus_relpath = cache(relpath)
     for row in syllabus_unique:
         node_id = row["canonical_entry_id"]
         status = row.get("verification_status", "")
@@ -763,7 +766,7 @@ def build_graph() -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str,
         canonical = entry_by_id.get(node_id)
         if canonical is None:
             raise GraphError(f"syllabus unique row references missing entry: {node_id}")
-        source_ref = f"{relpath(SYLLABUS_UNIQUE)}#L{row['_line_no']}"
+        source_ref = f"{syllabus_relpath(SYLLABUS_UNIQUE)}#L{row['_line_no']}"
         add_node(
             nodes,
             {
@@ -782,7 +785,7 @@ def build_graph() -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str,
                 "pdf_page": canonical.get("pdf_page"),
                 "column": canonical.get("column"),
                 "source_id": syllabus_source_id,
-                "source_ref": [source_ref, f"{relpath(SYLLABUS_ENTRIES)}#{node_id}"],
+                "source_ref": [source_ref, f"{syllabus_relpath(SYLLABUS_ENTRIES)}#{node_id}"],
             },
         )
         normalized = normalize_text(row["normalized"])
