@@ -22,6 +22,7 @@ EXAMPLE = "A flock will take off."
 LOCATOR = "2022-I:p-section2-part-a-2-3"
 TRANSLATION = "一群鸟将飞起。"
 PLAN = dict(minutes=30, tasks=[dict(label="读句", minutes=12), dict(label="回忆", minutes=18)])
+NON_OBJECTS = ([], None, 7, "invalid", True)
 
 
 def write_event(state, n, supersedes=None):
@@ -52,6 +53,67 @@ class FeedbackReadbackTests(MemoryFixture):
         document = case.prepare()
         ready = feedback.publish_day(case.repo, case.state, coverage.DAY, document)
         return case, document, ready
+
+    def test_non_object_author_and_current_receipt_follow_distinct_recovery_paths(self):
+        case, document, ready = self.published_day()
+        author, current = case.day_state / "author.json", case.day_state / "current.json"
+        page = Path(ready["page"])
+        unchanged = (author.read_bytes(), current.read_bytes(), page.read_bytes())
+        for value in NON_OBJECTS:
+            data = json.dumps(value).encode()
+            with self.subTest(author=value):
+                author.write_bytes(data)
+                result = case.resume("AUTHORING_REQUIRED")
+                self.assertEqual(result["reason"], "invalid_author_document")
+                self.assertEqual((author.read_bytes(), current.read_bytes(), page.read_bytes()), (data, *unchanged[1:]))
+            with self.subTest(receipt=value):
+                atomic_write_json(author, document)
+                current.write_bytes(data)
+                self.assertEqual(case.resume("READY"), ready)
+                self.assertEqual((author.read_bytes(), current.read_bytes(), page.read_bytes()), unchanged)
+
+    def test_non_object_nightly_receipts_preserve_pending_diagnostics_and_input(self):
+        directory = self.state / "receipts/nightly" / DAY
+        directory.mkdir(parents=True)
+        files = {directory / f"{i}.json": json.dumps(v).encode() for i, v in enumerate(NON_OBJECTS)}
+        for path, data in files.items():
+            path.write_bytes(data)
+        result = feedback.after_formal(self.repo, self.state, {"authorization": {"study_date": DAY}},
+                                       {"status": "VERIFIED_CURRENT"})
+        self.assertEqual(result["status"], "FEEDBACK_PENDING")
+        self.assertEqual(result["unverified_receipt_count"], len(files))
+        self.assertEqual(result["verified_completed"], [])
+        self.assertEqual(result["formal_write_count"], 0)
+        self.assertEqual({path: path.read_bytes() for path in files}, files)
+
+    def test_malformed_closeout_inputs_do_not_claim_verified_delivery(self):
+        local = {"status": "VERIFIED_CURRENT"}
+        receipt = {"authorization": {"study_date": DAY}}
+        for value in NON_OBJECTS:
+            for submitted, readback, expected in [(value, local, "NO_STUDY_DATE"),
+                                                  ({"authorization": value}, local, "NO_STUDY_DATE"),
+                                                  (receipt, value, "WAITING_FOR_NATIVE_READBACK")]:
+                with self.subTest(submitted=submitted, readback=readback):
+                    result = feedback.after_formal(self.repo, self.state, submitted, readback)
+                    self.assertEqual(result["status"], expected)
+                    self.assertEqual(result["formal_write_count"], 0)
+        self.assertFalse((self.state / "evening-feedback").exists())
+
+    def test_non_object_dispositions_cannot_interrupt_pending_readback(self):
+        batch = "EN-BATCH-20260901-123456789012"
+        manifest = dict(study_date=DAY, package_documents=[])
+        atomic_write_json(self.state / "nightly" / DAY / (batch + ".manifest.json"), manifest)
+        for value in NON_OBJECTS:
+            receipt = dict(receipt_id="EN-RECEIPT-1234567890ABCDEF", batch_id=batch, mode="apply", status="APPLIED",
+                           package_ids=["fixture"], package_sha256s=["a" * 64], package_dispositions=value)
+            atomic_write_json(self.state / "receipts/nightly" / DAY / "synthetic.json", receipt)
+            with self.subTest(value=value), patch.object(feedback, "validate_canonical_writer_closeout",
+                                                         return_value=(receipt, manifest)):
+                result = feedback.after_formal(self.repo, self.state, {"authorization": {"study_date": DAY}},
+                                               {"status": "VERIFIED_CURRENT"})
+                self.assertEqual(result["status"], "FEEDBACK_PENDING")
+                self.assertEqual(result["unverified_receipt_count"], 1)
+                self.assertFalse(result["verified_completed"])
 
     def test_incompatible_author_draft_returns_to_authoring_without_replacing_files(self):
         case, document, ready = self.published_day()

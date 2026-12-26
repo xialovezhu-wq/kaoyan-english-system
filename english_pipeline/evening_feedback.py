@@ -78,6 +78,8 @@ def _writer_batch(repo, state, day, path, receipt):
     )
     if m["study_date"] != day:
         raise ValidationError("writer receipt study date mismatch")
+    if not isinstance(r.get("package_dispositions", {}), dict):
+        raise ValidationError("writer package dispositions must be an object")
     return r, m, local_quality_pending(state, path)
 
 
@@ -1140,15 +1142,18 @@ def _pending_feedback(repo, state, day, exc):
 
 def after_formal(repo, state, receipt, local):
     """A teaching delivery failure cannot alter a committed receipt or a learning event."""
-    day = (receipt.get("authorization") or {}).get("study_date")
-    if not day:
+    if not isinstance(receipt, dict):
+        return {"status": "NO_STUDY_DATE", "formal_write_count": 0}
+    authorization = receipt.get("authorization")
+    day = authorization.get("study_date") if isinstance(authorization, dict) else None
+    if not isinstance(day, str) or not day:
         match = re.fullmatch(
             r"EN-BATCH-(\d{4})(\d{2})(\d{2})-[A-F0-9]{12}", str(receipt.get("batch_id", ""))
         )
         if not match:
             return {"status": "NO_STUDY_DATE", "formal_write_count": 0}
         day = "-".join(match.groups())
-    if local.get("status") != "VERIFIED_CURRENT":
+    if not isinstance(local, dict) or local.get("status") != "VERIFIED_CURRENT":
         return {"status": "WAITING_FOR_NATIVE_READBACK", "study_date": day, "formal_write_count": 0}
     try:
         return resume_day(repo, state, day)
