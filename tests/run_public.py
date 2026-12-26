@@ -179,6 +179,9 @@ def launch(job, root=ROOT):
                    PYTHONDONTWRITEBYTECODE="1", PYTHONNOUSERSITE="1", CODEX_HOME=str(home / "codex"),
                    STUDY_STORAGE_MAP_ROOT=str(home / "map"),
                    STUDY_BRIDGE_ROOT=os.environ.get("STUDY_BRIDGE_ROOT", str(home / "bridge")))
+        if name == "node" and os.environ.get("GITHUB_ACTIONS") == "true":
+            # Enable the isolated Linux browser check without inheriting other host settings.
+            env["GITHUB_ACTIONS"] = "true"
         report = home / "result.json"
         if name in SUITES:
             command = [sys.executable, "-B", str(root / "tests/run_public.py"), "_shard", name, *command, str(report)]
