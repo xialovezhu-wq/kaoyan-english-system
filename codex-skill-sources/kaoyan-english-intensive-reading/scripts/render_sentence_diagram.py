@@ -536,6 +536,11 @@ def review_fragment(data, ident, *, record_sha256=None):
     repo = project_root()
     from english_pipeline.errors import PipelineError
     from english_pipeline.reading_preparation import DEFAULT_OUTPUT, query_review
+    from english_pipeline.question_scope import _publishing_review, review_withdrawn
+    identity = (repo.resolve(), data["source_id"], data["question_id"], data.get("source_hash"), record_sha256)
+    if (_publishing_review.get() != identity
+            and review_withdrawn(data["source_id"], data["question_id"], repo=repo)):
+        raise ValueError("question review authorization was withdrawn")
     try:
         index = repo / DEFAULT_OUTPUT
         verified = query_review(index, repo_root=repo, source_id=data["source_id"],
@@ -648,10 +653,16 @@ def question_fragment(data, output, *, lexicon_db=None, contexts=()):
     ident = "question-" + hashlib.sha256(str(output.resolve()).encode()).hexdigest()[:12]
     review = data.get("review") if mode == "review" else None
     review_tab = None
+    marker = ""
     if mode == "review":
         review_tab = review.get("tab") if isinstance(review, dict) else None
         if not isinstance(review_tab, str) or review_tab not in {key for key, _, _ in entries}:
             raise ValueError("review.tab must be the single tab for this explanation")
+        from english_pipeline.question_scope import review_withdrawn
+        if review_withdrawn(article["source_id"], data["question_id"], repo=project_root()):
+            raise ValueError("question review authorization was withdrawn")
+        marker = (f"<!--english-question-review {article['source_id']} {data['question_id']} "
+                  f"{article['record_sha256']}-->\n")
     contents = []
     for key, label, diagram in entries:
         if diagram is None:
@@ -666,10 +677,10 @@ def question_fragment(data, output, *, lexicon_db=None, contexts=()):
         if key == review_tab:
             content += review_fragment(data, ident + "-evidence", record_sha256=article["record_sha256"])
         contents.append((key, label, content))
-    return tabbed_fragments(contents, active, ident)
+    return tabbed_fragments(contents, active, ident, marker=marker)
 
 
-def tabbed_fragments(contents, active, ident):
+def tabbed_fragments(contents, active, ident, *, marker=""):
     tabs, panels = [], []
     for key, label, content in contents:
         tab_id, panel_id = ident + "-tab-" + key, ident + "-panel-" + key
@@ -685,7 +696,7 @@ def tabbed_fragments(contents, active, ident):
             f'{"" if selected else " hidden"}>{content}</div>'
         )
     template = (Path(__file__).resolve().parents[1] / "assets" / "question-diagram.html").read_text(encoding="utf-8")
-    fragment = fill_template(template, __ROOT_ID__=ident, __TABS__="\n".join(tabs), __PANELS__="\n".join(panels))
+    fragment = marker + fill_template(template, __ROOT_ID__=ident, __TABS__="\n".join(tabs), __PANELS__="\n".join(panels))
     if len(fragment.encode()) > 1_000_000:
         raise ValueError("question diagram exceeds the inline 1 MB limit")
     return ident, fragment
@@ -704,6 +715,15 @@ def expand_focus(data, contexts, lexicon_db=None):
     return diagram, (context,)
 
 
+def lesson_targets(repo, output, preview_root, fragment=None):
+    from english_pipeline.errors import PipelineError
+    from english_pipeline.lesson_display import display_targets
+    try:
+        return display_targets(output, repo=repo, preview_root=preview_root, fragment=fragment)
+    except PipelineError as exc:
+        raise ValueError(str(exc)) from exc
+
+
 def render(data, output, *, lexicon_db=None, contexts=(), delivery=None, preview_root=None):
     if isinstance(data, dict) and data.get("schema") == "english-word-focus-v1":
         data, contexts = expand_focus(data, contexts, lexicon_db)
@@ -715,8 +735,8 @@ def render(data, output, *, lexicon_db=None, contexts=(), delivery=None, preview
         if len(contexts) > 1 or (contexts and contexts[0]["scope"].get("question_id")):
             raise ValueError("a sentence diagram requires one non-question context")
         ident, fragment = sentence_fragment(data, output, lexicon_db=lexicon_db, context=next(iter(contexts), None))
-    project_root()
-    from english_pipeline.lesson_display import check_lesson_output, display_targets
+    repo = project_root()
+    from english_pipeline.lesson_display import check_lesson_output
     from english_pipeline.errors import ValidationError
     try:
         check_lesson_output(output)
@@ -732,7 +752,7 @@ def render(data, output, *, lexicon_db=None, contexts=(), delivery=None, preview
         finally:
             pending.unlink(missing_ok=True)
     if delivery is not None:
-        delivery.update(display_targets(output, preview_root=preview_root, fragment=fragment.encode("utf-8")))
+        delivery.update(lesson_targets(repo, output, preview_root, fragment.encode("utf-8")))
     return ident
 
 
@@ -763,9 +783,7 @@ def main():
                 raise ValueError("a new teaching context requires a fresh render")
             if not args.output.is_file():
                 raise ValueError("the previously published lesson is missing")
-            project_root()
-            from english_pipeline.lesson_display import display_targets
-            response = display_targets(args.output, preview_root=root)
+            response = lesson_targets(project_root(), args.output, root)
             print(json.dumps({"path":str(args.output),"formal_write_count":0,**response},ensure_ascii=False))
             return
         if not record_only or args.output is not None:
