@@ -1,7 +1,6 @@
 """Prepare and reuse one answer-free context for an English sentence diagram."""
 from __future__ import annotations
 
-from pathlib import Path
 
 from .errors import ValidationError
 from .exam_lexicon import LEXICON_DB, contains_form, vocabulary_key, vocabulary_references
