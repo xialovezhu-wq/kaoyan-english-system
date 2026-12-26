@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+from tempfile import TemporaryFile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -197,10 +198,16 @@ def tracked_violations(root: Path) -> list[str]:
             paths.append(name)
     if not paths:
         return ["the public checkout has no tracked files"]
-    result = subprocess.run(
-        ["git", "-c", "core.excludesFile=/dev/null", "check-ignore", "-z", "--no-index", "--stdin"],
-        cwd=root, input=b"\0".join(paths) + b"\0", capture_output=True,
-    )
+    # A large ignored set can fill both pipes while Git is still reading.
+    # Spool only names, without decoding or reinterpreting path separators.
+    with TemporaryFile() as names:
+        for path in paths:
+            names.write(path + b"\0")
+        names.seek(0)
+        result = subprocess.run(
+            ["git", "-c", "core.excludesFile=/dev/null", "check-ignore", "-z", "--no-index", "--stdin"],
+            cwd=root, stdin=names, capture_output=True,
+        )
     if result.returncode not in (0, 1):
         raise ValueError("cannot compare tracked paths to repository exclusions")
     excluded = set(result.stdout.split(b"\0")) - {b""}
