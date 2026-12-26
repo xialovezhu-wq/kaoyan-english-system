@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 import re
 import sqlite3
+import unicodedata
 
 from .answer_safety import contains_answer_signal
 from .errors import PipelineError, ValidationError
@@ -231,6 +232,10 @@ def batch_readback(repo, state, receipt):
     return None
 
 
+def _prompt_text(text):
+    return re.sub(r"[\W_]+", " ", unicodedata.normalize("NFKC", text).casefold()).strip()
+
+
 def bind_variant(repo, variant, focus):
     """Bind the visible Chinese cues to today's reviewed observations. Keep single-target callers compatible."""
     if focus == "reading_judgment" or not isinstance(variant, dict):
@@ -248,6 +253,10 @@ def bind_variant(repo, variant, focus):
     if (not isinstance(prompt, str) or not 0 < len(prompt.strip()) <= 1000
             or not re.search(r"[\u3400-\u9fff]", prompt) or contains_answer_signal(prompt)):
         raise ValidationError("the learner-facing sentence prompt must be in Chinese")
+    if isinstance(reference, str):
+        answer = _prompt_text(reference)
+        if answer and re.search(r"(?<![a-z0-9])" + re.escape(answer) + r"(?![a-z0-9])", _prompt_text(prompt)):
+            raise ValidationError("the learner-facing prompt discloses the private English reference")
     if set(variant) == {"episode_id", "key", "prompt_zh"}:
         requested = [{k: variant[k] for k in ("key", "episode_id")}]
     elif set(variant) == {"targets", "prompt_zh"}:

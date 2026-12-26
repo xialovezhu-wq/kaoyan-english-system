@@ -1239,6 +1239,8 @@ def _local_package_record(
     }
     try:
         manifest = validate_conversation_package(root)
+        if manifest["package_id"] != package_id or manifest["study_date"] != study_date:
+            raise ValidationError("package identity differs from its dated directory")
     except (OSError, ValueError, json.JSONDecodeError, ValidationError) as exc:
         return {**base, "reason": f"damaged_package:{type(exc).__name__}:{exc}"}
     package_sha = manifest["package_canonical_sha256"]
@@ -1490,6 +1492,25 @@ def _postformal_memory_debt_rows(state_dir: Path, *, existing_ids: set[str], wan
     return result
 
 
+def _daily_batches(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    by_date: dict[str, dict[str, str]] = {}
+    seen: set[str] = set()
+    for row in rows:
+        package_id = row["package_id"]
+        if package_id in seen:
+            raise ValidationError("duplicate package in backlog plan")
+        seen.add(package_id)
+        by_date.setdefault(row["study_date"], {})[package_id] = row["status"]
+    return [
+        {"study_date": day, "package_ids": sorted(statuses), "package_statuses": statuses}
+        for day, statuses in sorted(by_date.items())
+    ]
+
+
+def _backlog_plan_id(cutoff: str, digest: str) -> str:
+    return f"EN-BACKLOG-{cutoff.replace('-', '')}-{digest[:16].upper()}"
+
+
 def build_backlog_plan(
     state_dir: Path,
     repo_root: Path,
@@ -1533,8 +1554,6 @@ def build_backlog_plan(
         and (not subset or row["package_id"] in subset)
     ]
     rows = [row for row in all_rows if row["study_date"] <= cutoff]
-    if only_today:
-        rows = [row for row in rows if row["study_date"] == cutoff]
     if subset:
         rows = [row for row in rows if row["package_id"] in subset]
         rows.extend(
@@ -1570,6 +1589,10 @@ def build_backlog_plan(
                     "recovery": [],
                 }
             )
+    # Apply the date restriction to every source, including consumed pointers
+    # and missing-ID placeholders, before creating a local authorization.
+    if only_today:
+        rows = [row for row in rows if row["study_date"] == cutoff]
     rows.sort(key=lambda row: (row["study_date"], row["package_id"]))
     if local_authoring and any(row["status"] in {"pending", "waiting_web_review"} for row in rows):
         from .local_review import local_worklist
@@ -1586,20 +1609,6 @@ def build_backlog_plan(
         if row["status"] != "waiting_web_review"
         and (row["status"] != "already_consumed" or bool(subset))
     ]
-    daily: list[dict[str, Any]] = []
-    for study_date in sorted({row["study_date"] for row in selected}):
-        daily.append(
-            {
-                "study_date": study_date,
-                "package_ids": [
-                    row["package_id"] for row in selected if row["study_date"] == study_date
-                ],
-                "package_statuses": {
-                    row["package_id"]: row["status"]
-                    for row in selected if row["study_date"] == study_date
-                },
-            }
-        )
     legacy = (
         audit_legacy_capture_events(state_root, cutoff_date=cutoff)
         if include_legacy_audit
@@ -1615,7 +1624,7 @@ def build_backlog_plan(
             "only_today": only_today,
             "package_ids": sorted(subset),
         },
-        "daily_batches": daily,
+        "daily_batches": _daily_batches(selected),
         "packages": selected,
         **({"waiting_web_review": [row for row in rows if row["status"] == "waiting_web_review"]}
            if any(row["status"] == "waiting_web_review" for row in rows) else {}),
@@ -1626,7 +1635,7 @@ def build_backlog_plan(
         **({"local_review_id": local_review_id} if local_review_id else {}),
     }
     canonical_sha = object_sha256(core)
-    plan_id = f"EN-BACKLOG-{cutoff.replace('-', '')}-{canonical_sha[:16].upper()}"
+    plan_id = _backlog_plan_id(cutoff, canonical_sha)
     document = {
         **core,
         "plan_id": plan_id,
@@ -1638,12 +1647,13 @@ def build_backlog_plan(
     target = output or state_root / "backlog" / "plans" / cutoff / f"{plan_id}.json"
     if target.exists():
         existing = load_json(target)
-        if _plan_core(existing) != core or existing.get("plan_canonical_sha256") != canonical_sha:
+        if (_plan_core(existing) != core or existing.get("plan_canonical_sha256") != canonical_sha
+                or existing.get("plan_id") != plan_id):
             raise IdempotencyConflict("canonical backlog plan path binds different content")
         return target, existing
     atomic_write_json(target, document)
     reopened = load_json(target)
-    if _plan_core(reopened) != core:
+    if reopened != document:
         raise ValidationError("canonical backlog plan failed reopen verification")
     return target, reopened
 
@@ -1659,11 +1669,34 @@ def _plan_core(plan: dict[str, Any]) -> dict[str, Any]:
 def load_backlog_plan(path: Path) -> dict[str, Any]:
     resolved = path.resolve(strict=True)
     plan = load_json(resolved)
+    digest = object_sha256(_plan_core(plan))
     if (
         plan.get("schema_version") != BACKLOG_PLAN_SCHEMA_VERSION
-        or object_sha256(_plan_core(plan)) != plan.get("plan_canonical_sha256")
+        or digest != plan.get("plan_canonical_sha256")
     ):
         raise ValidationError("backlog plan canonical SHA mismatch")
+    cutoff = _validate_date(str(plan.get("cutoff_date", "")))
+    if plan.get("plan_id") != _backlog_plan_id(cutoff, digest):
+        raise ValidationError("backlog plan ID does not match its canonical content")
+    # Older plans could reintroduce an out-of-scope package as a missing row.
+    # Reject such plans even if their original digest and ID are intact.
+    try:
+        selection = plan["selection"]
+        subset = set(selection["package_ids"])
+        only_today = selection["only_today"]
+        rows = plan["packages"]
+        mode = "package_subset" if subset else "only_today" if only_today else "through_cutoff"
+        if (not isinstance(only_today, bool)
+                or selection["mode"] != mode
+                or selection["package_ids"] != sorted(subset)
+                or plan["daily_batches"] != _daily_batches(rows)
+                or any(row["study_date"] > cutoff
+                       or (only_today and row["study_date"] != cutoff)
+                       or (subset and row["package_id"] not in subset)
+                       for row in rows)):
+            raise ValidationError("backlog plan package scope mismatch")
+    except (KeyError, TypeError) as exc:
+        raise ValidationError("invalid backlog plan package scope") from exc
     return {**plan, "plan_path": str(resolved), "plan_file_sha256": file_sha256(resolved)}
 
 
@@ -1812,6 +1845,70 @@ def _ensure_support_refresh(
     )
 
 
+def _check_batch_scope(
+    manifest: dict[str, Any],
+    rows: dict[str, dict[str, Any]],
+    *,
+    expected_ids: set[str] | None = None,
+    completed_ids: set[str] | None = None,
+) -> None:
+    """Freeze, recovery and archive act on batches, not individual rows."""
+    ids = manifest["package_ids"]
+    documents = {item["package_id"]: item for item in manifest["package_documents"]}
+    if (len(ids) != len(documents) or len(documents) != len(manifest["package_documents"])
+            or set(ids) != documents.keys()
+            or (expected_ids is not None and set(ids) != expected_ids)):
+        raise ValidationError("batch differs from the requested backlog package set")
+    targets = set(ids) if completed_ids is None else completed_ids
+    if not targets or not targets <= documents.keys() or not targets <= rows.keys():
+        raise ValidationError("batch would affect packages outside the backlog plan")
+    for package_id in targets:
+        row = rows[package_id]
+        document = documents[package_id]
+        if (row["status"] == "failed" or manifest["study_date"] != row["study_date"]
+                or document["package_sha256"] != row["package_sha256"]
+                or (row.get("manifest_sha256") and document["manifest_sha256"] != row["manifest_sha256"])):
+            raise ValidationError("batch package binding differs from the backlog plan")
+
+
+def _support_refresh_status(day_results: list[dict[str, Any]]) -> str:
+    if not day_results:
+        return "NOOP_NO_PACKAGES"
+    errors = [error for day in day_results for error in day["errors"]]
+    if any(error.startswith("support_refresh_failed:") for error in errors):
+        return "PENDING"
+    if not any(day["support_status"] == "PASS" and day["support_refresh_receipt_path"]
+               for day in day_results):
+        return "NOT_RUN"
+    if any(not error.startswith("archive_failed:") for error in errors):
+        return "PENDING"
+    return "PASS"
+
+
+def _legacy_plan_hint(state: Path, manifest: dict[str, Any]) -> str:
+    """Find a matching historical plan for inspection only. No guess authorizes a retry."""
+    candidates = []
+    for path in (state / "backlog/plans").glob("*/EN-BACKLOG-*.json"):
+        if path.parent.name < manifest["study_date"] or path.is_symlink() or path.parent.is_symlink():
+            continue
+        try:
+            prior = load_backlog_plan(path)
+            if (path.stem != prior["plan_id"] or path.parent.name != prior["cutoff_date"]
+                    or prior.get("local_review_id") != manifest.get("local_review_id")):
+                continue
+            pending = {r["package_id"]: r for r in prior["packages"]
+                       if r["status"] == "pending" and r.get("manifest_sha256")}
+            _check_batch_scope(manifest, pending)
+        except (OSError, ValueError, KeyError, TypeError, ValidationError):
+            continue
+        candidates.append(path)
+        if len(candidates) > 1:
+            break
+    if len(candidates) == 1:
+        return f"inspect matching plan (origin unconfirmed): {candidates[0]}"
+    return f"verify the original plan for {manifest['batch_id']} under {state / 'backlog/plans'}"
+
+
 def execute_backlog_plan(
     state_dir: Path,
     repo_root: Path,
@@ -1860,20 +1957,19 @@ def execute_backlog_plan(
             package_id: _current_state_for_planned_row(state_root, rows_by_id[package_id])
             for package_id in selected_ids
         }
-        result["would_freeze"] = sorted(
-            package_id
-            for package_id, row in current_rows.items()
-            if row["status"] == "pending"
-        )
-        result["would_resume"] = sorted(
-            package_id
-            for package_id, row in current_rows.items()
-            if row["status"] in {"recovery_required", "archive_pending"}
-        )
-        if not apply:
-            day_results.append(result)
-            continue
+        result["would_freeze"] = []
+        result["would_resume"] = []
         recovery_rows = [row for row in current_rows.values() if row["status"] == "recovery_required"]
+        if recovery_rows:
+            try:
+                for row in recovery_rows:
+                    for item in row["recovery"]:
+                        _check_batch_scope(load_json(Path(item["manifest_path"])), current_rows)
+                result["would_resume"] = sorted(row["package_id"] for row in recovery_rows)
+            except (OSError, ValueError, KeyError, TypeError, ValidationError) as exc:
+                result["errors"].append(f"recovery_scope_failed:{type(exc).__name__}:{exc}")
+                day_results.append(result)
+                continue
         if recovery_rows and apply:
             try:
                 transaction_paths = sorted(
@@ -1906,16 +2002,33 @@ def execute_backlog_plan(
                 for row in current_rows.values()
                 if row["status"] == "recovery_required"
             ]
-        if recovery_rows:
+        if recovery_rows and apply:
             result["errors"].append("recovery_required")
             day_results.append(result)
             continue
+        resumed: set[tuple[Path, Path]] = set()
         for row in current_rows.values():
-            if row["status"] != "archive_pending" or not apply:
+            if row["status"] != "archive_pending":
                 continue
             binding = _closeout_for_archive_pending(state_root, row)
             if binding is None:
                 result["errors"].append(f"archive_closeout_missing:{row['package_id']}")
+                continue
+            if binding in resumed:
+                continue
+            resumed.add(binding)
+            try:
+                dispositions = load_json(binding[1])["package_dispositions"]
+                completed_ids = {pid for pid, disposition in dispositions.items() if disposition == "completed"}
+                scoped_manifest = load_json(binding[0])
+                if completed_ids - current_rows.keys() and not plan["selection"]["package_ids"]:
+                    raise ValidationError("unproven backlog origin; " + _legacy_plan_hint(state_root, scoped_manifest))
+                _check_batch_scope(scoped_manifest, current_rows, completed_ids=completed_ids)
+            except (OSError, ValueError, KeyError, TypeError, ValidationError) as exc:
+                result["errors"].append(f"resume_scope_failed:{type(exc).__name__}:{exc}")
+                continue
+            result["would_resume"].extend(pid for pid in completed_ids if current_rows[pid]["status"] == "archive_pending")
+            if not apply:
                 continue
             try:
                 support_path, support_receipt = _ensure_support_refresh(
@@ -1964,7 +2077,9 @@ def execute_backlog_plan(
             if current_receipts - planned_receipts:
                 continue
             pending_ids.add(package_id)
-        if not pending_ids:
+        result["would_resume"] = sorted(set(result["would_resume"]))
+        result["would_freeze"] = sorted(pending_ids)
+        if not apply or not pending_ids:
             day_results.append(result)
             continue
         try:
@@ -1975,6 +2090,7 @@ def execute_backlog_plan(
                 package_ids=pending_ids,
                 local_review_id=plan.get("local_review_id"),
             )
+            _check_batch_scope(manifest, current_rows, expected_ids=pending_ids)
         except Exception as exc:
             result["errors"].append(f"freeze_failed:{type(exc).__name__}:{exc}")
             day_results.append(result)
@@ -2158,7 +2274,8 @@ def execute_backlog_plan(
         ]
         if not hard_errors:
             continue
-        for package_id in day_result["package_ids"]:
+        # An independent needs_user package can share the failed batch's date.
+        for package_id in day_result["would_freeze"]:
             execution_failed[package_id] = ";".join(hard_errors)
     if execution_failed:
         retained_needs_user = []
@@ -2182,21 +2299,7 @@ def execute_backlog_plan(
         "day_results": day_results,
         "apply_invocations": apply_invocations,
         "reused_closeouts": reused_closeouts,
-        "support_refresh_status": (
-            "NOOP_NO_PACKAGES"
-            if not plan.get("packages")
-            else "NOT_RUN"
-            if not apply
-            else (
-                "PENDING"
-                if any(
-                    error.startswith("support_refresh_failed:")
-                    for row in day_results
-                    for error in row["errors"]
-                )
-                else "PASS"
-            )
-        ),
+        "support_refresh_status": _support_refresh_status(day_results),
         "mode": "apply" if apply else "dry_run",
         "legacy_reachability_audit": plan.get("legacy_reachability_audit"),
         "global_gate": gate,
@@ -2206,6 +2309,9 @@ def execute_backlog_plan(
 def _current_state_for_planned_row(state_dir: Path, planned: dict[str, Any]) -> dict[str, Any]:
     package_id = planned["package_id"]
     study_date = planned["study_date"]
+    if planned["status"] == "failed":
+        # A missing or damaged package had no verified content at authorization.
+        return planned
     root = state_dir / "packages" / study_date / package_id
     if root.is_dir():
         row = _local_package_record(
@@ -2213,6 +2319,13 @@ def _current_state_for_planned_row(state_dir: Path, planned: dict[str, Any]) -> 
             root,
             _open_transactions_by_package(state_dir),
         )
+        if row["status"] == "failed":
+            return row
+        if (row["package_sha256"] != planned["package_sha256"]
+                or (planned.get("path") and row["path"] != planned["path"])
+                or (planned.get("manifest_sha256") and row["manifest_sha256"] != planned["manifest_sha256"])
+                or (row["status"] == "pending" and planned["status"] != "pending")):
+            return {**planned, "status": "failed", "reason": "planned_package_binding_changed"}
         from .local_review import local_pending_record
         return local_pending_record(state_dir, row, planned.get("local_review_id"))
     consumed = _trusted_consumed_pointer(

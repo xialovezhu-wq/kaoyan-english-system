@@ -168,6 +168,8 @@ def task_contract(spec):
           "two distinct acceptable approaches required")
     surfaces = spec["surfaces"]
     check(set(surfaces) == set(SURFACES) and surfaces["prompt"]["text"] == spec["prompt"], "review all visible cue surfaces")
+    check(all(surfaces[k].get("support", "unknown") in (*SUPPORT, "unknown") for k in SURFACES),
+          "invalid writing surface support")
     forms = spec.get("forms", [])
     functions = spec.get("functions", [])
     if spec["target_skill_id"] == "writing_skill:concession":

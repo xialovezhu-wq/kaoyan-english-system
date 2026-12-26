@@ -47,6 +47,23 @@ class ArticleOpenerReceiptTests(unittest.TestCase):
         })
         self.link.assert_not_called()
 
+    def test_success_requires_checks_for_the_requested_mode(self):
+        for check in article_present.CHECKS:
+            for value in ("fail", "not_checked"):
+                with self.subTest(field=check, value=value):
+                    data = {**self.receipt, "checks": {**self.receipt["checks"], check: value}}
+                    self.assert_rejected(json.dumps(data))
+        # Saving a background update never attests physical display.
+        data = {**self.receipt, "checks": {**self.receipt["checks"], "rendered": "not_checked",
+                                           "placed": "not_checked"}}
+        self.run_opener.return_value = CompletedProcess(["fixture-opener"], 0, json.dumps(data))
+        receipt = article_present.present(
+            {"port": 12345, "instance_id": "fixture"}, self.root, self.state,
+            mode="update_only", operation_id="show-article", home=self.root,
+        )
+        self.assertEqual(receipt["errors"], [])
+        self.assertEqual(receipt["checks"], data["checks"])
+
     def test_non_object_json_is_an_invalid_receipt(self):
         for stdout in ("[]", "null", "42", "true", '"text"'):
             with self.subTest(stdout=stdout):
@@ -60,6 +77,14 @@ class ArticleOpenerReceiptTests(unittest.TestCase):
 
     def test_success_requires_matching_observed_revision(self):
         self.assert_rejected(json.dumps({**self.receipt, "observed_revision": 6}))
+
+    def test_boolean_revisions_cannot_match_revision_one(self):
+        self.state["revision"] = 1
+        article_present.read_http.return_value = dict(self.state)
+        self.receipt.update(observed_revision=1, requested_revision=1)
+        for name in ("requested_revision", "observed_revision"):
+            with self.subTest(name=name):
+                self.assert_rejected(json.dumps({**self.receipt, name: True}))
 
     def test_success_returns_link(self):
         self.assertEqual(self.present(json.dumps(self.receipt)), {**self.receipt, "chat_link": "fixture-link"})

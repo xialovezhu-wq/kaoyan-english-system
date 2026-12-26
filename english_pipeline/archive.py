@@ -8,8 +8,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
+from .answer_safety import cites_answer_analysis, contains_answer_signal
 from .errors import IdempotencyConflict, ValidationError
 from .display_assets import (
+    PROTECTED_ROLES,
     publish_display_assets,
     validate_display_asset_closure,
 )
@@ -26,6 +28,7 @@ from .sentence_support import (
 from .util import (
     atomic_write_json,
     atomic_write_text,
+    bytes_sha256,
     file_sha256,
     load_json,
     object_sha256,
@@ -39,6 +42,7 @@ SENTINEL_RELATIVE_PATH = Path("00_迁移管理/状态/volume-sentinel.json")
 T9_SENTINEL_SHA256 = os.environ.get("ENGLISH_ARCHIVE_SENTINEL_SHA256", "0" * 64)
 T9_VOLUME_NAME = "T9-Data"
 T9_VOLUME_UUID = os.environ.get("ENGLISH_ARCHIVE_VOLUME_UUID", "00000000-0000-0000-0000-000000000000")
+_LOCATOR_POLICY = "include_unit_id_v1"
 
 
 @dataclass(frozen=True)
@@ -351,6 +355,8 @@ def _formal_ids_by_package(
 def _retrieval_keys_for_package(
     package_root: Path,
     formal_ids: list[str],
+    *,
+    include_unit_id: bool = True,
 ) -> list[str]:
     manifest = validate_conversation_package(package_root)
     source = load_json(package_root / "source.json").get("identity", {})
@@ -371,7 +377,29 @@ def _retrieval_keys_for_package(
             value = source.get(field)
             if isinstance(value, str) and value.strip():
                 values.add(value.strip())
+        unit = source.get("unit_id")
+        if include_unit_id and isinstance(unit, str) and unit.strip():
+            values.add(unit.strip())
     return sorted(values)
+
+
+def _package_locator(
+    repo: Path, archived: Path, *, binding: dict[str, Any], resume_legacy: bool,
+) -> tuple[Path, str, list[str]]:
+    """Reuse an exact pre-receipt locator only for an already verified older copy."""
+    keys = _retrieval_keys_for_package(archived, binding["formal_ids"])
+    if resume_legacy:
+        path = repo.resolve() / "wiki/raw_archives" / (binding["package_id"] + ".md")
+        if path.is_file() and not path.is_symlink():
+            previous = _retrieval_keys_for_package(archived, binding["formal_ids"], include_unit_id=False)
+            expected = _render_locator(**binding, retrieval_keys=previous).encode("utf-8")
+            if previous != keys and path.read_bytes() == expected:
+                proof = validate_archive_locator_binding(
+                    path, **binding, retrieval_keys=previous, expected_locator_sha256=bytes_sha256(expected),
+                )
+                return path, proof["locator_sha256"], previous
+    path, digest = write_and_verify_locator(repo, **binding, retrieval_keys=keys)
+    return path, digest, keys
 
 
 def resolve_archived_package_from_pointer(
@@ -540,6 +568,8 @@ def _archive_intent(
         existing = load_json(path)
         comparable = {key: value for key, value in existing.items() if key != "verified_at"}
         comparable_binding = dict(binding)
+        if "locator_policy" in existing:
+            comparable_binding["locator_policy"] = _LOCATOR_POLICY
         if sentence_support_status == "legacy_support_not_required":
             for key in (
                 "sentence_support_status",
@@ -551,7 +581,7 @@ def _archive_intent(
         if comparable != comparable_binding:
             raise IdempotencyConflict("archive intent already binds different committed evidence")
         return path, existing
-    intent = {**binding, "verified_at": utc_now()}
+    intent = {**binding, "locator_policy": _LOCATOR_POLICY, "verified_at": utc_now()}
     atomic_write_json(path, intent)
     reopened = load_json(path)
     if reopened != intent:
@@ -1136,18 +1166,19 @@ def archive_committed_batch(
                 fault_at=fault_at,
             )
             archive_relpath = final_root.relative_to(volume["archive_root"]).as_posix()
-            locator_path, locator_sha = write_and_verify_locator(
-                repo_root,
-                package_id=record["package_id"],
-                formal_ids=formal_ids[record["package_id"]],
-                archive_relative_path=archive_relpath,
-                manifest_sha256=file_sha256(final_root / "manifest.json"),
-                package_sha256=record["package_sha256"],
-                verified_at=verified_at,
-                retrieval_keys=_retrieval_keys_for_package(
-                    final_root,
-                    formal_ids[record["package_id"]],
-                ),
+            locator_path, locator_sha, retrieval_keys = _package_locator(
+                repo_root, final_root,
+                binding={
+                    "package_id": record["package_id"],
+                    "formal_ids": formal_ids[record["package_id"]],
+                    "archive_relative_path": archive_relpath,
+                    "manifest_sha256": file_sha256(final_root / "manifest.json"),
+                    "package_sha256": record["package_sha256"],
+                    "verified_at": verified_at,
+                },
+                resume_legacy=("locator_policy" not in archive_intent
+                               and copy_status == "idempotent_noop"
+                               and not archive_intent_path.is_symlink()),
             )
             package_results.append(
                 {
@@ -1160,10 +1191,7 @@ def archive_committed_batch(
                     "locator_path": str(locator_path),
                     "locator_sha256": locator_sha,
                     "formal_ids": formal_ids[record["package_id"]],
-                    "retrieval_keys": _retrieval_keys_for_package(
-                        final_root,
-                        formal_ids[record["package_id"]],
-                    ),
+                    "retrieval_keys": retrieval_keys,
                     "display_asset_closure": display_closures[record["package_id"]],
                     "sentence_support_status": sentence_support_status,
                     "sentence_support_closure": sentence_support_closures.get(record["package_id"]),
@@ -1284,6 +1312,47 @@ def archive_committed_batch(
     }
 
 
+def _protected_message_sequences(messages: list[dict[str, Any]], attachments: list[dict[str, Any]]) -> set[int]:
+    """A solution can be linked from the attachment, the message, or both."""
+    linked: dict[str, set[int]] = {}
+    for row in messages:
+        for ref in row.get("attachment_refs", []):
+            linked.setdefault(ref, set()).add(row["sequence"])
+    protected = set()
+    for attachment in attachments:
+        if attachment.get("role") not in PROTECTED_ROLES:
+            continue
+        sequences = linked.get(attachment.get("attachment_id"), set())
+        if attachment.get("message_sequence") is not None:
+            sequences.add(attachment["message_sequence"])
+        if not sequences:
+            # Package-level answer evidence has no reliable per-message boundary.
+            return {row["sequence"] for row in messages}
+        protected.update(sequences)
+    return protected
+
+
+def _protected_message_content(row: dict[str, Any]) -> bool:
+    metadata = row.get("metadata") or {}
+    blocks = metadata.get("original_content_blocks", [])
+    if not isinstance(blocks, list):
+        return True
+    for part in (metadata, *blocks):
+        if not isinstance(part, dict):
+            return True
+        if (part.get("answer_exposure") == "protected" or part.get("protected") is True
+                or part.get("question_id") is not None or part.get("unlocked_question") is not None
+                or part.get("source_kind") in ("question", "option", "explanation")
+                or part.get("visibility") in ("protected", "hidden_until_review")
+                or part.get("role") in (*PROTECTED_ROLES, "answer", "review_figure")):
+            return True
+    text = row["content"]
+    return (
+        contains_answer_signal(text) or cites_answer_analysis({"path": text})
+        or bool(re.search(r"data:(?:image/|[^,\s]*;base64,)|!\[[^\]]*\]\(|<(?:image|img)\b", text, re.I))
+    )
+
+
 def reopen_archived_package(
     repo_root: Path,
     *,
@@ -1292,6 +1361,7 @@ def reopen_archived_package(
     attachment_roles: list[str] | None = None,
     contract: VolumeContract = VolumeContract(),
 ) -> dict[str, Any]:
+    """Reopen exact locators and ordinary prose. Exam answers require query_review's own scope."""
     if not re.fullmatch(r"EN-PKG-[0-9]{8}-[A-F0-9]{16}", package_id):
         raise ValidationError("archive reopen requires an exact package_id")
     volume = verify_volume_contract(contract)
@@ -1338,20 +1408,40 @@ def reopen_archived_package(
     ):
         raise ValidationError("archived package locator retrieval_keys are incomplete")
 
+    from .current_unit import capture_identity_issue
+
+    source = load_json(archived_root / "source.json").get("identity")
+    protected_package = (
+        not isinstance(source, dict)
+        or source.get("answer_exposure") != "answer_free"
+        or source.get("source_kind") not in ("article", "user_provided")
+        or source.get("question_id") is not None
+        or capture_identity_issue(source) is not None
+    )
     selected_messages: list[dict[str, Any]] = []
-    requested_sequences = message_sequences or []
-    if any(not isinstance(value, int) or value < 1 for value in requested_sequences):
+    requested_sequences = [] if message_sequences is None else message_sequences
+    if not isinstance(requested_sequences, list) or any(type(value) is not int or value < 1 for value in requested_sequences):
         raise ValidationError("message sequences must be positive integers")
     if requested_sequences:
         conversation = load_json(archived_root / "conversation.json")
-        by_sequence = {
-            row["sequence"]: row for row in conversation.get("messages", [])
-            if isinstance(row, dict)
-        }
+        messages = conversation["messages"]
+        for position, row in enumerate(messages, start=1):
+            if type(row.get("sequence")) is not int or row["sequence"] != position:
+                raise ValidationError("archived message sequence differs from its position")
+        by_sequence = {row["sequence"]: row for row in messages}
         missing = [value for value in requested_sequences if value not in by_sequence]
         if missing:
             raise ValidationError(f"requested archived message sequences are missing: {missing}")
-        selected_messages = [by_sequence[value] for value in requested_sequences]
+        protected_sequences = _protected_message_sequences(messages, manifest.get("attachments", []))
+        for value in requested_sequences:
+            row = by_sequence[value]
+            protected = protected_package or value in protected_sequences or _protected_message_content(row)
+            # A raw row can carry image bytes and unrelated text in host metadata.
+            returned = not protected and bool(row["content"].strip())
+            selected = {"sequence": value, "role": row["role"], "protected": protected, "content_returned": returned}
+            if returned:
+                selected["content"] = row["content"]
+            selected_messages.append(selected)
 
     allowed_roles = {
         "question_image", "solution_image", "explanation_image",
@@ -1365,15 +1455,15 @@ def reopen_archived_package(
         for row in manifest.get("attachments", []):
             if row.get("role") not in requested_roles:
                 continue
-            path = archived_root / row["path"]
-            selected_attachments.append(
-                {
-                    **row,
-                    "archive_relative_path": path.relative_to(volume["archive_root"]).as_posix(),
-                    "protected": row.get("role") in {"solution_image", "explanation_image"},
-                    "content_returned": False,
-                }
-            )
+            protected = protected_package or row["role"] in PROTECTED_ROLES
+            selected = {key: row[key] for key in ("attachment_id", "role", "message_sequence") if key in row}
+            if not protected:
+                selected.update({key: row[key] for key in ("path", "bytes", "sha256") if key in row})
+                mime = row.get("mime_type")
+                if isinstance(mime, str) and re.fullmatch(r"[\w.+-]+/[\w.+-]+", mime):
+                    selected["mime_type"] = mime
+                selected["archive_relative_path"] = (relative / row["path"]).as_posix()
+            selected_attachments.append({**selected, "protected": protected, "content_returned": False})
     return {
         "schema_version": "english_archive_reopen_receipt_v1",
         "status": "PASS",

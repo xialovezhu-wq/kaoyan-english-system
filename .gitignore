@@ -18,9 +18,11 @@
 !/schema/
 !/scripts/
 !/tests/
-!/prompts/
-/prompts/*
-!/prompts/codex_prompt.md
+!/assets/
+/assets/*
+!/assets/english/
+/assets/english/*
+!/assets/english/tense_timeline.html
 
 # Machine state and credentials
 .DS_Store

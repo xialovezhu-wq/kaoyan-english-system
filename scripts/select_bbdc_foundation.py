@@ -26,10 +26,12 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from english_pipeline import constants as _constants
+from english_pipeline.formal import SP_HEADING_RE
 from english_pipeline.review_status import (
     effective_mastered_norms,
     effective_mastered_ids,
     effective_review_status,
+    exact_item_occurrences,
     load_review_status_ledger,
     review_window as _review_window,
 )
@@ -334,6 +336,20 @@ def syll_ref(row: dict[str, Any], basis: str) -> dict[str, Any]:
     }
 
 
+def _double_hits(writing_vocab: list[dict[str, Any]], syllabus: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Report lexical overlap only between the two retained, ordered lists."""
+    retained = {norm(row["item"]) for row in syllabus}
+    result = []
+    for vocab in writing_vocab:
+        item = norm(vocab["item"])
+        words = (token for token in word_tokens(item) if token not in STOPWORDS)
+        hits = [token for token in dict.fromkeys([item, *words]) if token in retained]
+        if hits:
+            result.append({"writing_vocab_ref": vocab["ref"], "writing_item": vocab["item"],
+                           "verified_syllabus_tokens": hits})
+    return result
+
+
 def select_syllabus(
     target_norm: str,
     writing_vocab: list[dict[str, Any]],
@@ -344,7 +360,6 @@ def select_syllabus(
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
     selected: list[dict[str, Any]] = []
     gaps: list[dict[str, Any]] = []
-    double_hits: list[dict[str, Any]] = []
     seen: set[str] = set()
 
     def add(item_norm: str, basis: str) -> None:
@@ -367,27 +382,19 @@ def select_syllabus(
 
     add(target_norm, "target_exact")
     for vocab in writing_vocab:
-        hits = []
         for token in word_tokens(str(vocab.get("item", ""))):
-            if token in STOPWORDS:
-                continue
-            before = len(selected)
-            add(token, f"writing_vocab_token:{vocab.get('ref')}")
-            if len(selected) > before:
-                hits.append(token)
-        if hits:
-            double_hits.append(
-                {"writing_vocab_ref": vocab.get("ref"), "writing_item": vocab.get("item"), "verified_syllabus_tokens": hits}
-            )
+            if token not in STOPWORDS:
+                add(token, f"writing_vocab_token:{vocab.get('ref')}")
     for old in old_words:
         add(str(old.get("item_norm", "")), f"old_word_exact:{old.get('representative_id')}")
 
-    return selected[:limit], gaps[:limit], double_hits
+    selected = selected[:limit]
+    return selected, gaps[:limit], _double_hits(writing_vocab, selected)
 
 
 def parse_sp_cards(path: Path) -> list[dict[str, Any]]:
     text = path.read_text(encoding="utf-8")
-    starts = list(re.finditer(r"^## (SP-\d{3})｜(.+)$", text, flags=re.MULTILINE))
+    starts = list(SP_HEADING_RE.finditer(text))
     cards = []
     for index, match in enumerate(starts):
         block = text[match.start() : starts[index + 1].start() if index + 1 < len(starts) else len(text)]
@@ -554,7 +561,7 @@ def graph_gate_single_ref_candidates(
         if (
             node is None
             or node.get("node_type") != expected_type
-            or not node.get("automatic_use_allowed")
+            or node.get("automatic_use_allowed") is not True
         ):
             rejected.append(
                 {
@@ -640,10 +647,12 @@ def build_packet(args: argparse.Namespace) -> dict[str, Any]:
     if missing:
         raise SystemExit(f"required inputs missing: {missing}")
 
-    protected = [paths["master"], paths["mastered"], paths["sp"]]
-    if paths["review_status"].exists():
-        protected.append(paths["review_status"])
-    before_hashes = {str(path.relative_to(root)): sha256(path) for path in protected}
+    def formal_hashes() -> dict[str, str]:
+        protected = [paths["master"], paths["mastered"], paths["sp"], paths["review_status"],
+                     root / "review/daily_review_log.md", root / "review/weekly_review.md"]
+        return {str(path.relative_to(root)): sha256(path) for path in protected if path.is_file()}
+
+    before_hashes = formal_hashes()
     graph_public, graph_nodes, graph_lookup = load_graph_runtime(root)
 
     master_rows = load_csv(paths["master"], MASTER_HEADER)
@@ -707,6 +716,8 @@ def build_packet(args: argparse.Namespace) -> dict[str, Any]:
         syllabus_refs, rejected = graph_gate_single_ref_candidates(
             syllabus_refs, graph_nodes, "syllabus_headword"
         )
+        if rejected:
+            double_hits = _double_hits(writing_vocab, syllabus_refs)
         graph_gate_failures.extend(rejected)
         sp_candidates, rejected = graph_gate_single_ref_candidates(
             sp_candidates, graph_nodes, "sentence_pattern_card"
@@ -741,7 +752,7 @@ def build_packet(args: argparse.Namespace) -> dict[str, Any]:
         else [],
     }
 
-    if target_norm in verified_syllabus:
+    if any(row["match_basis"] == "target_exact" for row in syllabus_refs):
         syllabus_path = "SYL-0_target_verified"
     elif double_hits:
         syllabus_path = "SYL-1_writing_vocab_and_syllabus_double_hit"
@@ -817,7 +828,7 @@ def build_packet(args: argparse.Namespace) -> dict[str, Any]:
     if has_user_foundation:
         current_user_foundation.append(
             {
-                "wording": args.user_wording.strip() or args.item,
+                "wording": args.user_wording.strip(),
                 "evidence_kind": args.user_evidence or "user_wording",
                 "source": "current_user_input",
                 "priority": "highest",
@@ -825,7 +836,7 @@ def build_packet(args: argparse.Namespace) -> dict[str, Any]:
             }
         )
 
-    after_hashes = {str(path.relative_to(root)): sha256(path) for path in protected}
+    after_hashes = formal_hashes()
     packet = {
         "schema": "bbdc_foundation_packet_v1",
         "generated_at": today.isoformat(),
@@ -904,8 +915,85 @@ def build_packet(args: argparse.Namespace) -> dict[str, Any]:
         "formal_input_hashes_after": after_hashes,
         "formal_sources_unchanged": before_hashes == after_hashes,
         "formal_writeback": "none",
+        "formal_write_count": 0,
     }
     return packet
+
+
+def check_example(args: argparse.Namespace, proposal: Any) -> dict[str, Any]:
+    """Check IDs against this selection only. No proposal-supplied statuses or packet."""
+    packet = build_packet(args)
+    foundation, target = packet["foundation"], packet["target"]
+    eligibility = packet["eligibility"]
+    errors = list(packet["validation"]["reference_gap"])
+    unchanged = (packet["formal_sources_unchanged"] is True
+                 and packet["formal_input_hashes_before"] == packet["formal_input_hashes_after"])
+    if (not unchanged or packet["read_only"] is not True or packet["formal_writeback"] != "none"
+            or type(packet["formal_write_count"]) is not int or packet["formal_write_count"] != 0):
+        errors.append("formal_sources_changed_or_writeback_requested")
+    if not all(target[key].strip() for key in ("item", "meaning", "pos", "source_article", "source_sentence")):
+        errors.append("missing_target_or_context")
+    if not eligibility["foundation_ready_for_generation_review"] or eligibility["mastered_check"] != "clear":
+        errors.append("foundation_unavailable")
+
+    groups = {"writing_pattern_ref": "writing_pattern_candidates", "writing_vocab_ref": "writing_vocab_candidates",
+              "syllabus_ref": "syllabus_vocab_candidates", "sp_ref": "optional_sp_candidates"}
+    if not isinstance(proposal, dict) or set(proposal) - {"example", *groups}:
+        errors.append("invalid_example_fields")
+        proposal = {}
+    example = proposal.get("example")
+    words = word_tokens(norm(example)) if isinstance(example, str) else []
+    if not 12 <= len(words) <= 28:
+        errors.append("word_count_out_of_range")
+    if words and words == word_tokens(norm(target["source_sentence"])):
+        errors.append("copied_source_sentence")
+
+    selected = {}
+    for field, group in groups.items():
+        if field == "sp_ref" and field not in proposal:
+            continue
+        ref = proposal.get(field)
+        matches = [row for row in foundation[group] if row.get("ref") == ref]
+        if not isinstance(ref, str) or not ref.strip() or len(matches) != 1:
+            errors.append("missing_or_unselected_" + field)
+            continue
+        row, = matches
+        valid = (row.get("graph_node_id") == ref and row.get("graph_automatic_use_allowed") is True
+                 and isinstance(row.get("graph_source_ref"), list)
+                 and any(isinstance(s, str) and s.strip() for s in row["graph_source_ref"]))
+        if field == "syllabus_ref":
+            valid = (valid and str(row.get("verification_status")).startswith("verified_")
+                     and str(row.get("graph_status")).startswith("verified_")
+                     and isinstance(row.get("source_id"), str) and row["source_id"].strip()
+                     and isinstance(row.get("item"), str) and row["item"].strip()
+                     and type(row.get("pdf_page")) is int and row["pdf_page"] > 0)
+        elif field == "sp_ref":
+            valid = valid and row.get("graph_status") == "formal_card" and bool(row.get("skeleton"))
+        else:
+            valid = (valid and row.get("status") in {"approved", "corrected"} and row["graph_status"] == row["status"]
+                     and re.fullmatch(r"(?!None#)\S+#p[1-9][0-9]*", row["source_ref"])
+                     and bool(row.get("template" if field == "writing_pattern_ref" else "item")))
+        if not valid:
+            errors.append("unverified_" + field)
+        else:
+            selected[field] = row
+
+    if words:
+        for label, item in (("target", target["item"]), ("writing_vocab", selected.get("writing_vocab_ref", {}).get("item")),
+                            ("syllabus", selected.get("syllabus_ref", {}).get("item"))):
+            if item and not exact_item_occurrences(example, item):
+                errors.append("no_exact_" + label + "_match")
+    status = eligibility["bbdc_status"]
+    if status == "ready":
+        status = "reference_gap" if errors else "pending_model_review"
+    result = dict(schema="bbdc_example_evidence_v1", status=status, errors=sorted(set(errors)),
+                  word_count=len(words), naturalness="pending_model_review", formal_sources_unchanged=unchanged,
+                  formal_write_count=packet["formal_write_count"], formal_writeback=packet["formal_writeback"])
+    if not errors:
+        result.update(evidence=selected, user_evidence=foundation["current_user_foundation"],
+                      double_hits=_double_hits([selected["writing_vocab_ref"]], [selected["syllabus_ref"]]),
+                      required_final_checks=packet["validation"]["required_final_checks"])
+    return result
 
 
 def verify(root: Path) -> dict[str, Any]:
@@ -1072,14 +1160,26 @@ def main() -> None:
     parser.add_argument("--max-writing-vocab", type=int, default=8)
     parser.add_argument("--max-syllabus", type=int, default=8)
     parser.add_argument("--max-sp", type=int, default=4)
-    parser.add_argument("--verify-only", action="store_true")
+    operation = parser.add_mutually_exclusive_group()
+    operation.add_argument("--verify-only", action="store_true")
+    operation.add_argument("--check-example", metavar="FILE", nargs="?", const="-",
+                           help="Check JSON from FILE or stdin (-) with example, writing_pattern_ref, "
+                                "writing_vocab_ref, syllabus_ref and optional sp_ref. Leaves naturalness for review.")
     parser.add_argument("--compact", action="store_true")
     args = parser.parse_args()
 
     root = Path(args.root).resolve()
-    result = verify(root) if args.verify_only else build_packet(args)
+    if args.check_example is not None:
+        try:
+            data = sys.stdin.read() if args.check_example == "-" else Path(args.check_example).read_text(encoding="utf-8")
+            proposal = json.loads(data)
+        except (OSError, ValueError) as exc:
+            parser.error(f"invalid --check-example JSON: {exc}")
+        result = check_example(args, proposal)
+    else:
+        result = verify(root) if args.verify_only else build_packet(args)
     print(json.dumps(result, ensure_ascii=False, indent=None if args.compact else 2, sort_keys=True))
-    if result.get("status") == "FAIL":
+    if result.get("status") == "FAIL" or (args.check_example is not None and result["errors"]):
         raise SystemExit(1)
 
 

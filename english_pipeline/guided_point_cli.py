@@ -29,15 +29,24 @@ def selected(root,session):
     return workspace_key(session)
 
 
+def _skill_folder():
+    from .runtime_paths import codex_home
+    override = os.environ.get("KAOYAN_ENGLISH_ACTIVE_SKILL")
+    return Path(override).expanduser() if override else codex_home() / "skills/kaoyan-english-intensive-reading"
+
+
 def coach_contract(repo=REPO_ROOT):
     from .writing_habits import read_summary
-    folder=Path(os.environ.get("KAOYAN_ENGLISH_ACTIVE_SKILL",Path.home()/".codex/skills/kaoyan-english-intensive-reading"))
-    ref=folder/"references/guided-course-points.md"
-    state = repo / "intake"
-    result = dict(instructions=ref.read_text(),instructions_sha256=file_sha256(ref),
-                  writing_habits=read_summary(repo,state,include_templates=True))
-    if "template_bank" in result["writing_habits"]:
-        result["template_bank"] = result["writing_habits"].pop("template_bank")
+    ref = _skill_folder() / "references/guided-course-points.md"
+    instructions = (ref.read_bytes().decode("utf-8") if ref.is_file() else
+                    "Return one JSON decision matching decision_contract and bind it to packet_sha256.")
+    habits = read_summary(repo, repo / "intake", include_templates=True)
+    if habits.get("path") and not Path(habits["path"]).is_file():
+        habits.pop("path")
+    result = dict(instructions=instructions, instructions_sha256=text_sha256(instructions),
+                  decision_contract=gp.decision_contract(), writing_habits=habits)
+    if "template_bank" in habits:
+        result["template_bank"] = habits.pop("template_bank")
     return result
 
 
@@ -80,9 +89,10 @@ def run(args):
         return {"enabled":gp.enabled(root),"formal_write_count":0}
     if args.op=="binding":
         from . import writing_publication
-        skill=Path(os.environ.get("KAOYAN_ENGLISH_ACTIVE_SKILL",Path.home()/".codex/skills/kaoyan-english-intensive-reading"))
-        paths=[Path(gp.__file__),Path(practice.__file__),Path(__file__),Path(writing_publication.__file__),
-               skill/"SKILL.md",skill/"scripts/english_skill.py",skill/"references/guided-course-points.md"]
+        skill=_skill_folder()
+        paths=[Path(gp.__file__),Path(practice.__file__),Path(__file__),Path(writing_publication.__file__)]
+        paths.extend(p for p in (skill/"SKILL.md",skill/"scripts/english_skill.py",skill/"references/guided-course-points.md")
+                     if p.is_file())
         return dict(enabled=gp.enabled(root),schema=gp.SCHEMA,interpreter=sys.executable,
                     loaded=[dict(path=str(p.resolve()),sha256=file_sha256(p)) for p in paths],formal_write_count=0)
     if args.op=="query":

@@ -55,7 +55,16 @@ def _syntax_span(case: dict) -> str:
     return span["text"]
 
 
+CASE_FIELDS = {
+    "source_kind", "source_id", "unit_id", "source_hash", "sentence", "sentence_sha256",
+    "span", "context", "speech_time", "reference_time", "event_interval", "focus",
+    "endpoint_status", "visibility", "question_id",
+}
+
+
 def _scope(repo: Path, case: dict) -> dict:
+    if not isinstance(case, dict) or case.keys() - CASE_FIELDS:
+        raise ValidationError("unexpected_timeline_payload")
     source_id, unit_id = case["source_id"], case["unit_id"]
     kind, text, context = case["source_kind"], case["sentence"], case.get("context", "")
     if (not isinstance(source_id, str) or not IDENTIFIER.fullmatch(source_id)

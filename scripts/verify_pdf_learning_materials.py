@@ -276,8 +276,6 @@ def verify_formal_boundaries_and_links() -> None:
         "wiki/vocabulary/大纲词汇参考库.md",
         "wiki/writing/作文资料总索引.md",
         "wiki/writing/作文造句可用白名单.md",
-        "schema/reference_grounded_examples.md",
-        "schema/protected_exam_analysis.md",
         "raw/protected/exam-reading-analysis/index.md",
         "wiki/relationships/作文-大纲词-错词关系图谱.md",
         "wiki/validation/2026-07-11-英语PDF学习资料验收.md",

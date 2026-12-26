@@ -16,6 +16,10 @@ class CheckedCacheTests(unittest.TestCase):
         self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
         for name in runner.PUBLIC_DIRS:
             (self.root / name).mkdir()
+        (self.root / ".gitignore").write_text("/private/\n")
+        self.timeline = self.root / "assets/english/tense_timeline.html"
+        self.timeline.parent.mkdir()
+        self.timeline.write_text("synthetic timeline")
         self.module = self.root / "english_pipeline/example.py"
         self.module.write_text("value = 1\n")
 
@@ -35,6 +39,18 @@ class CheckedCacheTests(unittest.TestCase):
             self.assertFalse(copy.exists())
         self.assertEqual(list(cache.iterdir()), [cache / "stale.pyc"])
         self.assertEqual(dict(runner.public_files(self.root)), before)
+
+    def test_only_published_assets_enter_the_isolated_cache(self):
+        other = self.timeline.with_name("ignored-local-asset.txt")
+        other.write_text("local only")
+        with runner.checked_checkout(self.root) as copy:
+            self.assertEqual((copy / ".gitignore").read_bytes(), (self.root / ".gitignore").read_bytes())
+            self.assertFalse((copy / other.relative_to(self.root)).exists())
+            self.assertEqual((copy / self.timeline.relative_to(self.root)).read_bytes(), self.timeline.read_bytes())
+        self.timeline.unlink()
+        self.timeline.symlink_to(other)
+        with self.assertRaisesRegex(ValueError, "Linked public"):
+            list(runner.public_files(self.root))
 
     def test_changed_source_or_copy_fails_and_cleans_up(self):
         for original in (False, True):
@@ -66,6 +82,30 @@ class PublicRunnerTests(unittest.TestCase):
                         [report("ab")], [report("ab"), report("c", "bac")]):
             with self.subTest(reports=reports), self.assertRaises(ValueError):
                 runner.verify_coverage(reports)
+
+    def test_actions_checks_the_index_but_an_unpacked_source_archive_need_not_have_git(self):
+        with TemporaryDirectory() as td, patch.object(runner, "ROOT", Path(td)), patch.dict(
+            runner.os.environ, {"GITHUB_ACTIONS": "false"}
+        ):
+            self.assertNotIn("--tracked", runner.instruction_command())
+            with patch.dict(runner.os.environ, {"GITHUB_ACTIONS": "true"}):
+                self.assertIn("--tracked", runner.instruction_command())
+            Path(td, ".git").write_text("gitdir: associated-worktree")
+            self.assertIn("--tracked", runner.instruction_command())
+
+    def test_checked_cache_checks_original_instruction_paths(self):
+        roots = {}
+
+        def fake(job, base):
+            name = job[0]
+            roots[name] = base
+            return name, ({"discovered": ["unit"], "executed": ["unit"]} if name in runner.SUITES else None)
+
+        with TemporaryDirectory() as copy, patch.object(runner, "launch", side_effect=fake), redirect_stderr(io.StringIO()):
+            runner.run_suites(1, Path(copy))
+            self.assertEqual(roots["instructions"], runner.ROOT)
+            for name in runner.SUITES:
+                self.assertEqual(roots[name], Path(copy))
 
     def test_split_preserves_order_and_respects_shared_fixtures(self):
         module = ModuleType("test_writing_session_memory")

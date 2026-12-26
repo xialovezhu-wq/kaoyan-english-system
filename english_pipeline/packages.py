@@ -14,8 +14,10 @@ from pathlib import Path
 from typing import Any, Iterable
 from zoneinfo import ZoneInfo
 
+from .article_completion import article_pointer, article_pointers, matches_snapshot, only_paths_changed
 from .cold_storage import cold_artifacts, cold_directory, guard_write
 from .errors import IdempotencyConflict, ValidationError
+from .media_sources import media_gaps
 from .util import (
     atomic_write_json,
     atomic_write_text,
@@ -245,6 +247,9 @@ def _source_document(request: dict[str, Any]) -> tuple[dict[str, Any], list[str]
         supplied = {}
     if not isinstance(supplied, dict):
         raise ValidationError("capture source must be an object")
+    if any(obj.get("example_only") is True or obj.get("schema") == "public-learning-flow-example-v1"
+           for obj in (request, supplied)):
+        raise ValidationError("public examples cannot supply learner evidence")
     source = {
         "schema_version": SOURCE_SCHEMA_VERSION,
         "subject": "english",
@@ -670,6 +675,9 @@ def create_conversation_package(
             **({"capture_mode": capture_mode} if independent else {}),
         }
     )
+    # Derived diagnostics belong to the receipt, outside the historical request hash.
+    if gaps := media_gaps(source["identity"]):
+        missing_fields = sorted(set(missing_fields) | gaps)
     identity = object_sha256(
         {"thread_ref_sha256": thread_ref_sha256, "segment_key": segment_key,
          "request_sha256": request_sha256}
@@ -1234,6 +1242,12 @@ def complete_article_packages(
 ) -> dict[str, Any]:
     if not source_id.strip() or not idempotency_key.strip():
         raise ValidationError("complete-article requires source_id and idempotency_key")
+    if study_date is not None:
+        try:
+            if not isinstance(study_date, str) or datetime.fromisoformat(study_date).date().isoformat() != study_date:
+                raise ValueError
+        except ValueError as exc:
+            raise ValidationError("article cutoff must be a calendar date in YYYY-MM-DD format") from exc
     repo = (repo_root or state_dir.parent).resolve()
     from .sources import package_article_binding, package_article_ids, package_belongs_to_article
     binding = package_article_binding(repo, source_id, required=False)
@@ -1250,21 +1264,15 @@ def complete_article_packages(
             source = load_json(Path(record["path"]) / "source.json")
             if package_belongs_to_article(source.get("identity", {}), binding):
                 records.append(record)
-    from .archive import _parse_locator, resolve_archived_package_from_pointer, verify_volume_contract, VolumeContract
+    from .archive import resolve_archived_package_from_pointer, verify_volume_contract, VolumeContract
     volume = None
     by_id = {record["package_id"]: record for record in records}
-    for pointer_path in sorted((state_dir / "archive-pointers").glob("*/*.json")):
-        if study_date and pointer_path.parent.name > study_date:
-            continue
-        pointer = load_json(pointer_path)
-        package_id = str(pointer.get("package_id", ""))
-        if not _PACKAGE_ID_RE.fullmatch(package_id) or pointer_path.stem != package_id:
+    for pointer_path in article_pointers(state_dir, cutoff=study_date):
+        package_id = pointer_path.stem
+        if not _PACKAGE_ID_RE.fullmatch(package_id):
             raise ValidationError("article archive pointer identity is invalid")
-        locator_path = repo / "wiki/raw_archives" / f"{package_id}.md"
-        if not locator_path.is_file():
-            raise ValidationError("article snapshot has an unverified archive locator; completeness is unknown")
-        locator = _parse_locator(locator_path.read_text(encoding="utf-8"))
-        if names.isdisjoint(locator.get("retrieval_keys", [])):
+        pointer = article_pointer(state_dir, repo, pointer_path, names)
+        if pointer is None:
             continue
         if volume is None:
             volume = verify_volume_contract(archive_contract or VolumeContract())
@@ -1333,12 +1341,20 @@ def complete_article_packages(
         ]
     )
     receipt_path = receipt_dir / f"{completion_id}.json"
-    existing = load_json(receipt_path) if receipt_path.exists() else None
-    if existing:
-        if existing.get("package_sha256s") != [row["package_sha256"] for row in records]:
-            raise IdempotencyConflict("article completion key already binds a different package set")
+    existing = None
+    if receipt_path.exists():
+        existing = load_json(receipt_path)
+        if (not matches_snapshot(existing, records, (source_id,))
+                or existing.get("status") != "created" or existing.get("study_date") != completion_date
+                or existing.get("receipt_id") != completion_id or existing.get("completion_id") != completion_id
+                or not all(isinstance(existing.get(k), str) and existing[k].strip()
+                           for k in ("export_json", "export_markdown"))):
+            raise IdempotencyConflict("article completion receipt does not bind this snapshot")
         old_json, old_markdown = Path(existing["export_json"]), Path(existing["export_markdown"])
-        if (old_json.is_file() and load_json(old_json) == snapshot
+        previous = load_json(old_json) if old_json.is_file() else None
+        if old_json.is_file() and not only_paths_changed(previous, snapshot):
+            raise IdempotencyConflict("stored article snapshot differs beyond package location")
+        if (previous is not None and canonical_bytes(previous) == canonical_bytes(snapshot)
                 and old_markdown.is_file() and old_markdown.read_text(encoding="utf-8") == markdown):
             # A pre-policy receipt remains valid at its original readable paths.
             # Current T9 snapshots are also registered again after a failed hook.
@@ -1396,6 +1412,16 @@ def validate_evidence_refs(
     refs: Any,
     package_documents: Iterable[dict[str, Any]],
 ) -> list[dict[str, Any]]:
+    """Admit only current evidence for new proposals and learning material."""
+    return _resolve_evidence_refs(refs, package_documents, receipt_only=False)
+
+
+def _resolve_evidence_refs(
+    refs: Any,
+    package_documents: Iterable[dict[str, Any]],
+    *,
+    receipt_only: bool,
+) -> list[dict[str, Any]]:
     if not isinstance(refs, list) or not refs:
         raise ValidationError("typed action requires at least one package evidence_ref")
     frozen = {row["package_id"]: row for row in package_documents}
@@ -1410,12 +1436,18 @@ def validate_evidence_refs(
         for raw_token in fragment[2:].split("/"):
             token = raw_token.replace("~1", "/").replace("~0", "~")
             if isinstance(current, list):
-                if not token.isdigit():
+                if receipt_only and token.isdecimal():
+                    # Older receipts bound the literal pointer, including padded
+                    # or non-ASCII decimal indexes. Normalize only for lookup.
+                    try:
+                        token = str(int(token))
+                    except ValueError as exc:
+                        raise ValidationError(f"{context} invalid historical index") from exc
+                if not re.fullmatch(r"0|[1-9][0-9]*", token):
                     raise ValidationError(f"{context} array pointer token is not an index")
-                index_value = int(token)
-                if index_value < 0 or index_value >= len(current):
+                if len(token) > len(str(len(current))) or int(token) >= len(current):
                     raise ValidationError(f"{context} array pointer index is out of bounds")
-                current = current[index_value]
+                current = current[int(token)]
             elif isinstance(current, dict):
                 if token not in current:
                     raise ValidationError(f"{context} JSON pointer target does not exist")
@@ -1441,8 +1473,20 @@ def validate_evidence_refs(
         document_name, fragment = pointer.split("#", 1)
         if document_name not in {"conversation.json", "source.json", "manifest.json"}:
             raise ValidationError(f"evidence_ref {index} document is invalid")
+        if (document_name == "conversation.json" and not receipt_only
+                and not re.fullmatch(r"/messages/[0-9]+", fragment)):
+            raise ValidationError(f"evidence_ref {index} message pointer must resolve to a complete message")
+        attachment_pattern = r"/attachments/\d+" if receipt_only else r"/attachments/[0-9]+"
+        if document_name == "manifest.json" and not re.fullmatch(attachment_pattern, fragment):
+            raise ValidationError(f"evidence_ref {index} manifest pointer must target one attachment")
         package_root = Path(record["path"])
         package_manifest = validate_conversation_package(package_root)
+        if receipt_only and (
+            package_manifest["package_id"] != record["package_id"]
+            or package_manifest["package_canonical_sha256"] != record["package_sha256"]
+            or file_sha256(package_root / "manifest.json") != record.get("manifest_sha256")
+        ):
+            raise ValidationError(f"evidence_ref {index} frozen package binding drift")
         document = (
             package_manifest
             if document_name == "manifest.json"
@@ -1460,9 +1504,13 @@ def validate_evidence_refs(
             if not isinstance(node, dict) or node.get("role") not in {"user", "assistant"}:
                 raise ValidationError(f"evidence_ref {index} message pointer must resolve to a complete message")
             role = node["role"]
+            metadata = node.get("metadata", {})
+            if not receipt_only and isinstance(metadata, dict) and (
+                metadata.get("example_only") is True or metadata.get("learning_evidence") is False
+            ):
+                raise ValidationError(f"evidence_ref {index} cites a message marked as non-evidence")
             allowed_kind = "user_message" if role == "user" else "assistant_message"
             if kind == "independent_correct_use":
-                metadata = node.get("metadata", {})
                 tags = metadata.get("evidence_tags", []) if isinstance(metadata, dict) else []
                 # Existing receipts replay this membership rule. New proposals also require exact tags.
                 if (role != "user" or not isinstance(tags, (list, str, dict))
@@ -1482,8 +1530,6 @@ def validate_evidence_refs(
             resolved_type = "source_value"
             resolved_role = "source_text"
         else:
-            if not pointer.startswith("manifest.json#/attachments/"):
-                raise ValidationError(f"evidence_ref {index} manifest pointer must target one attachment")
             if not isinstance(node, dict) or node.get("role") not in attachment_roles:
                 raise ValidationError(f"evidence_ref {index} attachment pointer is invalid")
             if kind != node["role"]:
@@ -1506,10 +1552,21 @@ def validate_evidence_refs(
                     "resolved_role": resolved_role,
                     "resolved_node_sha256": object_sha256(node),
                 },
-                "value": node,
+                **({} if receipt_only else {"value": node}),
             }
         )
     return validated
+
+
+def evidence_texts(resolved: Iterable[dict[str, Any]]) -> Iterable[str]:
+    """Yield cited prose separately, excluding message metadata and attachment descriptors."""
+    for row in resolved:
+        value = row["value"]
+        role = row["binding"]["resolved_role"]
+        if role in {"user", "assistant"}:
+            yield value["content"]
+        elif role == "source_text" and isinstance(value, str):
+            yield value
 
 
 def validate_receipt_resolved_evidence(
@@ -1518,6 +1575,15 @@ def validate_receipt_resolved_evidence(
     *,
     package_root_overrides: dict[str, Path] | None = None,
 ) -> None:
+    # Closeout and recovery callers verify the immutable receipt and journal.
+    # Compare its original bindings without returning old nodes for reuse.
+    committed = (
+        receipt.get("schema_version") == "english_apply_receipt_v1"
+        and receipt.get("mode") == "apply"
+        and receipt.get("status") in {"APPLIED", "PARTIAL", "NO_ACTION"}
+        and receipt.get("batch_id") == manifest.get("batch_id")
+        and bool(receipt.get("receipt_id") and receipt.get("manifest_sha256") and receipt.get("actions_sha256"))
+    )
     package_documents = manifest.get("package_documents", [])
     if not isinstance(package_documents, list):
         raise ValidationError("writer receipt manifest package_documents is invalid")
@@ -1531,8 +1597,8 @@ def validate_receipt_resolved_evidence(
             raise ValidationError(f"writer receipt action result {index} is invalid")
         if result.get("result") not in {"applied", "skipped"}:
             continue
-        recomputed = validate_evidence_refs(
-            result.get("evidence_refs"), effective_package_documents
+        recomputed = _resolve_evidence_refs(
+            result.get("evidence_refs"), effective_package_documents, receipt_only=committed
         )
         recomputed_bindings = [row["binding"] for row in recomputed]
         if result.get("resolved_evidence") != recomputed_bindings:

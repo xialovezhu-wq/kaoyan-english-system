@@ -232,6 +232,10 @@ def _required_exact(value: dict[str, Any], fields: set[str], label: str) -> None
 
 
 def _source_identity_from_package(package_root: Path) -> dict[str, Any]:
+    return _source_and_protected_messages(package_root)[0]
+
+
+def _source_and_protected_messages(package_root: Path) -> tuple[dict[str, Any], set[int]]:
     package = validate_conversation_package(package_root)
     source = _regular_json(
         package_root / "source.json",
@@ -273,8 +277,19 @@ def _source_identity_from_package(package_root: Path) -> dict[str, Any]:
         if identity.get("answer_exposure") in {"answer_free", "protected"}
         else "unknown"
     )
-    if unbound_user_text:
+    from .current_unit import capture_identity_issue
+    from .display_assets import PROTECTED_ROLES
+    if unbound_user_text or capture_identity_issue(identity):
         answer_exposure = "protected"
+    protected_messages = set()
+    attachments = package.get("attachments", [])
+    if answer_exposure == "answer_free" and any(a.get("role") in PROTECTED_ROLES for a in attachments):
+        # Historical mixed captures can contain ordinary turns and separately linked answer images.
+        from .archive import _protected_message_sequences
+        messages = load_json(package_root / "conversation.json")["messages"]
+        protected_messages = _protected_message_sequences(messages, attachments)
+        if len(protected_messages) == len(messages):
+            answer_exposure = "protected"
     segment_candidates = [
         ("sentence", sentence_id),
         ("paragraph", paragraph_id),
@@ -313,7 +328,7 @@ def _source_identity_from_package(package_root: Path) -> dict[str, Any]:
         "sentence_sha256": sentence_sha256(source_sentence) if isinstance(source_sentence, str) and source_sentence.strip() else None,
         "package_id": package["package_id"],
         "package_sha256": package["package_canonical_sha256"],
-    }
+    }, protected_messages
 
 
 def _validate_source_identity(proposed: Any, actual: dict[str, Any]) -> dict[str, Any]:
@@ -783,7 +798,7 @@ def _validate_proposal(
         if package_record is None or raw.get("package_sha256") != package_record.get("package_sha256"):
             raise ValidationError("sentence-support record is outside the frozen package set")
         package_root = Path(package_record["path"])
-        actual_source = _source_identity_from_package(package_root)
+        actual_source, protected_messages = _source_and_protected_messages(package_root)
         source = _validate_source_identity(raw.get("source_identity"), actual_source)
         if package_id in superseded_sources:
             # Preserve the raw identity for audit, but never install its mistaken
@@ -805,7 +820,15 @@ def _validate_proposal(
         bindings = [row["binding"] for row in resolved]
         if any(ref.get("package_id") != package_id for ref in bindings):
             raise ValidationError("one sentence-support record may bind only its own package")
+        if any(ref["kind"] == "independent_correct_use" for ref in bindings):
+            # The package resolver also replays old receipts. Enforce fresh writer rules on this proposal.
+            from .writer import _require_exact_independent_tags
+            _require_exact_independent_tags({"actions": [{"_resolved_evidence": resolved}], "unresolved": []})
         if record_kind == "sentence":
+            if protected_messages and any(
+                    row["binding"]["resolved_type"] == "conversation_message"
+                    and row["value"]["sequence"] in protected_messages for row in resolved):
+                raise ValidationError("answer-safe sentence support cannot cite a message linked to an answer image")
             allowed_evidence_kinds = {
                 "user_message",
                 "assistant_message",
@@ -838,6 +861,7 @@ def _validate_proposal(
         if record_kind == "protected_sidecar" and (
             paragraph_context["text"] is not None
             or paragraph_context["locator"] is not None
+            or paragraph_context["evidence_refs"]
             or history
             or any(cues.values())
             or vocabulary

@@ -40,7 +40,8 @@ class VocabHandoffTests(unittest.TestCase):
         self.fixture.tearDown()
 
     def _web_package(self, key: str = "web-segment", route: str = "web", *,
-                     source_id: str | None = None, source_hash: str | None = None) -> dict:
+                     source_id: str | None = None, source_hash: str | None = None,
+                     sentence: str = "A source sentence.", user_text: str = "first translation") -> dict:
         _, receipt = create_conversation_package(
             self.state,
             {
@@ -56,10 +57,10 @@ class VocabHandoffTests(unittest.TestCase):
                     "answer_exposure": "answer_free",
                     "review_route": route,
                     "sentence_id": "S01",
-                    "source_sentence": "A source sentence.",
+                    "source_sentence": sentence,
                 },
                 "conversation": [
-                    {"role": "user", "content": "first translation"},
+                    {"role": "user", "content": user_text},
                     {"role": "assistant", "content": "teaching"},
                 ],
             },
@@ -234,7 +235,11 @@ class VocabHandoffTests(unittest.TestCase):
         self.assertIn("review only", handoff["formal_context"]["current_output_exclusions"])
         self.assertNotIn("reactivate me", handoff["formal_context"]["current_output_exclusions"])
         self.assertEqual(handoff["formal_context"]["master_bank_rows"][0]["id"], "20260913-001")
-        self.assertIn("reuse existing bank IDs", handoff["formal_context"]["matching_policy"]["same_sense_existing_bank"])
+        self.assertEqual(handoff["schema_version"], "english_vocab_formal_handoff_v2")
+        self.assertNotIn("matching_policy", handoff["formal_context"])
+        self.assertNotIn("skill", handoff["task_entry"])
+        self.assertIs(handoff["task_entry"]["provider_override"], False)
+        self.assertIn("--rank-handoff", handoff["task_entry"]["validator"])
         self.assertEqual(formal_versions(self.repo), before)
         self.assertTrue(Path(result["completion_receipt_path"]).is_file())
         self.assertTrue(Path(result["article_snapshot_path"]).is_file())

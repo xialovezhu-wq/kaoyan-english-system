@@ -11,6 +11,11 @@ from .errors import ValidationError
 from .util import file_sha256
 
 
+# The writer pads to three digits but keeps allocating beyond SP-999.
+SP_ID_PATTERN = r"SP-\d{3,}"
+SP_HEADING_RE = re.compile(rf"^## ({SP_ID_PATTERN})｜(.+)$", re.MULTILINE)
+
+
 def resolve_formal_paths(repo_root: Path) -> dict[str, Path]:
     return {name: (repo_root / relative).resolve() for name, relative in FORMAL_FILES.items()}
 
@@ -32,7 +37,8 @@ def read_csv(path: Path, expected_header: list[str]) -> list[dict[str, str]]:
             )
         rows = list(reader)
     for index, row in enumerate(rows, start=2):
-        if None in row:
+        # DictReader uses a None key for extra cells and None values for missing cells.
+        if None in row or None in row.values():
             raise ValidationError(f"CSV width mismatch for {path}:{index}")
     return rows
 
@@ -78,7 +84,7 @@ def formal_snapshot(repo_root: Path) -> dict[str, Any]:
 
 
 def validate_sentence_patterns_text(text: str) -> dict[str, Any]:
-    headings = list(re.finditer(r"^## (SP-\d{3})｜(.+)$", text, flags=re.MULTILINE))
+    headings = list(SP_HEADING_RE.finditer(text))
     ids = [match.group(1) for match in headings]
     if len(ids) != len(set(ids)):
         raise ValidationError("sentence_patterns contains duplicate SP ids")

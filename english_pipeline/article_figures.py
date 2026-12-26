@@ -11,6 +11,7 @@ from tempfile import TemporaryDirectory
 
 from .answer_safety import contains_answer_signal
 from .errors import ValidationError
+from .exam_lexicon import contains_form
 from . import exam_sense_examples
 from .util import atomic_write_bytes, bytes_sha256
 
@@ -61,8 +62,9 @@ def reading_feedback_check(model):
             if word["evidence_kind"] != "current_translation":
                 continue
             expected += 1
-            if not any(feedback_matches(p, node["id"], word) and word["context_meaning"] in p["correction"]
-                       for p in points):
+            if not contains_form(model["sentence"], word["source_form"]) or not any(
+                    feedback_matches(p, node["id"], word) and word["context_meaning"] in p["correction"]
+                    for p in points):
                 missing.append({"node": node["id"], "source_form": word["source_form"]})
     status = "not_applicable"
     if expected:
@@ -92,8 +94,12 @@ def reading_feedback(model, reading, points):
         feedback.append({**point, "label": "句子结构" if point["kind"] == "structure" else "漏译成分"})
     for node in model["nodes"]:
         for w in node.get("vocabulary", []):
-            if w["evidence_kind"] != "current_translation" or not reading or w["user_translation"] not in reading["text"]:
+            if w["evidence_kind"] != "current_translation":
                 continue
+            if (not reading or w["user_translation"] not in reading["text"]
+                    or not contains_form(model["sentence"], w["source_form"])):
+                # Skipping the row would still serialize the unsupported quote in vocabulary.
+                raise ValidationError("reading_point_evidence_mismatch")
             words.append({k:w[k] for k in ("source_form","context_meaning","issue","user_translation")})
             covering = next((p for p in feedback if p.get("kind") and feedback_matches(p, node["id"], w)), None)
             if covering is not None:
@@ -257,7 +263,9 @@ def node_links(page, unit, figure, model, article_url):
     if not article_url:
         return {}
     from .article_present import display_home, manifest
-    argv = manifest(display_home())["link_argv"]
+    argv = (manifest(display_home()) or {}).get("link_argv")
+    if not argv:
+        return {}
     targets = {node["id"]: f"diagram:{unit}:{figure}:{node['id']}" for node in model["nodes"]}
     result = subprocess.run([*argv, "diagram-links", page["entity_key"], page["access_epoch"]],
                             input=json.dumps(list(targets.values())), text=True,
@@ -281,12 +289,11 @@ def article_inline(repo, root, receipt, directory, *, unit=None, tab=None, block
         raise ValidationError("inline_unit_outside_scope")
     figures = [b for b in section["blocks"] if b.get("figure")]
     if "tabs" in section:
+        link = (f'<p><a href="{escape(article_url, quote=True)}" target="_blank" rel="noopener">打开同篇精读页</a></p>'
+                if article_url else "")
         review = next((b for b in figures if b["id"] == block_id and b["role"] == "review_figure"), None)
         if review:
-            data = read_figure(root, review["figure"])
-            if article_url:
-                link = f'<p><a href="{escape(article_url, quote=True)}" target="_blank" rel="noopener">打开同篇精读页</a></p>'
-                data += link.encode()
+            data = read_figure(root, review["figure"]) + link.encode()
             return inline_revision(directory, data, title=uid + " · 原文定位")
         # This is the language view. Answer and review blocks have separate grants.
         per_tab = {b["tab"]: b for b in figures if b["role"] == "question_language"}
@@ -301,20 +308,27 @@ def article_inline(repo, root, receipt, directory, *, unit=None, tab=None, block
             if selected is None:
                 raise ValidationError("inline_language_figure_unavailable")
             per_tab[active] = selected
-        panels = []
+        panels, checks = [], {}
         for key in section["tabs"]:
             html = "<p>本项尚未讲解。</p>"
             if key in per_tab:
                 figure = per_tab[key]["figure"]
                 html = read_figure(root, figure).decode()
                 models = SENTENCE_PAYLOAD.findall(html)
-                if article_url and len(models) == 1:
+                if len(models) == 1:
                     model = json.loads(models[0])
-                    model["node_links"] = node_links(page, uid, figure, model, article_url)
-                    _, html = native_renderer(repo).render_sentence(model, directory / (uid + "-" + key + ".html"))
+                    checks[key] = reading_feedback_check(model)
+                    if article_url:
+                        model["node_links"] = node_links(page, uid, figure, model, article_url)
+                        _, html = native_renderer(repo).render_sentence(model, directory / (uid + "-" + key + ".html"))
             panels.append((key, "题干" if key == "STEM" else key, html))
         _, fragment = native_renderer(repo).tabbed_fragments(panels, active, "question-" + page["content_hash"][:16])
-        data = fragment.encode()
+        result = inline_revision(directory, (fragment + link).encode(), title=uid + " · 双语讲解")
+        if checks:
+            result["reading_feedback_by_tab"] = checks
+        if active in checks:
+            result["reading_feedback_check"] = checks[active]
+        return result
     else:
         selected = next((b for b in reversed(figures) if not block_id or b["id"] == block_id), None)
         if not selected:

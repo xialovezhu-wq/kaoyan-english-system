@@ -131,7 +131,8 @@ def _start(root,repo,key,request,task,ref):
 
 
 def help_level(events):
-    kinds={r.get("support") for r in events}
+    # Navigation and draft saves have no support field. Unrecognized recorded help stays uncertain.
+    kinds={r["support"] if r["support"] in SUPPORT else "unknown" for r in events if "support" in r}
     return next((k for k in reversed(SUPPORT[1:]) if k in kinds),"unknown" if "unknown" in kinds else "none")
 
 

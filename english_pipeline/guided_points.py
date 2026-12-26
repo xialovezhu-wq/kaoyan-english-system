@@ -14,6 +14,33 @@ FOLLOW=("repair","clarify","scaffold","check_variant")
 RATINGS=("met","not_met","unknown")
 MEDIA=("typed","submitted_text","handwritten","ocr","speech_to_text","copied","mixed","unknown")
 
+CONTROLS=("explain","pause","resume","skip","acknowledge","watched","time_elapsed","change_target","clarify_intent")
+PURPOSES=("parent_output","prerequisite")
+ACTIONS=FOLLOW+("advance",)
+
+# The coach sees the same field sets that are checked before accepting its decision.
+DECISION_FIELDS = {
+    "answer": dict(required=("kind", "feedback", "criteria", "action", "reason", "strategy"),
+                   optional=("response_result", "next", "example", "same_gap_as")),
+    "control": dict(required=("kind", "control", "feedback"), optional=("example",)),
+    "criterion": dict(required=("status", "reason", "quote"),
+                      optional=("offset", "response_id", "also_demonstrates_full_output")),
+    "next": dict(required=("criteria", "question", "expected"), optional=("purpose",)),
+}
+
+
+def decision_contract():
+    return dict(**{key: dict(fields) for key, fields in DECISION_FIELDS.items()},
+                actions=ACTIONS, controls=CONTROLS, ratings=RATINGS, classroom_statuses=STATUSES,
+                purposes=PURPOSES, next_required_for=FOLLOW, advance_next=None, offset_unit="unicode_codepoint")
+
+
+def _check_fields(obj, name):
+    fields = DECISION_FIELDS[name]
+    required = set(fields["required"])
+    check(isinstance(obj, dict) and required <= obj.keys() <= required.union(fields["optional"]),
+          "missing or unexpected " + name + " fields")
+
 
 def enabled(root=None):
     from .article_workspace import RUNTIME
@@ -234,17 +261,20 @@ def production_origin(m,raw):
     return "human_revision" if m["drafts"] else "human_initial"
 
 
-def unclassified(s, raw):
+def _review_packet(s, response, origin, previous):
+    """Bound the evidence identically for incoming messages and already classified drafts."""
     m=s["micro"];g=m["guided"];t=m["task"];p=t["course_point"];q=current_question(g)
-    check(raw["question_id"]==q["id"] and raw["medium"] in MEDIA,"incorrect question or submission medium")
-    check(text_sha256(raw["text"])==raw["sha256"],"response hash mismatch")
     bind=dict(lesson_id=p["lesson_id"],lesson_point_id=p["lesson_point_id"],practice_id=g["practice_id"],
               task_sha256=s["source_version"],rubric_version=t["rubric_version"],attempt_id=s["attempt_id"],
-              question_id=q["id"],response_id=raw["id"],response_sha256=raw["sha256"],revision=s["revision"])
+              question_id=q["id"],response_id=response["id"],response_sha256=response["sha256"],revision=s["revision"])
+    history = [dict(response_id=d["id"], text=d["text"], question_id=d["question_id"],
+                    medium=d["medium"], verification=d["verification"],
+                    production_origin=d["conditions"]["production_origin"]) for d in previous]
     public=dict(binding=bind,goal=t["target_description"],target_kind=p["target_kind"],criteria=p["criteria"],
-                question=q["text"],question_purpose=q.get("purpose","prerequisite" if g.get("return_to_point") else "parent_output"),question_status=q["status"],classroom_status=g["status"],answer=raw["text"],medium=raw["medium"],
-                verification=raw["verification"],production_origin=production_origin(m,raw),prior=g["decisions"][-3:],
-                previous_answers=[{"response_id":d["id"],"text":d["text"],"production_origin":d["conditions"]["production_origin"]} for d in m["drafts"][-4:]],
+                question=q["text"],question_purpose=q.get("purpose","prerequisite" if g.get("return_to_point") else "parent_output"),
+                question_status=q["status"],classroom_status=g["status"],answer=response["text"],medium=response["medium"],
+                verification=response["verification"],production_origin=origin,prior=g["decisions"][-3:],
+                previous_answers=history,
                 help_exposure=[{"support":ev["support"],"text":ev.get("example_text") or ev.get("visible_text","")} for ev in m["events"] if ev.get("support")][-4:],
                 next_point_known=bool(p["next_point"]))
     public["task_scope"]={"qualified_variants":t["qualified_variants"],"counterexamples":t["counterexamples"],
@@ -255,10 +285,19 @@ def unclassified(s, raw):
     return dict(public,packet_sha256=object_sha256(public))
 
 
+def unclassified(s, raw):
+    m=s["micro"];q=current_question(m["guided"])
+    check(raw["question_id"]==q["id"] and raw["medium"] in MEDIA,"incorrect question or submission medium")
+    check(text_sha256(raw["text"])==raw["sha256"],"response hash mismatch")
+    return _review_packet(s, raw, production_origin(m,raw), m["drafts"][-4:])
+
+
 def resolve_turn(m,s,posted,event):
     g=m["guided"];raw=posted["_turn"];q=current_question(g);source=unclassified(s,raw)
     check(source["packet_sha256"]==posted["packet_sha256"],"stale original turn")
     obj=posted["decision"]
+    check(isinstance(obj, dict) and obj.get("kind") in ("answer","control"),"invalid tutor output")
+    _check_fields(obj, obj["kind"])
     check(not g.get("incoming") or g["incoming"]["id"]==raw["id"] or obj["kind"]=="control","another submitted message awaits its own decision")
     if obj["kind"]=="control":
         action={"control":obj["control"],"explanation":line(obj["feedback"],"control response"),"_message_id":raw["id"],
@@ -267,7 +306,6 @@ def resolve_turn(m,s,posted,event):
         control(m,action,event)
         if obj.get("example"):event["example_text"]=obj["example"]
     else:
-        check(obj["kind"]=="answer","invalid tutor output")
         bind_submission(m,{"question_id":raw["question_id"],"medium":raw["medium"],"verification":raw["verification"],
                            "_native_at":raw["at"],"_original_verified":raw.get("original_verified",False)})
         check(not any(d.get("native_message_id")==raw["id"] and d.get("native_session")==raw["session"] for d in m["drafts"]),
@@ -290,34 +328,30 @@ def resolve_turn(m,s,posted,event):
 
 
 def packet(s):
-    m=s["micro"];g=m["guided"];t=m["task"];p=t["course_point"]
-    check(enabled() and g["status"]=="needs_practice" and g["awaiting_decision"],"no submitted answer awaiting review")
-    d=next(x for x in m["drafts"] if x["id"]==g["awaiting_decision"]);q=current_question(g)
-    check(d["question_id"]==q["id"],"answer question mismatch")
-    bind=dict(lesson_id=p["lesson_id"],lesson_point_id=p["lesson_point_id"],practice_id=g["practice_id"],
-              task_sha256=s["source_version"],rubric_version=t["rubric_version"],attempt_id=s["attempt_id"],
-              question_id=q["id"],response_id=d["id"],response_sha256=d["sha256"],revision=s["revision"])
-    public=dict(binding=bind,goal=t["target_description"],target_kind=p["target_kind"],criteria=p["criteria"],
-                question=q["text"],answer=d["text"],medium=d["medium"],verification=d["verification"],
-                production_origin=d["conditions"]["production_origin"],prior=g["decisions"][-3:],
-                help_exposure=[{"support":r["support"],"text":r.get("visible_text","")} for r in m["events"] if r.get("support")][-4:],
-                next_point_known=bool(p["next_point"]))
-    public["task_scope"]={"qualified_variants":t["qualified_variants"],"counterexamples":t["counterexamples"],
-                          "genre_constraint":t["genre_constraint"],"hint_ladder":t["hint_ladder"],"hint_policy":t.get("hint_policy",{})}
-    if "reading_target" in p:
-        public["task_scope"]["reading_target"] = p["reading_target"]
-    return dict(public,packet_sha256=object_sha256(public))
+    m=s["micro"];g=m["guided"]
+    check(enabled() and g["status"]=="needs_practice" and g["awaiting_decision"] and m["drafts"],
+          "no submitted answer awaiting review")
+    d=m["drafts"][-1]
+    check(d["id"]==g["awaiting_decision"] and d["question_id"]==current_question(g)["id"],"answer question mismatch")
+    return _review_packet(s, d, d["conditions"]["production_origin"], m["drafts"][-5:-1])
 
 
 def decide(m,s,posted,event):
     current=packet(s);g=m["guided"];p=m["task"]["course_point"];d=m["drafts"][-1]
     check(posted["packet_sha256"]==current["packet_sha256"],"stale decision packet")
-    obj=posted["decision"];feedback=line(obj["feedback"],"localized feedback");action=obj["action"]
-    check(action in FOLLOW+("advance",),"invalid decision action")
+    obj=posted["decision"]
+    # Older point_decision clients send an already-classified answer without a discriminator.
+    check(isinstance(obj, dict) and obj.get("kind","answer")=="answer","expected an answer decision")
+    _check_fields({"kind":"answer", **obj}, "answer")
+    feedback=line(obj["feedback"],"localized feedback");action=obj["action"]
+    check(action in ACTIONS,"invalid decision action")
     rows=obj["criteria"];check(isinstance(rows,dict) and set(rows)==set(p["criteria"]),"review the frozen criteria")
     evidence={};unresolved=[];blocking=[]
     for k,criterion in p["criteria"].items():
-        r=rows[k];check(r["status"] in RATINGS,"invalid criterion result");line(r["reason"],"criterion reason")
+        r=rows[k]
+        _check_fields(r, "criterion")
+        check(type(r.get("also_demonstrates_full_output", False)) is bool, "invalid full output flag")
+        check(r["status"] in RATINGS,"invalid criterion result");line(r["reason"],"criterion reason")
         # Earlier sufficient evidence may stand, even if an example is viewed on a later turn.
         rd=next((x for x in m["drafts"] if x["id"]==r.get("response_id",d["id"])),None)
         check(rd is not None,"unknown evidence answer")
@@ -340,7 +374,9 @@ def decide(m,s,posted,event):
     strategy=checked_id(obj["strategy"])
     follow=None
     if action!="advance":
-        n=obj["next"];targets=n["criteria"]
+        n=obj.get("next")
+        _check_fields(n, "next")
+        targets=n["criteria"]
         check(isinstance(targets,list) and targets and set(targets)<=set(missing),"next question must target an unresolved condition")
         follow=dict(id=uuid4().hex,purpose=n.get("purpose","prerequisite" if action=="scaffold" else "parent_output"),created_at=event["at"],text=line(n["question"],"one next task"),criteria=targets,reason=reason,
                     expected=line(n["expected"],"expected evidence"),source_response=d["id"],status="planned")
@@ -352,7 +388,7 @@ def decide(m,s,posted,event):
                       d["sha256"]==prev["binding"]["response_sha256"] or follow["text"]==current["question"])
             if repeated and set(targets)==set(prev["unresolved"]):
                 check(strategy!=prev["strategy"] and follow["text"]!=current["question"],"repeat difficulty requires a different scaffold")
-        check(follow["purpose"] in {"parent_output","prerequisite"},"invalid follow-up purpose")
+        check(follow["purpose"] in PURPOSES,"invalid follow-up purpose")
         g["questions"].append(follow);g["current_question"]=follow["id"]
         g["return_to_point"]=p["lesson_point_id"] if action=="scaffold" else None
     else:
@@ -382,7 +418,7 @@ def decide(m,s,posted,event):
 
 
 def control(m,posted,event):
-    g=m["guided"];k=posted["control"];check(k in {"explain","pause","resume","skip","acknowledge","watched","time_elapsed","change_target","clarify_intent"},"unknown control")
+    g=m["guided"];k=posted["control"];check(k in CONTROLS,"unknown control")
     if k in {"pause","skip","change_target"}:
         if g["status"] not in {"paused","skipped_by_user"}:g["before_suspend"]=g["status"]
         g["status"]="paused" if k=="pause" else "skipped_by_user"

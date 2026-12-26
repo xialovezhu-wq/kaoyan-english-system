@@ -12,7 +12,7 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-PUBLIC_DIRS = ("english_pipeline", "scripts", "tests", "schema", "prompts", "examples", "codex-skill-sources")
+PUBLIC_DIRS = ("english_pipeline", "scripts", "tests", "schema", "examples", "codex-skill-sources", "assets")
 SUITES = {
     "pipeline": "tests/english_pipeline",
     "intake": "codex-skill-sources/kaoyan-english-daily-intake-curation/tests",
@@ -25,11 +25,22 @@ BRIDGE_SKIP = (
 
 
 def public_files(root):
+    ignore = root / ".gitignore"
+    if ignore.is_symlink() or not ignore.is_file():
+        raise ValueError("Expected a regular public .gitignore policy")
+    yield Path(".gitignore"), ignore.read_bytes()
     for name in PUBLIC_DIRS:
         folder = root / name
         if folder.is_symlink() or not folder.is_dir():
             raise ValueError(f"Expected a public source directory: {name}")
-        for path in folder.rglob("*"):
+        if name == "assets":
+            # Only the versioned timeline belongs to the public renderer.
+            if (folder / "english").is_symlink():
+                raise ValueError("Linked public asset directory")
+            paths = [folder / "english" / "tense_timeline.html"]
+        else:
+            paths = folder.rglob("*")
+        for path in paths:
             if path.is_symlink():
                 raise ValueError(f"Linked public input: {path}")
             relative = path.relative_to(root)
@@ -192,18 +203,26 @@ def main():
         run_suites(args.workers, ROOT)
 
 
+def instruction_command():
+    command = [sys.executable, "-B", "scripts/verify_gpt56_prompt_stack.py"]
+    if (ROOT / ".git").exists() or os.environ.get("GITHUB_ACTIONS") == "true":
+        command.append("--tracked")
+    return command
+
+
 def run_suites(workers, root):
     jobs = []
     for name in SUITES:
         count = workers if name == "pipeline" else 1
         jobs.extend((name, [str(i), str(count)]) for i in range(count))
-    jobs.append(("instructions", [sys.executable, "-B", "scripts/verify_gpt56_prompt_stack.py"]))
+    jobs.append(("instructions", instruction_command()))
     scripts = sorted((root / "tests").glob("*.test.mjs"))
     if scripts:
         jobs.append(("node", ["node", "--test", *scripts]))
     reports = defaultdict(list)
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        pending = [pool.submit(launch, job, root) for job in jobs]
+        # The disposable source copy intentionally excludes root instructions and dot directories.
+        pending = [pool.submit(launch, job, ROOT if job[0] == "instructions" else root) for job in jobs]
         for future in pending:
             name, report = future.result()
             if report is not None:

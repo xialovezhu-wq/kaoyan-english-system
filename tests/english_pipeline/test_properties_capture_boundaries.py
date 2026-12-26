@@ -51,6 +51,24 @@ class CaptureBoundaryProperties(unittest.TestCase):
             "correction": "",
         }
 
+    def test_example_marker_survives_wrapping_and_is_not_learner_evidence(self):
+        for location in ("request", "source"):
+            request = self.fixture._request("example-" + location, resolved=True)
+            target = request if location == "request" else request["source"]
+            target["example_only"] = True
+            with self.subTest(location=location), self.assertRaises(ValidationError):
+                create_conversation_package(self.state, request)
+
+        request = self.fixture._request("annotated", resolved=True)
+        request["conversation"][0]["metadata"] = {"learning_evidence": False}
+        package, receipt = create_conversation_package(self.state, request)
+        record = {k: receipt[k] for k in ("package_id", "package_sha256")}
+        ref = dict(record, pointer="conversation.json#/messages/0", kind="user_message")
+        with self.assertRaises(ValidationError):
+            validate_evidence_refs([ref], [dict(record, path=str(package))])
+        other = dict(ref, pointer="conversation.json#/messages/2")
+        self.assertTrue(validate_evidence_refs([other], [dict(record, path=str(package))]))
+
     def test_cap01_attachment_revision_mismatch_is_rejected_only_when_version_is_declared(self):
         image = self.fixture.root / "revision.bin"
         image.write_bytes(b"AAAA")

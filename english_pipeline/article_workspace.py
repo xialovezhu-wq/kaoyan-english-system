@@ -168,6 +168,18 @@ def apply(repo, root, ctx, data):
         else:
             if not state:
                 raise ValidationError("article_unavailable")
+            # A reset, protection or review grant rotates its own input epoch.
+            # A lost reply can be recovered only while that exact write is current.
+            if (data.get("access_epoch") != state["access_epoch"]
+                    and state["session"] == ctx.session and state["entity_key"] == key):
+                latest = db.execute(
+                    "SELECT revision,attempt,epoch,session,op,request_hash "
+                    "FROM revisions ORDER BY revision DESC LIMIT 1"
+                ).fetchone()
+                if latest == (state["revision"], state["attempt_id"], state["access_epoch"],
+                              ctx.session, op, signature):
+                    verified(repo, root, state)
+                    return {**metadata(state), "status": "idempotent"}
             require_scope(state, data)
             if action == "reset":
                 require_revision(state, data)

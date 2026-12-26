@@ -50,6 +50,7 @@ PROTECTED_RECORD_REQUIRED_FIELDS = (
     "text_no",
     "question_numbers",
     "preprocessed_source_pages",
+    "source_page_paths",
     "extraction_status",
     "answer_key",
     "questions",
@@ -254,7 +255,7 @@ def render_and_ocr_page(
         f"# {year} 解析 PDF p{page}｜受保护逐页证据",
         "",
         "> [!warning] 答案解析受保护层",
-        "> 用户只陈述选项时不读取本页；仅在明确要求核对答案、讲题或进入复盘后读取。Vision OCR 与 PDF 文字层均为来源转写，不冒充人工校订文本。",
+        "> 受保护的来源转写。OCR 与 PDF 文字层均未经过逐字人工校订。",
         "",
         "## Vision OCR（中文 + 英文）",
         "",
@@ -375,8 +376,8 @@ def normalize_key_entry(
         entry = answer_keys[str(year)][str(text_no)]
     except KeyError as exc:
         raise KeyError(f"missing verified answer key for {year} Text {text_no}") from exc
-    status = "source_verified"
-    method = "analysis_pdf_explicit_answer_or_visual_marking"
+    status = "unverified"
+    method = ""
     evidence_pages: Any = None
     if isinstance(entry, list):
         answers = entry
@@ -400,20 +401,52 @@ def normalize_key_entry(
     if set(answer_map) != set(question_numbers) or any(value not in {"A", "B", "C", "D"} for value in answer_map.values()):
         raise ValueError(f"{year} Text {text_no}: invalid answer map {answer_map}")
 
+    def page_number(value: Any) -> int:
+        if isinstance(value, str) and value.isdecimal():
+            value = int(value)
+        if type(value) is not int or value <= 0:
+            raise ValueError("invalid evidence page")
+        return value
+
     page_map: dict[int, list[int]] = {number: [] for number in question_numbers}
     if isinstance(evidence_pages, dict):
         for key, value in evidence_pages.items():
             if value is None:
                 page_map[int(key)] = []
             elif isinstance(value, list):
-                page_map[int(key)] = [int(page) for page in value]
+                page_map[int(key)] = [page_number(page) for page in value]
             else:
-                page_map[int(key)] = [int(value)]
+                page_map[int(key)] = [page_number(value)]
     elif isinstance(evidence_pages, list) and len(evidence_pages) == 5:
         page_map.update(
-            dict(zip(question_numbers, [[int(value)] if value is not None else [] for value in evidence_pages]))
+            dict(zip(question_numbers, [[page_number(value)] if value is not None else [] for value in evidence_pages]))
         )
-    return answer_map, page_map, str(status), str(method)
+    return answer_map, page_map, status if isinstance(status, str) else "", method if isinstance(method, str) else ""
+
+
+def verified_key_entry(
+    answer_keys: dict[str, Any], year: int, text_no: int, source_pdf: str, source_hash: str
+) -> tuple[dict[int, str], dict[int, list[int]], str, str]:
+    """Only an explicit, source-bound audit can authorize a completed record."""
+    numbers = EXPECTED_QUESTIONS[text_no]
+    label = f"{year} T{text_no}: answer audit"
+    try:
+        answers, pages, status, method = normalize_key_entry(answer_keys, year, text_no, numbers)
+        entry = answer_keys[str(year)][str(text_no)]
+    except (KeyError, TypeError, ValueError):
+        raise ValueError(f"{label} is missing or malformed") from None
+    if not isinstance(entry, dict) or not status.startswith("source_verified") or not method.strip():
+        raise ValueError(f"{label} lacks explicit verification")
+    if set(pages) != set(numbers) or not all(pages.values()):
+        raise ValueError(f"{label} lacks per-question evidence pages")
+    if not source_hash or entry.get("source_sha256") != source_hash:
+        raise ValueError(f"{label} source hash drift")
+    if "source_pdf" in entry and (
+        not isinstance(entry["source_pdf"], str) or not isinstance(source_pdf, str)
+        or Path(entry["source_pdf"]) != Path(source_pdf)
+    ):
+        raise ValueError(f"{label} source PDF mismatch")
+    return answers, pages, status, method
 
 
 def build_text_record(
@@ -430,20 +463,14 @@ def build_text_record(
     if not source_pdf.is_file():
         raise FileNotFoundError(source_pdf)
     source_hash = sha256(source_pdf)
-    key_entry = answer_keys[str(year)][str(text_no)]
-    if isinstance(key_entry, dict):
-        audited_hash = key_entry.get("source_sha256")
-        audited_pdf = key_entry.get("source_pdf")
-        if audited_hash and audited_hash != source_hash:
-            raise ValueError(f"{year} Text {text_no}: answer audit source hash drift")
-        if audited_pdf and Path(str(audited_pdf)) != source_pdf:
-            raise ValueError(f"{year} Text {text_no}: answer audit source PDF mismatch")
+    answer_map, evidence_page_map, verification_status, verification_method = verified_key_entry(
+        answer_keys, year, text_no, str(source_pdf), source_hash
+    )
     total_pages = pdf_page_count(source_pdf)
+    if any(page > total_pages for pages in evidence_page_map.values() for page in pages):
+        raise ValueError(f"{year} T{text_no}: answer audit evidence page outside PDF")
     anchor_start, anchor_end = parse_range(str(practice["analysis_page_range"]))
     question_numbers = EXPECTED_QUESTIONS[text_no]
-    answer_map, evidence_page_map, verification_status, verification_method = normalize_key_entry(
-        answer_keys, year, text_no, question_numbers
-    )
     # Include one boundary page on each side. Several books begin the next Text
     # at the foot of the previous page, or continue the final explanation onto
     # the page immediately after the old anchor range.
@@ -510,8 +537,8 @@ def build_text_record(
         block_pages = sorted({int(item["page"]) for item in block})
         if len(block_text) < 120:
             raise ValueError(f"{year} Text {text_no} Q{number}: analysis block too short ({len(block_text)})")
-        answer_evidence_pages = evidence_page_map.get(number) or (block_pages[:1] if block_pages else [])
-        evidence_page = answer_evidence_pages[-1] if answer_evidence_pages else None
+        answer_evidence_pages = evidence_page_map[number]
+        evidence_page = answer_evidence_pages[-1]
         questions.append(
             {
                 "question_number": number,
@@ -586,7 +613,7 @@ def write_text_markdown(record: dict[str, Any]) -> None:
         f"# {year} English I Text {text_no}｜答案与解析预处理",
         "",
         "> [!danger] 自主练习阶段禁止展开",
-        "> 本文件已经保存标准答案和出版方解析转写。用户只陈述选项时不读取；只有明确要求核对答案、讲题或进入复盘后，才读取对应题号的最小区块。",
+        "> 受保护的标准答案和出版方解析转写。",
         "",
         f"- 来源 PDF：`{record['source_pdf']}`",
         f"- 来源 SHA-256：`{record['source_sha256']}`",
@@ -684,7 +711,7 @@ def build_index(generated_date: str) -> dict[str, Any]:
         "# 2010–2024 阅读答案与解析受保护索引",
         "",
         "> [!danger] 自主练习阶段禁止读取",
-        "> 本索引仅证明答案与解析已经预处理落盘。用户只陈述选项时不读取；只有明确要求核对答案、讲题或进入复盘后，才按题号打开对应文件。",
+        "> 本索引记录解析的预处理状态。原题授权由单题讲评入口核对。",
         "",
         f"- 逐篇记录：{payload['record_count']} / 60",
         f"- 逐题记录：{payload['question_count']} / 300",
@@ -714,6 +741,50 @@ def build_index(generated_date: str) -> dict[str, Any]:
     )
     (OUTPUT_ROOT / "index.md").write_text("\n".join(md), encoding="utf-8")
     return payload
+
+
+def positive_page_list(value: Any) -> bool:
+    return isinstance(value, list) and bool(value) and all(type(page) is int and page > 0 for page in value)
+
+
+def verify_source_pages(
+    record: dict[str, Any], year: int, text_no: int, pages: list[int], failures: list[str]
+) -> None:
+    # Derive the paths from the slot. Never follow an arbitrary path supplied by a record.
+    label = f"{year} T{text_no}"
+    expected_paths = [str(page_md_path(year, page).relative_to(ROOT)) for page in pages]
+    if record.get("source_page_paths") != expected_paths:
+        failures.append(f"{label}: source page paths differ from preprocessed source pages")
+        return
+    for page in pages:
+        page_label = f"{label} p{page}"
+        if not page_md_path(year, page).is_file():
+            failures.append(f"{page_label}: missing page evidence Markdown")
+        try:
+            payload = json.loads(page_json_path(year, page).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            failures.append(f"{page_label}: missing or unreadable page JSON")
+            continue
+        identity = {
+            "source_id": f"EXAM-ANALYSIS-SOURCE-{year}-P{page:03d}",
+            "year": year,
+            "pdf_page": page,
+            "source_pdf": record.get("source_pdf"),
+            "source_sha256": record.get("source_sha256"),
+            "visibility": "hidden_until_review",
+        }
+        if not isinstance(payload, dict) or any(
+            strict_json_difference(payload.get(key), value) for key, value in identity.items()
+        ):
+            failures.append(f"{page_label}: page evidence identity mismatch")
+            continue
+        quality = payload.get("quality")
+        method = payload.get("extraction_method")
+        ocr, layer = payload.get("vision_ocr_text"), payload.get("pdf_text_layer")
+        if (not isinstance(quality, dict) or quality.get("nonempty") is not True
+                or not isinstance(method, str) or not method.strip()
+                or not isinstance(ocr, str) or not isinstance(layer, str) or not (ocr.strip() or layer.strip())):
+            failures.append(f"{page_label}: missing or empty page evidence")
 
 
 def verify() -> dict[str, Any]:
@@ -792,11 +863,12 @@ def verify() -> dict[str, Any]:
             if question_numbers_difference:
                 failures.append(f"{year} T{text_no}: question numbers {record.get('question_numbers')}")
             preprocessed_source_pages = record.get("preprocessed_source_pages")
-            if not isinstance(preprocessed_source_pages, list) or any(
-                type(page) is not int for page in preprocessed_source_pages
+            if not positive_page_list(preprocessed_source_pages) or (
+                preprocessed_source_pages != sorted(set(preprocessed_source_pages))
             ):
-                failures.append(f"{year} T{text_no}: preprocessed source pages must be integer list")
+                failures.append(f"{year} T{text_no}: preprocessed source pages must be positive and increasing")
                 preprocessed_source_pages = []
+            verify_source_pages(record, year, text_no, preprocessed_source_pages, failures)
             practice_path = record_path(year, text_no)
             if practice_path in practice_by_path:
                 practice_payload = practice_by_path[practice_path]
@@ -817,14 +889,15 @@ def verify() -> dict[str, Any]:
                 answer_key = {}
             if set(map(int, answer_key)) != set(expected) or any(value not in {"A", "B", "C", "D"} for value in answer_key.values()):
                 failures.append(f"{year} T{text_no}: bad answer key")
-            expected_answers, expected_pages, _, _ = normalize_key_entry(
-                verified_keys, year, text_no, expected
-            )
+            try:
+                expected_answers, expected_pages, status, method = verified_key_entry(
+                    verified_keys, year, text_no, record.get("source_pdf"), record.get("source_sha256")
+                )
+            except ValueError as exc:
+                failures.append(str(exc))
+                continue
             if {int(key): value for key, value in answer_key.items()} != expected_answers:
                 failures.append(f"{year} T{text_no}: answer key differs from verified audit")
-            verified_entry = verified_keys[str(year)][str(text_no)]
-            if record.get("source_sha256") != verified_entry.get("source_sha256"):
-                failures.append(f"{year} T{text_no}: source hash differs from answer audit")
             manifest_source = analysis_sources.get(year)
             if manifest_source:
                 if record.get("source_pdf") != manifest_source.get("external_path"):
@@ -873,18 +946,16 @@ def verify() -> dict[str, Any]:
                         )
                 if item.get("correct_answer") != answer_key.get(str(item.get("question_number"))):
                     failures.append(f"{year} T{text_no} Q{item.get('question_number')}: answer mismatch within record")
-                if not item.get("analysis_source_pages") or not item.get("answer_evidence_page"):
-                    failures.append(f"{year} T{text_no} Q{item.get('question_number')}: missing source page")
                 number = question_number
-                if item.get("answer_evidence_pages") != expected_pages.get(number):
-                    failures.append(f"{year} T{text_no} Q{number}: evidence pages differ from verified audit")
                 analysis_source_pages = item.get("analysis_source_pages", [])
                 answer_evidence_pages = item.get("answer_evidence_pages", [])
-                if not isinstance(analysis_source_pages, list):
-                    failures.append(f"{year} T{text_no} Q{number}: analysis source pages must be a JSON list")
+                if not positive_page_list(analysis_source_pages):
+                    failures.append(f"{year} T{text_no} Q{number}: missing or invalid analysis source pages")
                     analysis_source_pages = []
-                if not isinstance(answer_evidence_pages, list):
-                    failures.append(f"{year} T{text_no} Q{number}: answer evidence pages must be a JSON list")
+                if (not positive_page_list(answer_evidence_pages) or answer_evidence_pages != expected_pages.get(number)
+                        or type(item.get("answer_evidence_page")) is not int
+                        or item["answer_evidence_page"] != answer_evidence_pages[-1]):
+                    failures.append(f"{year} T{text_no} Q{number}: evidence pages differ from verified audit")
                     answer_evidence_pages = []
                 preprocessed_pages = set(preprocessed_source_pages)
                 if not set(analysis_source_pages).issubset(preprocessed_pages):
@@ -893,25 +964,10 @@ def verify() -> dict[str, Any]:
                     failures.append(f"{year} T{text_no} Q{number}: answer evidence pages not preprocessed")
                 if float(item.get("anchor_score", 0)) < 0.34:
                     failures.append(f"{year} T{text_no} Q{number}: weak/missing question anchor")
-                if not str(item.get("verification_status", "")).startswith("source_verified"):
+                if item.get("verification_status") != status or (
+                    "verification_method" in item and item["verification_method"] != method
+                ):
                     failures.append(f"{year} T{text_no} Q{item.get('question_number')}: unverified answer")
-            source_page_paths = record.get("source_page_paths", [])
-            if not isinstance(source_page_paths, list):
-                failures.append(f"{year} T{text_no}: source page paths must be a JSON list")
-                source_page_paths = []
-            for rel in source_page_paths:
-                if not (ROOT / rel).is_file():
-                    failures.append(f"{year} T{text_no}: missing page evidence {rel}")
-                else:
-                    page_json = (ROOT / rel).with_suffix(".json")
-                    if not page_json.is_file():
-                        failures.append(f"{year} T{text_no}: missing page JSON {page_json.relative_to(ROOT)}")
-                    else:
-                        page_payload = json.loads(page_json.read_text(encoding="utf-8"))
-                        if not page_payload.get("quality", {}).get("nonempty"):
-                            failures.append(f"{year} T{text_no}: empty page OCR {page_json.relative_to(ROOT)}")
-                        if page_payload.get("source_sha256") != record.get("source_sha256"):
-                            failures.append(f"{year} T{text_no}: page evidence source hash mismatch {page_json.relative_to(ROOT)}")
             if len(str(record.get("full_source_analysis_text", ""))) < 500:
                 failures.append(f"{year} T{text_no}: full analysis text too short")
 

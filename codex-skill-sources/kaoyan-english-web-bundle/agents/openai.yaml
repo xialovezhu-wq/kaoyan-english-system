@@ -1,6 +1,0 @@
-interface:
-  display_name: "英语网页分包（显式兼容）"
-  short_description: "仅为明确外发网页的请求制作兼容 ZIP 和提示词；日常正式入库在本地办理"
-  default_prompt: "Use $kaoyan-english-web-bundle only for my explicit legacy web-transfer request. For ordinary formal intake use the local writer."
-policy:
-  allow_implicit_invocation: false

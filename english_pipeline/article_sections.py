@@ -7,6 +7,7 @@ from uuid import uuid4
 from .answer_safety import contains_answer_signal
 from .article_source import offered_article
 from .errors import ValidationError
+from .question_scope import feedback_withheld, language_scope
 from .expression_comparison import _excerpt, render_comparison
 from .personal_summary import _validate_followup_text
 from .reading_preparation import DEFAULT_OUTPUT, query_review
@@ -86,12 +87,10 @@ def question_language_request(ctx, change, original, min_line, tab, active_unit)
     quote = request["text"]
     if quote not in full:
         raise ValidationError("language_request_outside_user_text")
-    only_record = re.search(r"(?:只|仅)(?:需|需要|要|用|帮我)?(?:先)?(?:记录|记下|记一下|保存)", full)
-    asks_separately = re.search(r"(?:请|帮我|只讲|我想知道).{0,8}(?:翻译|词义|怎么译|意思|讲解|解释)", quote)
-    holds_language = re.search(r"(?:不要|不用|别|先不)(?:给我)?(?:翻译|讲解|解释|纠正)"
-                               r"(?!\s*(?:这(?:道)?题的?)?(?:正确|标准)?答案)", full)
-    if holds_language or (only_record and not asks_separately):
-        raise ValidationError("language_feedback_withheld")
+    if not language_scope(full, quote, change["unit"], tab):
+        if feedback_withheld(full, quote):
+            raise ValidationError("language_feedback_withheld")
+        raise ValidationError("language_request_required")
     explicit = re.search(r"翻译|解释|意思|词义|语言|结构|讲解|怎么(?:看懂|读|译|翻|理解)|讲.{0,5}(?:句|词|选项)", quote)
     states_choice = re.search(r"(?:我选(?:择)?|答案是|应该选)\s*[A-D]", full, re.I)
     doubt = (re.search(r"(?:没|不)(?:太|大|怎么)?(?:读懂|看懂|理解|翻(?:译)?出来)", quote)
@@ -127,6 +126,10 @@ def add_figure(ctx, state, section, change, block, *, src, config, reading):
     if "reading_evidence" in change:
         reading = evidence(ctx, {"evidence": change["reading_evidence"]}, src["text"],
                            min_line=max(state["start_line"], section.get("since_line", 0)))
+        if "tab" in block:
+            cited = next(m for m in ctx.messages if m["role"] == "user" and m["message_id"] == reading["message_id"])
+            if not language_scope(question_language_text(cited), reading["text"], change["unit"], block["tab"]):
+                raise ValidationError("reading_evidence_outside_question_tab")
     block["figure"], words = compile_figure(ctx, state["binding"], unit, src, config, reading=reading,
                                             reading_points=change.get("reading_points", []),
                                             exam_usages=change.get("exam_usages"))
