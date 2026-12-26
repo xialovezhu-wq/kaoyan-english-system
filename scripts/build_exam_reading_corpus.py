@@ -613,6 +613,21 @@ def build_manifest(years: Iterable[int]) -> list[dict[str, object]]:
 def build(args: argparse.Namespace) -> dict[str, object]:
     ingest_date = date.fromisoformat(args.date)
     years = list(range(args.start_year, args.end_year + 1))
+
+    def generated_target(year: int, text_no: int, relative: str) -> Path | None:
+        if (year, text_no) in EXISTING_ARTICLES:
+            return None
+        target = ROOT / relative
+        if target.exists() and not args.overwrite_generated:
+            raise FileExistsError(f"Refusing to overwrite existing article: {target}")
+        return target
+
+    # Detect even a late conflict before extraction or raw writes. Recheck at the write site.
+    if not getattr(args, "overwrite_generated", False):
+        for year in years:
+            for text_no in TEXTS:
+                generated_target(year, text_no, article_path(year, text_no, ingest_date))
+
     corpus: list[dict[str, object]] = []
     for year in years:
         truth = truth_pdf(year)
@@ -696,10 +711,8 @@ def build(args: argparse.Namespace) -> dict[str, object]:
             write_json(raw_json_path(year, text_no), record)
             corpus.append(record)
 
-            article_abs = ROOT / str(record["article_path"])
-            if (year, text_no) not in EXISTING_ARTICLES:
-                if article_abs.exists() and not args.overwrite_generated:
-                    raise FileExistsError(f"Refusing to overwrite existing article: {article_abs}")
+            article_abs = generated_target(year, text_no, str(record["article_path"]))
+            if article_abs is not None:
                 article_abs.parent.mkdir(parents=True, exist_ok=True)
                 article_abs.write_text(markdown_article(record, ingest_date), encoding="utf-8")
 
