@@ -82,7 +82,8 @@ function setReadingView(mode, chosenFrame = null) {
   by("reader").dataset.view = mode;
   document.querySelectorAll("#focus iframe").forEach(frame => {
     frame.closest(".layer").classList.toggle("chosen-detail", frame === chosenFrame);
-    frame.dataset.view = frame === chosenFrame ? "detail" : mode === "review" ? "review" : "lesson";
+    const full = mode === "review" || frame.closest(".layer").dataset.role === "question_language";
+    frame.dataset.view = frame === chosenFrame ? "detail" : full ? "review" : "lesson";
     frame.contentWindow?.postMessage({type:"english-reading-view",view:frame.dataset.view},"*");
   });
 }
@@ -140,6 +141,7 @@ function blockNode(block, unit) {
     node.classList.add("figure-block");
     const frame = make("iframe");
     frame.dataset.figure = block.figure;
+    if (block.role === "question_language") frame.dataset.view = "review";
     frame.title = [unit,block.tab,label].filter(Boolean).join(" · ");
     frame.setAttribute("sandbox","allow-scripts");
     frame.dataset.src = base + "/figure/" + unit + "/" + block.figure + "?epoch=" + meta.access_epoch;
@@ -212,6 +214,8 @@ function switchTab(row, item, tab, persist) {
   row.contextLine.hidden = item.blocks.some(b => b.role === "question_language" && b.tab === tab && b.figure);
   row.empty.hidden = item.blocks.some(b => b.actor !== "user" && (!b.tab || b.tab === tab));
   if (persist) {
+    ++diagramRequest;
+    setReadingView("review");
     ui.tabs[item.id] = tab;
     ui.review = item.id === active ? null : item.id;
     markActive(active); saveLayout();
@@ -224,7 +228,8 @@ function paintRow(item) {
   if (item.tabs && !row.tabs.childElementCount) {
     for (const bar of [row.tabs,row.noteTabs]) {
       bar.hidden = false;
-      for (const tab of Object.keys(item.tabs)) {
+      for (const tab of ["STEM", "A", "B", "C", "D"]) {
+        if (!Object.hasOwn(item.tabs, tab)) continue;
         const btn = make("button","",tab === "STEM" ? "题干" : tab); btn.dataset.tab = tab;
         btn.onclick = () => switchTab(row, memory.get(item.id), tab, true);
         bar.append(btn);
