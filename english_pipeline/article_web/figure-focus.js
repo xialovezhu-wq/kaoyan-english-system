@@ -68,7 +68,7 @@ function lookupTextNodes(root, owner = null) {
     acceptNode(node) {
       const parent = node.parentElement;
       const control = parent.closest(protectedControls);
-      return parent.closest('.lookup-word') || (control && control !== owner)
+      return parent.closest('.lookup-word,.exam-reading-frequency') || (control && control !== owner)
         ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT;
     }
   });
