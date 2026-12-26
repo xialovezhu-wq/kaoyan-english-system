@@ -304,7 +304,9 @@ class FeedbackReadbackTests(MemoryFixture):
         original = load_json(path)
         legacy = dict(original, candidates=[
             dict(item="birds", candidate_type="单词", meaning="鸟", decision="长期库候选")])
-        invalid = [dict(original, occurred_at=v) for v in (None, True, 7, {}, [], "", "wrong-date")]
+        invalid = [dict(original, occurred_at=v) for v in (
+            None, True, 7, {}, [], "", "wrong-date", "0001-01-01T00:00:00+14:00",
+            "9999-12-31T23:59:59-12:00", "2026-08-31T15:59:59Z")]
         for field in ("source", "learning"):
             invalid.extend(dict(legacy, **{field: v}) for v in NON_OBJECTS)
         invalid.extend(dict(legacy, observed_signals=[v]) for v in NON_OBJECTS)
@@ -318,7 +320,7 @@ class FeedbackReadbackTests(MemoryFixture):
                 self.assertEqual(result["formal_write_count"], 0)
                 self.assertEqual(path.read_bytes(), before)
                 self.assertFalse((self.state / "migrations").exists())
-        atomic_write_json(path, original)
+        atomic_write_json(path, dict(original, occurred_at="2026-08-31T16:00:00Z"))
         self.assertEqual(feedback.resume_day(self.repo, self.state, DAY)["card_readback"]["captures"], 1)
 
     def test_bad_dictionary_entries_preserve_prior_page_until_reference_recovers(self):

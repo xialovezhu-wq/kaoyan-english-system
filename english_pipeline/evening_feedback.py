@@ -390,8 +390,13 @@ def _day_card_readback(repo, state, day):
     for path in sorted((state / "events" / day).glob("*.json")):
         event = _read_capture(state, path)
         occurred_at = event.get("occurred_at")
-        if (event["event_id"] != path.stem or not isinstance(occurred_at, str)
-                or parse_iso_date(occurred_at) != day):
+        if not isinstance(occurred_at, str):
+            raise ValidationError("daily capture requires a timestamp")
+        try:
+            event_day = parse_iso_date(occurred_at)
+        except (ValueError, OverflowError) as exc:
+            raise ValidationError("invalid local capture date") from exc
+        if event["event_id"] != path.stem or event_day != day:
             raise ValidationError("daily capture identity or date changed")
         events.append(event)
     captures = quick_capture_projection_binding(
