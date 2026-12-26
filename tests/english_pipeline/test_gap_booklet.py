@@ -248,6 +248,61 @@ class LayoutTests(unittest.TestCase):
             with self.subTest(ident=ident), self.assertRaises(ValueError):
                 layout.validate_spec(spec)
 
+    def test_matching_sentence_and_term_keys_cannot_be_used_as_prompts(self):
+        for field in ("cue", "zh"):
+            for text in (TEXT, "提示：PAPER  boats float", "请先核对：答案是D"):
+                spec = booklet()
+                spec["sentences"]["S1"][field] = text
+                with self.subTest(field=field, text=text), self.assertRaisesRegex(ValueError, "预先给出答案"):
+                    layout.validate_spec(spec)
+        for word, translation in (("toy boats", "toy boats"), ("toy boats", "抓住 toy boats 这个短语"),
+                                  ("boats", "boats"), ("boats", "请先核对：答案是D")):
+            spec = booklet()
+            spec["terms"]["T1"] = dict(en=word, zh=translation, help="复数")
+            for section, kind in zip(spec["pages"], ("term_quiz", "term_key")):
+                section["blocks"].append(dict(type=kind, ids=["T1"]))
+            with self.subTest(word=word, translation=translation), self.assertRaisesRegex(ValueError, "预先给出答案"):
+                layout.validate_spec(spec)
+        layout.new_canvas.assert_not_called()
+
+    def test_cover_and_exercise_annotations_are_checked_even_without_a_numbered_block(self):
+        for field in ("part", "title", "note"):
+            spec = booklet()
+            cover = page("封面")
+            cover[field] = "Q31: D"
+            spec["pages"].insert(0, cover)
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, "预先给出答案"):
+                layout.validate_spec(spec)
+        for field in ("text", "guide", "note", "label"):
+            for leak in ("请先核对：答案是D", "可直接写 paper boats", "可直接写 'paper boats'", "提示：Answer: B"):
+                spec = booklet()
+                blocks = spec["pages"][0]["blocks"]
+                if field in ("note", "label"):
+                    blocks.insert(0, dict(type=field, text=leak))
+                else:
+                    blocks[0][field] = leak
+                with self.subTest(field=field, leak=leak), self.assertRaisesRegex(ValueError, "预先给出答案"):
+                    layout.validate_spec(spec)
+
+    def test_partial_terms_unrelated_hints_and_post_exercise_notes_remain_available(self):
+        spec = booklet()
+        spec["pages"].insert(0, page("封面", dict(type="note", text="先做题，再翻页核对。")))
+        _, exercise, solution = spec["pages"]
+        exercise["note"] = "检查：答案是D吗？"
+        exercise["blocks"][0].update(text="Write a phrase.", guide="newspaper boats / paper boatswain")
+        spec["sentences"]["S1"]["cue"] = "Use boats as the subject."
+        spec["terms"]["T1"] = dict(en="boats", zh="小船的复数", help="复数")
+        exercise["blocks"].append(dict(type="term_quiz", ids=["T1"]))
+        solution.update(title="Q31: D", note="请先核对：答案是D")
+        solution["blocks"].insert(0, dict(type="note", text="可直接写 paper boats"))
+        solution["blocks"].append(dict(type="term_key", ids=["T1"]))
+        spec["pages"].append(page("答后核对", dict(type="note", text="请先核对：答案是D")))
+        book = render(spec)
+        self.assertEqual(book.keys, {"W1": 3, "S1": 3, "T1": 3})
+        printed = [call.args[2] for call in book.c.drawString.call_args_list]
+        self.assertIn("可直接写 paper boats", printed)
+        self.assertIn("请先核对：答案是D", printed)
+
     def test_legacy_word_groups_instructions_and_explicit_chart_units(self):
         spec = booklet()
         sentence = spec["sentences"]["S1"]
