@@ -166,46 +166,73 @@ async function browserChecks(){
   const result=document.getElementById('browser-receipt');
   const check=(ok,reason)=>{if(!ok)throw new Error(reason)};
   const one=selector=>document.querySelector(selector);
-  const tick=()=>new Promise(resolve=>setTimeout(resolve,75));
-  async function activate(panel) {
+  const panels=[...document.querySelectorAll('details')];
+  const tick=(ms=75)=>new Promise(resolve=>setTimeout(resolve,ms));
+  const box=node=>{
+    if(!node)return null;
+    const rect=node.getBoundingClientRect();
+    return [getComputedStyle(node).display,node.getClientRects().length,Math.round(rect.top),Math.round(rect.bottom)];
+  };
+  const visible=node=>node && node.getClientRects().length && node.getBoundingClientRect().height>0;
+  let current, step=0, toggle;
+  async function activate(panel,link) {
+    current=panel;
+    step++;
+    toggle=null;
     const summary=panel.querySelector(':scope > summary');
-    check(summary?.getClientRects().length,'inaccessible control');
-    summary.scrollIntoView({block:'center',behavior:'instant'});
+    check(visible(summary) && summary.parentElement===panel && summary.tabIndex>=0,'inaccessible control');
+    const trigger=link || summary;
+    check(visible(trigger),'hidden activation target');
+    trigger.scrollIntoView({block:'center',behavior:'instant'});
     const previous=panel.open;
-    summary.click();
+    const onToggle=event=>{
+      if(event.target===panel)toggle=[event.oldState,event.newState];
+    };
+    panel.addEventListener('toggle',onToggle);
+    try {
+      trigger.click();
+      for(let i=0;i<20 && !toggle;i++)await tick(15);
+    } finally {
+      panel.removeEventListener('toggle',onToggle);
+    }
+    check(toggle && toggle[1]===(previous?'closed':'open'),'missing or incorrect native toggle');
     await tick();
     check(previous!==panel.open,'native summary activation failed');
-    check(document.activeElement===summary,'lost focus on '+summary.textContent);
+    check(document.activeElement===summary,'lost focus');
     const r=summary.getBoundingClientRect();
     check(r.top>=-1 && r.bottom<=innerHeight+1,'summary moved outside the viewport');
   }
   try {
     await tick();
-    for(const panel of document.querySelectorAll('details')){
+    for(const panel of panels){
       check(panel.firstElementChild.tagName==='SUMMARY' && panel.firstElementChild.textContent.trim(),'missing label');
       check(panel.textContent.slice(panel.firstElementChild.textContent.length).trim(),'empty detail');
     }
-    const tr=one('[data-translation-toggle]');
+    const tr=one('article[data-card] > details[data-translation-toggle]');
+    const translation=tr.querySelector(':scope > p[data-translation]');
+    check(tr.open && visible(translation) && translation.closest('details')===tr,'initial translation binding');
     await activate(tr);
-    check(!one('[data-translation]').getClientRects().length,'translation did not close');
+    check(!tr.open && !translation.getClientRects().length && getComputedStyle(translation).display==='none'
+      && !tr.innerText.includes('珍稀鸟类起飞了'),'translation did not close');
     await activate(tr);
-    check(tr.innerText.includes('珍稀鸟类起飞了'),'wrong translation');
+    check(tr.open && visible(translation) && translation.innerText.includes('珍稀鸟类起飞了'),'wrong translation');
     await activate(one('[data-observation]'));
     check(one('[data-observation]').innerText.includes('这里在说鸟起飞'),'wrong explanation');
     await activate(one('[data-structure]'));
     const [outer,inner]=document.querySelectorAll('[data-node]');
     await activate(outer);
     await activate(inner);
-    check(!outer.open && inner.innerText.includes('修饰 pilots') && inner.innerText.includes('飞到这里'),'node binding');
-    inner.querySelector('[data-parent] a').click();
-    await tick();
+    check(!outer.open && !outer.querySelector('[data-parent]').getClientRects().length
+      && inner.innerText.includes('修饰 pilots') && inner.innerText.includes('飞到这里'),'node binding');
+    await activate(outer,inner.querySelector('[data-parent] a'));
     check(outer.open && !inner.open && document.activeElement===outer.querySelector('summary'),'parent focus');
     await activate(one('[data-terms]'));
     const [word,phrase]=document.querySelectorAll('[data-term]');
     await activate(word);
     check(word.innerText.includes('稀有的') && word.innerText.includes('rare birds'),'core word');
     await activate(phrase);
-    check(!word.open && phrase.innerText.includes('脱下') && phrase.innerText.includes('离开地面'),'phrase breakdown');
+    check(!word.open && !word.querySelector(':scope > p').getClientRects().length
+      && phrase.innerText.includes('脱下') && phrase.innerText.includes('离开地面'),'phrase breakdown');
     const exam=one('[data-exam-example]');
     await activate(exam);
     check(exam.innerText.includes('2022-I:p-section2-part-a-2-3'),'exam locator');
@@ -216,16 +243,21 @@ async function browserChecks(){
     await activate(alternate);
     const other=alternate.querySelector('[data-gloss]');
     await activate(other);
-    check(!gloss.open && other.innerText.includes('一群鸟') && alternate.innerText.includes('教学变式'),'other sense');
+    check(!gloss.open && !gloss.querySelector('span').getClientRects().length
+      && other.innerText.includes('一群鸟') && alternate.innerText.includes('教学变式'),'other sense');
     const total=[...document.querySelectorAll('[data-review-plan] li')].reduce(
       (sum,t)=>sum+Number(t.innerText.match(/\d+/)[0]),0);
     check(total===30 && parseInt(one('[data-review-plan] h2').innerText,10)===total,'minute sum');
     check(document.documentElement.scrollWidth<=innerWidth+1,'horizontal overflow');
-    check(!window.fixtureErrors.length,window.fixtureErrors.join(','));
+    check(!window.fixtureErrors.length,'uncaught page error');
     result.textContent=innerWidth<=540?'narrow':'wide';
     result.dataset.status='pass';
   }catch(error){
-    result.textContent=error.message;
+    // Keep diagnostics structural: no learning content or page dump in CI logs.
+    result.textContent=JSON.stringify({failure:error.message,step,index:panels.indexOf(current),
+      open:current?.open,toggle,focus:panels.indexOf(document.activeElement?.closest('details')),
+      summary:box(current?.firstElementChild),content:box(current?.firstElementChild?.nextElementSibling),
+      panel:box(current),viewport:[innerWidth,innerHeight,Math.round(scrollY)],errors:window.fixtureErrors.length});
     result.dataset.status='fail';
   }
 }

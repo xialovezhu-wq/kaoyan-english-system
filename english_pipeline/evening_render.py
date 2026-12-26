@@ -31,6 +31,9 @@ footer{border-top:1px solid var(--rule);margin-top:30px;padding:14px 0;color:var
 @media(max-width:540px){main{padding:16px 14px 36px}.card,.panel{border-radius:6px}.grid{grid-template-columns:1fr}.sentence{font-size:1.12rem}}
 .review-day header{padding:12px 0}.review-day h1{font-size:clamp(1.55rem,3.6vw,2.25rem)}.review-day h2{font-size:1.2rem}.review-day summary{font-weight:500}.review-day .reading-focus{font-weight:750;color:#174939;background:#e7f0e9;border-radius:.12em}.reading-cue{color:#294e43;border-left:3px solid #609078;padding-left:.65em}.review-day .card{border-radius:6px}.review-day h4{margin-top:.65em}
 .review-day{overflow-wrap:anywhere}.review-day details,.review-day article{scroll-margin-block:1rem;min-width:0}
+/* A closed native disclosure can retain layout boxes under content-visibility.
+   Remove its content from layout as well, leaving the trigger operable. */
+.review-day details:not([open])>:not(summary){display:none}
 .review-day .grid{align-items:start}.review-day summary{min-height:2.6rem}
 .review-day [data-node]{margin-inline-start:min(calc(var(--level)*1.2em),18%)}
 .review-day [data-node][open]{border-inline-start:3px solid var(--green);padding-inline-start:.8rem}
