@@ -26,7 +26,12 @@ _INITIAL = re.compile(r"\b[A-Z]\.")
 # Keep numeric facts, dates, signs and units in their original positions. Only
 # well-formed thousands groups may lose their typographic separators.
 _GROUPED_NUMBER = re.compile(r"(?<![\d.,])\d{1,3}([, \u00a0\u2009\u202f])\d{3}(?:\1\d{3})*(?!\d)")
-_PAPER_TOKEN = re.compile(WORD.pattern + r"|\d+(?:\.\d+)?|\.\d+|[%‰$£€¥]|[+-](?=\s*\d)|(?<=\d)[/:](?=\d)")
+# WORD deliberately excludes a letter after a digit. For source comparison,
+# attached and spaced units must both survive, including case-sensitive SI prefixes.
+_PAPER_TOKEN = re.compile(
+    r"(?<=\d)\s*(?P<suffix>[aApP]\.[mM]\.?|[A-Za-zµμ]+)|" + WORD.pattern
+    + r"|\d+(?:\.\d+)?|\.\d+|[%‰$£€¥°]|[+-](?=\s*\d)|(?<=\d)[/:](?=\d)"
+)
 _NON_ENDINGS = (
     "Mr.", "Mrs.", "Ms.", "Dr.", "Prof.", "Sr.", "Jr.", "St.", "vs.",
     "e.g.", "i.e.", "U.S.", "U.K.", "No.", "Fig.",
@@ -521,7 +526,15 @@ def _check_2025_reading(repo, record):
         # Paragraph boundaries may differ between the two transcriptions.
         def words(parts):
             text = _GROUPED_NUMBER.sub(lambda m: re.sub(r"\D", "", m[0]), " ".join(parts))
-            return [key(token) for token in _PAPER_TOKEN.findall(text.replace("−", "-"))]
+            tokens = []
+            for token in _PAPER_TOKEN.finditer(text.replace("−", "-")):
+                suffix = token["suffix"]
+                if suffix is None:
+                    tokens.append(key(token[0]))
+                else:
+                    clock = suffix.replace(".", "").casefold()
+                    tokens.append(clock if clock in ("am", "pm") else suffix.replace("µ", "μ"))
+            return tokens
 
         expected = words(p["text"] for p in record["paragraphs"])
         if (not expected or expected != words(paragraphs[i] for i in sorted(paragraphs))
