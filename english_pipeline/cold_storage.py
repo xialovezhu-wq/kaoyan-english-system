@@ -53,6 +53,14 @@ def _require_logical_scope(logical: Path, *, explicit: bool = False) -> None:
     """
     if '..' in logical.parts:
         raise ValidationError('cold output logical path cannot contain parent traversal')
+    # Check both names before the explicit-output or fixture shortcut. The
+    # parent trees also contain live state and must never become a cold unit.
+    for path in (logical, logical.resolve()):
+        if path == PRODUCTION_STATE_ROOT or path.name == "intake" or (
+            path.name in {"web-review", "views"}
+            and (path.parent == PRODUCTION_STATE_ROOT or path.parent.name == "intake")
+        ):
+            raise ValidationError("mixed intake tree is not a single cold output")
     if COLD_ROOT.resolve() != PRODUCTION_COLD_ROOT.resolve():
         return
     if logical.is_relative_to(PRODUCTION_STATE_ROOT):
