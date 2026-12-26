@@ -190,11 +190,27 @@
     return el;
   }
 
+  function occurrences(text, form, ignoreCase = false) {
+    const pattern = form.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    // A lookahead keeps overlapping repetitions visible to the ambiguity check.
+    const words = new RegExp("(?<![\\p{L}\\p{N}_’'-])(?=(" + pattern + ")(?![\\p{L}\\p{N}_’'-]))",
+                             ignoreCase ? 'giu' : 'gu');
+    return Array.from(text.matchAll(words), m => ({start:m.index, end:m.index + m[1].length}));
+  }
+
   function partFlow(node) {
-    if (node.translation_protected || data.translation_protected) return null;
-    const parts = (node.parts || []).filter(part => !part.translation_protected &&
-      part.text !== node.text && node.text.includes(part.text));
-    if (parts.length < 2) return null;
+    if (node.translation_protected || data.translation_protected || node.vocabulary?.length ||
+        node.parts?.some(part => part.translation_protected)) return null;
+    const spans = [];
+    for (const part of node.parts || []) {
+      if (part.text === node.text) continue;
+      const matches = occurrences(node.text, part.text);
+      if (matches.length !== 1) return null;
+      spans.push({...matches[0], part});
+    }
+    spans.sort((a,b) => a.start - b.start);
+    if (spans.length < 2 || spans.some((s,i) => i && spans[i-1].end > s.start)) return null;
+    const parts = spans.map(s => s.part);
     const nodes = parts.map((part, index) => {
       const row = Math.floor(index / 3);
       const count = Math.min(3, parts.length - row * 3);
@@ -271,7 +287,6 @@
   header.append(heading, close);
   const follow = element('div');
   follow.hidden = true;
-  const parts = element('section');
   const comparisons = element('div');
   const history = element('section');
   history.hidden = true;
@@ -281,7 +296,7 @@
   const currentSenses = element('div', undefined, 'word-columns');
   const extras = element('div', undefined, 'word-columns');
   vocabulary.append(comparisons, currentSenses, history);
-  detail.append(header, follow, vocabulary, parts, extras);
+  detail.append(header, follow, vocabulary, extras);
   if (!relationOnly || subgraphs.size) structure.after(detail);
   const highlighted = data.nodes.flatMap(node => (node.comparisons || [])
     .filter(comparison => comparison.highlight).map(comparison => ({node, comparison})));
@@ -321,12 +336,29 @@
       title.append(element('small', point.label === '句子结构' || point.label === '漏译成分' ? '本句读法' : '原文在这里的意思'), phrase,
                    element('strong', '＝' + point.correction, 'point-meaning'));
       item.append(title, element('p', '你的原译：' + point.quote, 'point-quote'));
+      if (point.cue) item.append(element('p', point.cue, 'point-cue'));
 
-      for (const {comparison} of contrasts) {
+      for (const {node, comparison} of contrasts) {
         const entry = element('details', undefined, 'point-comparison');
         const summary = element('summary');
-        summary.append(element('small', comparison.status === 'confirmed' ? '已确认的易混词　' : '对比记忆　'), element('strong', comparison.text), ' ＝ ' + comparison.translation);
-        entry.append(summary, element('p', comparison.distinction));
+        const confirmed = comparison.status === 'confirmed';
+        const label = {confirmed:'已确认的易混词', sense:'你当时的误译', candidate:'对比记忆 · 候选词',
+                       recorded_form_uncertain:'对比记忆 · 词形待核', usage:'对照用法'}[comparison.status] || '对比记忆';
+        summary.append(element('small', label + '　'), element('strong', comparison.text), ' ＝ ' + comparison.translation);
+        entry.append(summary);
+        if (comparison.distinction && comparison.distinction !== point.cue) {
+          (confirmed ? item : entry).append(element('p', comparison.distinction));
+        }
+        const words = [...(node.vocabulary || []), ...(node.comparison_vocabulary || [])];
+        for (const form of new Set([comparison.target_text, comparison.text])) {
+          const word = words.find(w => w.source_form === form);
+          if (!word) continue;
+          const resources = element('section');
+          resources.append(element('h5', form));
+          appendExamples(resources, word);
+          appendFrequency(resources, word, true);
+          entry.append(resources);
+        }
         item.append(entry);
       }
       list.append(item);
@@ -381,8 +413,6 @@
     for (const dispose of childMaps.splice(0)) dispose();
     follow.replaceChildren();
     follow.hidden = !branch;
-    parts.replaceChildren();
-    parts.hidden = true;
     history.replaceChildren();
     history.hidden = true;
     currentSenses.replaceChildren();
@@ -414,46 +444,79 @@
     }
   }
 
-  function showWordDetails(node, wordForm, branch) {
-    if (!branch) {
-      const wordForms = new Set((node.vocabulary || []).map(word => word.source_form.toLowerCase()));
-      for (const part of node.parts) {
-        if (part.translation_protected || wordForms.has(part.text.toLowerCase())) continue;
-        const inHeading = part.text === node.text && translation(part) === translation(node);
-        if (inHeading && !part.sense_cue) continue;
-        const cell = element('div', undefined, 'sentence-part');
-        if (!inHeading) {
-          const en = element('span', part.text);
-          en.lang = 'en';
-          const zh = element('span', translation(part), 'sentence-part-translation');
-          zh.lang = 'zh-Hans';
-          cell.append(en, zh);
-        }
-        if (part.sense_cue) cell.append(element('p', part.sense_cue, 'sentence-part-cue'));
-        parts.append(cell);
-      }
-      parts.hidden = !parts.childElementCount;
-      if (!parts.hidden && node.parts.some(part => part.text !== node.text)) {
-        parts.prepend(element('h5', '单词和词组'));
+  function senseKey(form, meaning) {
+    return JSON.stringify([form.toLowerCase(), (meaning || '').normalize('NFKC').trim().replace(/[。.]$/, '')]);
+  }
+
+  function sourceOrder(node, branch) {
+    const rows = (node.vocabulary || []).map(word => ({word, form:word.source_form}));
+    for (const part of branch ? [] : node.parts || []) {
+      if (part.translation_protected) continue;
+      const word = rows.find(r => r.word && senseKey(r.form, r.word.context_meaning) === senseKey(part.text, part.translation));
+      if (word) {
+        if (part.sense_cue && part.sense_cue !== word.word.sense_cue) word.extraCue = part.sense_cue;
+      } else if (part.text !== node.text || part.translation !== node.translation || part.sense_cue) {
+        rows.push({part, form:part.text});
       }
     }
+    // Bind longer phrases first. In "take off then take it", the bare verb
+    // belongs at its free occurrence, not inside the earlier phrasal verb.
+    const reserved = [];
+    for (const row of [...rows].sort((a,b) => b.form.length - a.form.length)) {
+      const spans = occurrences(node.text, row.form, true);
+      const free = spans.find(s => !reserved.some(r => r.start < s.end && s.start < r.end));
+      if (free) reserved.push(free);
+      row.position = (free || spans[0])?.start ?? Infinity;
+    }
+    rows.sort((a,b) => a.position - b.position);
+    for (const word of node.comparison_vocabulary || []) rows.push({word, form:word.source_form});
+    return rows;
+  }
+
+  function showHistory(node) {
     const observation = node.personal_observation;
     const term = observation?.key?.match(/^(?:word|phrase):(.+)$/)?.[1];
-    if (term) {
-      history.append(element('h5', term + ' · 上次读法'));
+    if (!term) return;
+    const words = node.vocabulary || [];
+    const related = words.filter(w => [w.item,w.source_form].some(f => f.toLowerCase() === term.toLowerCase()));
+    if (words.length > 1 && !related.length) return;
+    const otherArticle = observation.scope_match === 'other_article';
+    if (otherArticle && (!observation.source_article || !observation.study_date)) return;
+    const duplicate = (quote, correction) => quote && correction &&
+      quote === observation.first_attempt && correction === observation.correction;
+    const repeated = related.some(w => duplicate(w.user_translation, w.context_meaning)) ||
+      feedback.some(p => p.node === node.id && p.span.toLowerCase() === term.toLowerCase() && duplicate(p.quote, p.correction)) ||
+      (node.comparisons || []).some(c => c.status === 'sense' && c.text.toLowerCase() === term.toLowerCase()
+        && duplicate(c.translation, c.target_translation || node.translation));
+    if (!repeated) {
       if (observation.first_attempt) history.append(element('p', observation.first_attempt));
       if (observation.correction) history.append(element('p', observation.correction));
-      if (['prompted','independent','self_corrected'].includes(observation.followup_status) && observation.later_observation) {
-        history.append(element('p', observation.later_observation));
-      }
-      if (!observation.correction && observation.contrasts?.length) {
-        const c = observation.contrasts[0];
-        history.append(element('p', c.distinction || c.target_meaning));
-      }
-      history.hidden = false;
     }
-    showComparisons(node);
-    showVocabulary(node, wordForm);
+    if (['prompted','independent','self_corrected'].includes(observation.followup_status) && observation.later_observation) {
+      history.append(element('p', observation.later_observation));
+    }
+    for (const c of observation.contrasts || []) {
+      const card = c.target_text ? c : {...c, target_text:c.target, target_translation:c.target_meaning,
+                                        text:c.other, translation:c.other_meaning};
+      if (!card.target_text || !card.text || !card.target_translation || !card.translation) continue;
+      if ((node.comparisons || []).some(current => current.status === card.status &&
+          (current.target_text || node.text) === card.target_text && current.text === card.text &&
+          (current.target_translation || node.translation) === card.target_translation &&
+          current.translation === card.translation && current.distinction === card.distinction)) continue;
+      appendComparison(history, card);
+    }
+    if (!history.childElementCount) return;
+    if (otherArticle) history.prepend(element('small', observation.source_article + ' · ' + observation.study_date));
+    history.prepend(element('h5', term + ' · 上次读法'));
+    history.hidden = false;
+  }
+
+  function showWordDetails(node, wordForm, branch) {
+    const shown = new Set([senseKey(node.text, node.translation)]);
+    showComparisons(node, shown);
+    showVocabulary(node, wordForm, branch, shown);
+    showHistory(node);
+    vocabulary.hidden = !currentSenses.childElementCount && history.hidden && !comparisons.childElementCount;
     extras.hidden = !extras.childElementCount;
   }
 
@@ -473,7 +536,7 @@
 
   function contrastCard(comparison, detail = false) {
     const states = {confirmed:'你读成的词', candidate:'候选词', recorded_form_uncertain:'候选词 · 词形待核',
-      sense:'原译用义', usage:'对照用法'};
+      sense:'你当时的误译', usage:'对照用法'};
     const card = element(detail ? 'div' : 'span', undefined, 'contrast-card');
     card.append(element('small', '本句用法 / ' + states[comparison.status]));
     const sides = element('span', undefined, 'contrast-sides');
@@ -497,93 +560,156 @@
     return card;
   }
 
-  function showComparisons(node) {
-    const highlighted = element('div', undefined, 'contrast-list');
-    for (const comparison of node.comparisons || []) {
-      if (comparison.highlight) highlighted.append(contrastCard(comparison, true));
-    }
-    if (highlighted.childElementCount) comparisons.append(highlighted);
-    for (const c of node.comparisons || []) {
-      if (c.highlight) continue;
-      if (node.vocabulary?.some(v => v.user_translation === c.translation && c.status === 'sense')) continue;
-      const line = element('p');
-      const labels = {confirmed:'当时读成', sense:'当时译作', candidate:'可能混淆', recorded_form_uncertain:'词形待核'};
-      line.append(element('strong', c.target_text || node.text), ' ' + (c.target_translation || translation(node)),
-                  ' · ' + (labels[c.status] || c.label) + ' ', element('strong', c.text), ' ' + c.translation);
-      comparisons.append(line);
-      if (c.distinction && !node.vocabulary?.length) comparisons.append(element('p', c.distinction));
-    }
+  function appendComparison(container, card, shown = new Set()) {
+    const line = element('p');
+    const labels = {confirmed:'你读成的词', sense:'你当时的误译', candidate:'可能混淆',
+                    recorded_form_uncertain:'词形待核', usage:'对照用法'};
+    const key = senseKey(card.target_text, card.target_translation);
+    line.append(element('strong', card.target_text));
+    if (!shown.has(key)) line.append(' ' + card.target_translation);
+    shown.add(key);
+    line.append(' · ' + (labels[card.status] || card.label) + ' ', element('strong', card.text), ' ' + card.translation);
+    container.append(line);
+    if (card.distinction) container.append(element('p', card.distinction));
   }
 
-  function showVocabulary(node, wordForm) {
-    const position = entry => {
-      const index = node.text.toLowerCase().indexOf(entry.source_form.toLowerCase());
-      return index < 0 ? Infinity : index;
-    };
-    const entries = [...(node.vocabulary || [])].sort((a,b) => position(a) - position(b));
-    entries.push(...(node.comparison_vocabulary || []));
-    const hasContrast = node.comparisons?.some(comparison => comparison.highlight);
-    vocabulary.hidden = !entries.length && history.hidden && !comparisons.childElementCount;
-    if (!entries.length) return;
-
-    const lexicalKey = node.personal_observation?.key?.match(/^(?:word|phrase):(.+)$/)?.[1];
-    if (entries.length > 1 && lexicalKey && !entries.some(e =>
-      [e.item,e.source_form].some(form => form.toLowerCase() === lexicalKey.toLowerCase()))) history.hidden = true;
-    for (const entry of entries) {
-      const chosen = element('div', undefined, 'word-entry');
-      chosen.dataset.focus = String(entry.source_form === wordForm);
-      const resources = element('div', undefined, 'word-entry');
-      resources.dataset.focus = String(entry.source_form === wordForm);
-      const head = entry.source_form;
-      const heading = element('h4', head); heading.lang = 'en';
-      chosen.append(heading);
-      currentSenses.append(chosen);
-      if (entry.evidence_kind !== 'language_reference') {
-        const line = element('p');
-        const label = entry.evidence_kind === 'demo' ? '示例' : entry.issue === 'uncertain' ? '原译待核' : '原译';
-        line.append(label + '「' + entry.user_translation + '」 → ', element('strong',entry.context_meaning));
-        chosen.append(line);
+  function showComparisons(node, shown) {
+    const highlighted = element('div', undefined, 'contrast-list');
+    for (const c of node.comparisons || []) {
+      const key = senseKey(c.target_text || node.text, c.target_translation || node.translation);
+      if (c.highlight) {
+        highlighted.append(contrastCard(c, true));
+        if (key === senseKey(node.text, node.translation)) detailTranslation.textContent = '';
+        shown.add(key);
+        shown.add(senseKey(c.text, c.translation));
       } else {
-        chosen.append(element('p',entry.context_meaning));
+        appendComparison(comparisons, {target_text:node.text, target_translation:node.translation, ...c}, shown);
       }
-      if (entry.sense_cue) chosen.append(element('p', entry.sense_cue, 'sentence-sense-cue'));
-      const ref = entry.reference;
-      const dictionary = element('section');
-      dictionary.append(element('h5','真题词典 · 义项与例句'));
-      const uses = entry.exam_usages || [];
-      for (const [i,use] of uses.entries()) {
-        const row = element('div',undefined,'exam-use');
-        const summary = element('button',undefined,'exam-toggle');
+    }
+    if (highlighted.childElementCount) comparisons.prepend(highlighted);
+  }
+
+  function appendExamples(resources, entry, mapPrefix = null) {
+    const dictionary = element('section');
+    dictionary.append(element('h5','真题词典 · 义项与例句'));
+    const uses = entry.exam_usages || [];
+    for (const [i,use] of uses.entries()) {
+      const row = element('div', undefined, 'exam-use');
+      const en = element('p', use.example, 'contrast-example'); en.lang = 'en';
+      const zh = element('p', use.translation, 'contrast-example'); zh.lang = 'zh-Hans';
+      const gloss = use.meaning === entry.context_meaning ? '本句义' : use.meaning;
+      if (mapPrefix && use.diagram) {
+        const summary = element('button', undefined, 'exam-toggle');
         summary.type = 'button';
         summary.setAttribute('aria-expanded','false');
-        const map = element('div',undefined,'exam-map');
-        map.id = root.id + '-example-' + node.id + '-' + entries.indexOf(entry) + '-' + i;
+        const map = element('div', undefined, 'exam-map');
+        map.id = mapPrefix + '-' + i;
         map.hidden = true;
-        summary.setAttribute('aria-controls',map.id);
-        summary.append(element('strong',use.meaning),element('small',use.locator + ' · 查看例句与结构'));
-        if (hasContrast) {
-          const en = element('p', use.example, 'contrast-example'); en.lang = 'en';
-          const zh = element('p', use.translation, 'contrast-example'); zh.lang = 'zh-Hans';
-          row.append(en, zh);
-        }
-        row.append(summary,map);
+        summary.setAttribute('aria-controls', map.id);
+        summary.append(element('strong', gloss), element('small', use.locator + ' · 查看结构'));
+        row.append(summary, en, zh, map);
         summary.addEventListener('click', () => {
           map.hidden = !map.hidden;
+          en.hidden = zh.hidden = !map.hidden;
           summary.setAttribute('aria-expanded',String(!map.hidden));
           if (!map.hidden && !map.hasChildNodes()) mountChild(map, use.diagram);
         });
-        dictionary.append(row);
+      } else {
+        row.append(element('strong', gloss), element('small', use.locator), en, zh);
       }
-      if (!uses.length) dictionary.append(element('small','当前篇之前，暂无已核例句。'));
-      resources.append(dictionary);
+      dictionary.append(row);
+    }
+    if (!uses.length) dictionary.append(element('small','当前篇之前，暂无已核例句。'));
+    resources.append(dictionary);
+  }
+
+  function appendFrequency(resources, entry, hasContrast) {
+    const head = entry.source_form;
+    const ref = entry.reference;
+    if (ref?.status === 'ready' && ref.coverage && [ref.counts?.I, ref.counts?.II].every(n => Number.isInteger(n) && n >= 0)) {
+      const frequency = element('section');
+      frequency.append(element('h5','词频'));
+      const differentForm = head.toLowerCase() !== (ref.item || entry.item).toLowerCase();
+      const showSurfaceFirst = hasContrast && differentForm && ref.source_form_counts && ref.count_mode === 'lemma';
+      if (showSurfaceFirst) {
+        frequency.append(element('strong', head + ' 原词形 · 英一 ' + ref.source_form_counts.I +
+          ' 次 · 英二 ' + ref.source_form_counts.II + ' 次'));
+        frequency.append(element('p', (ref.item || entry.item) + ' 归并词条 · 英一 ' + ref.counts.I +
+          ' 次 · 英二 ' + ref.counts.II + ' 次'));
+      } else {
+        frequency.append(element('strong','英一 ' + ref.counts.I + ' 次 · 英二 ' + ref.counts.II + ' 次'));
+      }
+      frequency.append(element('p','英语一 ' + ref.coverage.I + '；英语二 ' + ref.coverage.II + '。' +
+        (ref.count_mode === 'lemma' ? '含词形变化。' : '按原词形统计。') + '计数涵盖该词条各义项。'));
+      if (ref.source_form_counts && !showSurfaceFirst && (differentForm || ref.ambiguous_forms?.length)) {
+        frequency.append(element('p',head + ' 原词形：英一 ' + ref.source_form_counts.I + ' 次，英二 ' + ref.source_form_counts.II + ' 次。'));
+      }
+      if (ref.match_type === 'contiguous_phrase') frequency.append(element('p','词组统计连续出现的序列。'));
+      if (ref.ambiguous_forms?.length) frequency.append(element('p','同形词待定处单列：' + ref.ambiguous_forms.map(f => f.surface + ' ' + f.n + ' 处').join('、')));
+      if (ref.forms?.length) frequency.append(element('p','归并词形（两卷合计）：' + ref.forms.map(f => f.surface + ' ' + f.n).join('、')));
+      frequency.append(element('small','旧统考参考 ' + ref.counts.I_legacy + ' 次。' + ref.coverage.legacy));
+      resources.append(frequency);
+    } else {
+      resources.append(element('p', '词频暂不可用。'));
+    }
+  }
+
+  function showVocabulary(node, wordForm, branch, shown) {
+    const rows = sourceOrder(node, branch);
+    const hasContrast = node.comparisons?.some(comparison => comparison.highlight);
+    const count = rows.filter(r => r.word).length;
+    for (const [index, {form, part, word:entry, extraCue}] of rows.entries()) {
+      const key = senseKey(form, part ? part.translation : entry.context_meaning);
+      if (part) {
+        if (shown.has(key) && !part.sense_cue) continue;
+        const cell = element('div', undefined, 'sentence-part');
+        if (!shown.has(key)) {
+          const en = element('span', form); en.lang = 'en';
+          const zh = element('span', translation(part), 'sentence-part-translation'); zh.lang = 'zh-Hans';
+          cell.append(en, zh);
+          shown.add(key);
+        }
+        if (part.sense_cue) cell.append(element('p', part.sense_cue, 'sentence-part-cue'));
+        currentSenses.append(cell);
+        continue;
+      }
+      const chosen = element('div', undefined, 'word-entry');
+      chosen.dataset.focus = String(form === wordForm);
+      const heading = element('h4', form); heading.lang = 'en';
+      chosen.append(heading);
+      const senseCard = (node.comparisons || []).some(c => c.status === 'sense' &&
+        c.text === form && c.translation === entry.user_translation &&
+        (c.target_translation || node.translation) === entry.context_meaning);
+      if (entry.evidence_kind !== 'language_reference' && !senseCard) {
+        const line = element('p');
+        const label = entry.evidence_kind === 'demo' ? '示例' : entry.issue === 'uncertain' ? '原译待核' : '原译';
+        line.append(label + '「' + entry.user_translation + '」');
+        if (!shown.has(key)) line.append(' → ', element('strong', entry.context_meaning));
+        chosen.append(line);
+      } else if (!shown.has(key)) {
+        chosen.append(element('p', entry.context_meaning));
+      }
+      shown.add(key);
+      if (entry.sense_cue && !node.comparisons?.some(c => c.distinction === entry.sense_cue)) {
+        chosen.append(element('p', entry.sense_cue, 'sentence-sense-cue'));
+      }
+      if (extraCue) chosen.append(element('p', extraCue, 'sentence-part-cue'));
+      if (chosen.childElementCount > 1) currentSenses.append(chosen);
+
+      const resources = element('div', undefined, 'word-entry');
+      resources.dataset.focus = chosen.dataset.focus;
+      if (count > 1) resources.append(element('h4', form));
+      appendExamples(resources, entry, root.id + '-example-' + node.id + '-' + index);
       const senses = entry.meanings || [];
-      const examples = element('section');
       if (senses.length) {
+        const examples = element('section');
         const other = senses.some(s => s.meaning !== entry.context_meaning);
         examples.append(element('h5',other ? '补充义项与例句' : '补充例句'));
         for (const sense of senses) {
           const row = element('div', undefined, 'sentence-meaning');
-          row.append(element('strong', sense.pos + ' · ' + sense.meaning));
+          const gloss = senseKey(form, sense.meaning);
+          row.append(element('strong', shown.has(gloss) ? sense.pos : sense.pos + ' · ' + sense.meaning));
+          shown.add(gloss);
           if (sense.cue && sense.cue !== entry.sense_cue) row.append(element('p',sense.cue));
           const en = element('p',sense.example); en.lang='en';
           const zh = element('p',sense.translation); zh.lang='zh-Hans';
@@ -593,36 +719,8 @@
         }
         resources.append(examples);
       }
-      if (ref?.status === 'ready' && ref.counts) {
-        const frequency = element('section');
-        frequency.append(element('h5','词频'));
-        const differentForm = head.toLowerCase() !== (ref.item || entry.item).toLowerCase();
-        const showSurfaceFirst = hasContrast && differentForm && ref.source_form_counts && ref.count_mode === 'lemma';
-        if (showSurfaceFirst) {
-          frequency.append(element('strong', head + ' 原词形 · 英一 ' + ref.source_form_counts.I +
-            ' 次 · 英二 ' + ref.source_form_counts.II + ' 次'));
-          frequency.append(element('p', (ref.item || entry.item) + ' 归并词条 · 英一 ' + ref.counts.I +
-            ' 次 · 英二 ' + ref.counts.II + ' 次'));
-        } else {
-          frequency.append(element('strong','英一 ' + ref.counts.I + ' 次 · 英二 ' + ref.counts.II + ' 次'));
-        }
-        frequency.append(element('p','英语一 ' + ref.coverage.I + '；英语二 ' + ref.coverage.II + '。' +
-          (ref.count_mode === 'lemma' ? '含词形变化。' : '按原词形统计。') + '计数涵盖该词条各义项。'));
-        if (ref.source_form_counts && !showSurfaceFirst && (differentForm || ref.ambiguous_forms?.length)) {
-          frequency.append(element('p',head + ' 原词形：英一 ' + ref.source_form_counts.I + ' 次，英二 ' + ref.source_form_counts.II + ' 次。'));
-        }
-        if (ref.match_type === 'contiguous_phrase') frequency.append(element('p','词组统计连续出现的序列。'));
-        if (ref.ambiguous_forms?.length) frequency.append(element('p','同形词待定处单列：' + ref.ambiguous_forms.map(f => f.surface + ' ' + f.n + ' 处').join('、')));
-        if (ref.forms?.length) frequency.append(element('p','归并词形（两卷合计）：' + ref.forms.map(f => f.surface + ' ' + f.n).join('、')));
-        frequency.append(element('small','旧统考参考 ' + ref.counts.I_legacy + ' 次。' + ref.coverage.legacy));
-        resources.append(frequency);
-      } else if (hasContrast) {
-        resources.append(element('p', '词频暂不可用。'));
-      }
-      if (resources.childElementCount) {
-        if (entries.length > 1) resources.prepend(element('h4',head));
-        extras.append(resources);
-      }
+      appendFrequency(resources, entry, hasContrast);
+      extras.append(resources);
     }
   }
 

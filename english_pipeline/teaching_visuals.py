@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import html
 import re
+import sqlite3
 from pathlib import Path
 from typing import Any
+from unicodedata import normalize
 
 from .answer_safety import contains_answer_signal
 from .errors import PipelineError, ValidationError
@@ -62,7 +64,55 @@ CASE_FIELDS = {
 }
 
 
-def _scope(repo: Path, case: dict) -> dict:
+def _require_question_request(repo, source, case, language_context, language_request):
+    """Bind an indexed question to a current language request, never an answer grant."""
+    from . import article_workspace as workspace
+    from .article_sections import question_language_request, question_language_text
+    from .expression_receipts import Conversation, live_session
+    from .question_scope import _targets
+
+    question = case.get("question_id")
+    tab = case["unit_id"].removeprefix(f"{question}-")
+    allowed_tabs = {"A", "B", "C", "D"} if case["source_kind"] == "option" else {"STEM"}
+    if (not isinstance(question, str) or not re.fullmatch(r"Q[1-9]\d*", question)
+            or case["unit_id"] != f"{question}-{tab}"
+            or tab not in allowed_tabs):
+        raise ValidationError("exact_question_item_required")
+    if language_context is None:
+        session = live_session(None)
+        ctx, root = Conversation(session), workspace.RUNTIME
+    else:
+        ctx = language_context
+        session, root = ctx.session, ctx.root
+    current = ctx.current_user()
+    body = question_language_text(current).strip()
+    quote = body
+    if language_request is not None:
+        if not isinstance(language_request, dict) or language_request.get("message_id") != current["message_id"]:
+            raise ValidationError("current_language_request_required")
+        quote = language_request["text"]
+    source_id = source["source_id"]
+    min_line = current["metadata"]["rollout_line"]
+    if workspace.path_for(root, source_id).is_file():
+        with workspace.database(root, source_id) as db:
+            state = workspace.head(db)
+            if (not state or state["session"] != session or state["active_unit_id"] != question
+                    or any(source.get(k) != state["binding"].get(k) for k in state["binding"])):
+                raise ValidationError("current_question_scope_required")
+            section = workspace.saved_section(db, state, question)
+            if min_line < state["start_line"] or min_line <= section.get("since_line", -1):
+                raise ValidationError("current_question_scope_required")
+    elif not (re.search(rf"(?<![A-Za-z0-9_-]){re.escape(source_id)}(?![A-Za-z0-9_-])", body)
+              and re.search(rf"(?<![A-Za-z0-9]){question}(?![0-9])", body, re.I)):
+        # Without a live article the user's own request must identify its source too.
+        raise ValidationError("current_question_scope_required")
+    if _targets(normalize("NFKC", body), numbered=False) != {tab}:
+        raise ValidationError("exact_question_item_required")
+    change = {"unit": question, "evidence": {"message_id": current["message_id"], "quote": quote}}
+    question_language_request(ctx, change, case["sentence"], min_line, tab, question)
+
+
+def _scope(repo: Path, case: dict, *, language_context=None, language_request=None) -> dict:
     if not isinstance(case, dict) or case.keys() - CASE_FIELDS:
         raise ValidationError("unexpected_timeline_payload")
     source_id, unit_id = case["source_id"], case["unit_id"]
@@ -92,8 +142,10 @@ def _scope(repo: Path, case: dict) -> dict:
                 or unit.get("question_id") != question_id):
             raise ValidationError("current_unit_identity_mismatch")
         source_id = source["source_id"]
-        if question_id and context:
-            raise ValidationError("question_timeline_uses_only_the_named_language_unit")
+        if kind in {"question", "option"}:
+            if context:
+                raise ValidationError("question_timeline_uses_only_the_named_language_unit")
+            _require_question_request(repo, source, case, language_context, language_request)
         if context:
             record = query(repo / DEFAULT_OUTPUT, repo_root=repo, source_id=source_id)
             paragraphs = (p["text"] for p in record["paragraphs"] if p["paragraph_id"] == unit.get("paragraph_id"))
@@ -158,14 +210,16 @@ def _card(case: dict, scope: dict, index: int) -> str:
             f'<p class="scope">{locator}</p></details></article>')
 
 
-def render(repo: Path, cases: list[dict], output: Path | None, inline_root: Path | None, *, lesson_page: bool = False) -> dict:
+def render(repo: Path, cases: list[dict], output: Path | None, inline_root: Path | None, *, lesson_page: bool = False,
+           language_context=None, language_request=None) -> dict:
     if lesson_page and inline_root is None:
         raise ValidationError("--lesson-page requires the chat's inline root")
     base = {"schema_version": RECEIPT_SCHEMA, "formal_write_count": 0, "learning_event_write_count": 0}
     if not isinstance(cases, list) or len(cases) not in (1, 2):
         return {**base, "status": "text_fallback", "reason": "one_or_two_explicit_cases_required"}
     try:
-        scopes = [_scope(repo, case) for case in cases]
+        scopes = [_scope(repo, case, language_context=language_context, language_request=language_request)
+                  for case in cases]
         if len(cases) == 2 and not (
             cases == example_cases() or (all(s["question_id"] is None for s in scopes) and scopes[0] == scopes[1])
         ):
@@ -173,7 +227,7 @@ def render(repo: Path, cases: list[dict], output: Path | None, inline_root: Path
         notes = [note for case in cases if (note := _explain(case))]
         if notes:
             return {**base, "status": "text_fallback", "reason": "unsupported_or_unconfirmed_interval", "text": notes}
-    except (PipelineError, OSError, KeyError, TypeError, ValueError) as exc:
+    except (PipelineError, OSError, sqlite3.Error, KeyError, TypeError, ValueError) as exc:
         reason = str(exc) if isinstance(exc, ValidationError) and re.fullmatch("[a-z_]+", str(exc)) else "current_source_unverifiable"
         return {**base, "status": "text_fallback", "reason": reason}
     if (output is None or not output.is_absolute() or output.is_symlink() or output.suffix != ".html"

@@ -104,7 +104,48 @@ def chat_link(root, key, ready):
     return url
 
 
-def present(rec, root, state, *, mode="update_only", operation_id, anchor=None, home=None):
+def fallback_text(state, page, anchor=None, tab=None, *, root=None, block_id=None):
+    """Use only the requested public unit from this exact, still-authorized revision."""
+    if (not isinstance(page, dict) or type(page.get("revision")) is not int
+            or type(state.get("revision")) is not int or any(
+                page.get(k) != state.get(k) or not state.get(k)
+                for k in ("entity_key", "revision", "content_hash", "source_version", "attempt_id", "access_epoch"))):
+        return None
+    unit = anchor or page.get("active_unit_id")
+    section = next((s for s in page.get("sections", ()) if s.get("id") == unit), None)
+    if not section:
+        return None
+    if "tabs" in section:
+        tab = tab or section.get("active_tab") or "STEM"
+        original = section["tabs"].get(tab)
+    else:
+        original = section.get("text")
+        tab = None
+    if not original:
+        return None
+    # Do not copy whole projected questions, other tabs, attempts or review answers.
+    allowed = {"question_language"} if tab else {"explanation", "hint", "structure", "translation", "vocabulary"}
+    details = [{"role": b["role"], "text": b["text"]} for b in section.get("blocks", ())
+               if b.get("role") in allowed and b.get("tab") == tab and b.get("text")]
+    if root is not None and not any(row["role"] == "translation" for row in details):
+        from .article_figures import SENTENCE_PAYLOAD, read_figure
+        selected = (tab + "-" + block_id) if tab and block_id else block_id
+        figure = next((b.get("figure") for b in reversed(section.get("blocks", ()))
+                       if b.get("role") == ("question_language" if tab else "figure") and b.get("tab") == tab
+                       and b.get("figure") and (not selected or b["id"] == selected)), None)
+        if figure:
+            try:
+                payloads = SENTENCE_PAYLOAD.findall(read_figure(root, figure).decode())
+                model = json.loads(payloads[0]) if len(payloads) == 1 else {}
+                if model.get("sentence") == original and model.get("translation") and not model.get("translation_protected"):
+                    details.append({"role": "translation", "text": model["translation"]})
+            except (ValidationError, OSError, ValueError, TypeError, KeyError):
+                pass  # Keep the verified original even if its figure needs repair.
+    return {"unit_id": unit, "revision": page["revision"], "text": original, "details": details,
+            **({"tab": tab} if tab else {})}
+
+
+def present(rec, root, state, *, mode="update_only", operation_id, anchor=None, home=None, tab=None, block_id=None):
     key = checked_key(state["entity_key"])
     checked_key(operation_id)
     route = descriptor(rec)["entity_route_template"].format(entity_key=key)
@@ -114,15 +155,43 @@ def present(rec, root, state, *, mode="update_only", operation_id, anchor=None, 
     reply = {k:req[k] for k in ("protocol","subject","entity_key","operation_id")}
     reply.update(canonical_url=origin(rec)+route,requested_revision=state["revision"],observed_revision=None,
                  checks={k:"not_checked" for k in CHECKS},errors=[])
+    safe = None
+
+    def fallback(receipt):
+        if receipt["checks"]["served"] != "pass" or (anchor and safe is None):
+            return receipt
+        try:
+            folder = root / "synthetic" if key.startswith("SYN-") else root
+            page = safe if safe is not None else read_http(rec, route + "/projection")
+            text = fallback_text(state, page, anchor, tab, root=folder, block_id=block_id)
+        except (OSError, ValueError, TypeError, KeyError, ValidationError):
+            text = None
+        if not text:
+            return receipt
+        result = {**receipt, "text_fallback": text, "link_status": "served"}
+        if "chat_link" not in result and "chat_link_status" not in result:
+            try:
+                available = manifest(home or display_home())
+                if (available or {}).get("link_argv"):
+                    result["chat_link"] = chat_link(root, key, available)
+            except (ValidationError, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+                result["chat_link_status"] = "unavailable"
+        return result
+
     def fail(code):
-        return {**reply,"errors":[code]}
+        failure = {**reply, "errors": [code]}
+        if code in ("invalid_present_mode", "scope_expired", "revision_conflict", "service_identity_mismatch",
+                    "focus_outside_scope", "invalid_opener_receipt"):
+            return failure
+        return fallback(failure)
     if mode not in ("update_only","present"):
         return fail("invalid_present_mode")
     try:
         actual = read_http(rec,route + "/revision")
         if scope(actual) != req["expected_scope"]:
             return fail("scope_expired")
-        if actual["revision"] != state["revision"] or actual["content_hash"] != state["content_hash"]:
+        if (type(actual["revision"]) is not int or type(state["revision"]) is not int
+                or actual["revision"] != state["revision"] or actual["content_hash"] != state["content_hash"]):
             return fail("revision_conflict")
         reply.update(observed_revision=actual["revision"])
         reply["checks"].update(saved="pass",served="pass")
@@ -161,7 +230,7 @@ def present(rec, root, state, *, mode="update_only", operation_id, anchor=None, 
                 observed["chat_link"] = chat_link(root,key,ready)
             except (ValidationError,OSError,subprocess.SubprocessError):
                 observed["chat_link_status"] = "unavailable"
-        return observed
+        return fallback(observed) if observed["errors"] else observed
     except ValidationError as exc:
         return fail(str(exc))
     except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError):

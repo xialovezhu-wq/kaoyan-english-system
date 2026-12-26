@@ -53,15 +53,24 @@
   }
 
   function anchorFor(control) {
-    const column = control.closest(".lesson-columns");
-    if (column) {
-      const active = control.closest(".sentence-detail:not([hidden])") ||
-        [...column.querySelectorAll(".sentence-detail:not([hidden])")]
-          .find(section => section.closest(".lesson-columns") === column);
-      return active?.querySelector(":scope > .sentence-detail-header") ||
-        column.querySelector("[data-structure]");
+    // Stay in the clicked cell, including nested example maps. The detail panel can
+    // belong to a different word or disappear when this same tile is toggled off.
+    const cell = control.closest(".viz-tile,.sentence-inline,.sentence-part,.sentence-detail-header,.point-header,.contrast-card,.exam-toggle,.review-word");
+    if (cell) return cell;
+    if (control.closest("p[data-sentence]")) return control;
+    return control.closest("p,h4,h5,li,.word-entry,.review-chip") || control;
+  }
+
+  function verifiedCounts(row, requested) {
+    if (typeof row?.form !== "string" || row.form.toLowerCase() !== requested.toLowerCase() ||
+        !Number.isSafeInteger(row.hits) || row.hits < 0 || !row.years ||
+        typeof row.years !== "object" || Array.isArray(row.years)) return null;
+    let total = 0;
+    for (const [year, hits] of Object.entries(row.years)) {
+      if (!/^20(?:1[0-9]|2[0-6])$/.test(year) || !Number.isSafeInteger(hits) || hits < 1) return null;
+      total += hits;
     }
-    return control.closest("p,li,.word-entry,.review-chip") || control.parentElement;
+    return total === row.hits ? row : null;
   }
 
   function node(tag, text, cls) {
@@ -74,7 +83,8 @@
   function paint(job, entries) {
     if (job !== current || !job.panel.isConnected) return;
     job.panel.replaceChildren(node("div", "英一阅读 A 正文 · 2010–2026", "exam-frequency-scope"));
-    entries.forEach((row, i) => {
+    job.forms.forEach((requested, i) => {
+      const row = verifiedCounts(entries?.[i], requested);
       const item = node("div", "", "exam-frequency-entry");
       const label = job.forms.length > 1 ? (i === 0 ? "单词 " : "整组 ") : "";
       item.append(node("strong", label + job.forms[i] + " · " + (row ? "原样 " + row.hits + " 次" : "词频暂不可用")));
@@ -108,8 +118,8 @@
   function show(control, values) {
     const forms = [...new Set(values.map(v => typeof v === "string" && form(v)).filter(Boolean))];
     const anchor = anchorFor(control);
-    if (!forms.length || !anchor?.getClientRects().length) return;
     clear();
+    if (!forms.length || !anchor?.getClientRects().length) return;
     const panel = node("div", "正在查真题词频", "exam-reading-frequency");
     panel.setAttribute("role", "status");
     anchor.after(panel);
@@ -125,12 +135,16 @@
   document.addEventListener("click", event => {
     if (!(event.target instanceof Element) || event.target.closest(".exam-reading-frequency")) return;
     const word = event.target.closest(".lookup-word,.word-lookup,.word-form");
-    const chunk = event.target.closest('[data-node-id][lang="en"],.sentence-detail-title [lang="en"],.sentence-part [lang="en"]');
+    const selector = '[data-node-id][lang="en"],.sentence-detail-title [lang="en"],.sentence-part [lang="en"]';
+    // Selecting a diagram node may redraw the spelling before the event bubbles.
+    const chunk = event.target.closest(selector) ||
+      event.composedPath?.().find(el => el instanceof Element && el.isConnected && el.matches(selector));
     if (!word && !chunk) {
       clear();
       return;
     }
-    const control = word || chunk;
+    const control = word?.isConnected === false ? chunk : word || chunk;
+    if (!control) return clear();
     const picked = word ? word.dataset.word || word.textContent : pointWord(control, event);
     show(control, [picked, chunk?.textContent]);
   });
@@ -145,7 +159,8 @@
         clearTimeout(current.timeout);
         paint(current, event.data.entries);
       } else if (event.data?.type === "english-focus-word") {
-        const title = document.querySelector('.sentence-detail:not([hidden]) .sentence-detail-title [lang="en"]');
+        const title = document.querySelector('.sentence-detail:not([hidden]) .word-entry[data-focus="true"] h4') ||
+          document.querySelector('.sentence-detail:not([hidden]) .sentence-detail-title [lang="en"]');
         if (title) show(title, [event.data.form]);
       }
     });
