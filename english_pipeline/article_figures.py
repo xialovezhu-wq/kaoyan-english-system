@@ -190,7 +190,44 @@ def read_figure(root, digest):
     return data
 
 
-def reading_lookup_texts(model):
+# Only the corresponding template renders both sides of these cards. The
+# per-payload marker lets immutable older figures keep their original scope.
+_HISTORY_CARDS = "<!--reading-history-contrasts-v1-->\n"
+
+
+def _history_lookup_texts(node, *, cards):
+    """Match showHistory's eligibility and the fields appendComparison actually displays."""
+    observation = node.get("personal_observation") or {}
+    match = re.fullmatch(r"(?:word|phrase):(.+)", observation.get("key") or "")
+    if not match:
+        return
+    term = match[1]
+    words = node.get("vocabulary") or []
+    if len(words) > 1 and not any(term.lower() == (word.get(key) or "").lower()
+                                  for word in words for key in ("item", "source_form")):
+        return
+    if observation.get("scope_match") == "other_article" and not (
+            observation.get("source_article") and observation.get("study_date")):
+        return
+    yield term
+    yield from (observation.get(field) or "" for field in ("first_attempt", "correction"))
+    if observation.get("followup_status") in ("prompted", "independent", "self_corrected"):
+        yield observation.get("later_observation") or ""
+    contrasts = observation.get("contrasts") or []
+    if not cards:
+        if contrasts and not observation.get("correction"):
+            yield contrasts[0].get("distinction") or contrasts[0].get("target_meaning") or ""
+        return
+    for pair in contrasts:
+        fields = (("target_text", "target_translation", "text", "translation") if pair.get("target_text")
+                  else ("target", "target_meaning", "other", "other_meaning"))
+        sides = [pair.get(key) for key in fields]
+        if all(isinstance(value, str) and value for value in sides):
+            yield from sides
+            yield pair.get("distinction") or ""
+
+
+def reading_lookup_texts(model, *, history_cards=False):
     """Yield the public text rendered in the figure's word lookup regions."""
     yield model["sentence"]
     for node in model["nodes"]:
@@ -202,35 +239,37 @@ def reading_lookup_texts(model):
         for comparison in node.get("comparisons", []):
             yield from (comparison.get(field, "") for field in
                         ("target_text", "target_translation", "text", "translation", "distinction"))
-        observation = node.get("personal_observation") or {}
-        yield observation.get("key", "").partition(":")[2]
-        yield from (observation.get(field) or "" for field in ("first_attempt", "correction"))
-        if observation.get("followup_status") in ("prompted", "independent", "self_corrected"):
-            yield observation.get("later_observation") or ""
-        contrasts = observation.get("contrasts") or []
-        if contrasts and not observation.get("correction"):
-            yield contrasts[0].get("distinction") or contrasts[0].get("target_meaning") or ""
+        if not (model.get("relation_only") or model.get("translation_protected")
+                or any(p.get("translation_protected") for p in node.get("parts", []))):
+            yield from _history_lookup_texts(node, cards=history_cards)
         for entry in [*node.get("vocabulary", []), *node.get("comparison_vocabulary", [])]:
             yield from (entry.get(field, "") for field in
                         ("source_form", "context_meaning", "user_translation", "sense_cue"))
             for use in entry.get("exam_usages", []):
                 yield from (use[field] for field in ("example", "translation"))
-                yield from reading_lookup_texts(use["diagram"])
+                yield from reading_lookup_texts(use["diagram"], history_cards=history_cards)
             for sense in entry.get("meanings", []):
                 yield from (sense.get(field, "") for field in ("pos", "meaning", "cue", "example", "translation"))
             ref = entry.get("reference") or {}
             if ref.get("status") == "ready" and ref.get("counts"):
-                yield ref.get("item") or entry["item"]
-                yield from ref.get("coverage", {}).values()
+                yield ref.get("item") or entry.get("item", "")
+                coverage = ref.get("coverage")
+                if isinstance(coverage, dict):
+                    yield from (coverage.get(key) or "" for key in ("I", "II", "legacy"))
                 yield from (form["surface"] for form in ref.get("forms", []) + ref.get("ambiguous_forms", []))
         if "breakdown" in node:
-            yield from reading_lookup_texts(node["breakdown"])
+            yield from reading_lookup_texts(node["breakdown"], history_cards=history_cards)
 
 
 def reading_figure_has_word(figure, word):
-    return any(word in re.findall(r"[A-Za-z]+(?:['-][A-Za-z]+)*", text.replace("’", "'"))
-               for payload in SENTENCE_PAYLOAD.findall(figure.decode())
-               for text in reading_lookup_texts(json.loads(payload)) if isinstance(text, str))
+    html = figure.decode()
+    for payload in SENTENCE_PAYLOAD.finditer(html):
+        cards = html.endswith(_HISTORY_CARDS, 0, payload.start())
+        texts = reading_lookup_texts(json.loads(payload[1]), history_cards=cards)
+        if any(word in re.findall(r"[A-Za-z]+(?:['-][A-Za-z]+)*", text.replace("’", "'"))
+               for text in texts if isinstance(text, str)):
+            return True
+    return False
 
 
 def refresh_sentence_figure(ctx, section, src, change, source_id):
