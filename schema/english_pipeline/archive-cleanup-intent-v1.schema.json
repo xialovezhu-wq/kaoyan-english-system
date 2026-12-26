@@ -14,6 +14,8 @@
     "archive_relative_path": {"type": "string"},
     "archive_receipt_path": {"type": "string"},
     "archive_receipt_sha256": {"$ref": "#/$defs/sha256"},
+    "writer_receipt_path": {"type": "string"},
+    "writer_receipt_sha256": {"$ref": "#/$defs/sha256"},
     "locator_path": {"type": "string"},
     "locator_sha256": {"$ref": "#/$defs/sha256"},
     "display_closure_receipt_id": {"type": "string"},

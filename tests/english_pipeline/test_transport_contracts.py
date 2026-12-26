@@ -8,8 +8,9 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from english_pipeline.constants import MASTER_TYPES, STRONG_A_EVIDENCE
+from english_pipeline.constants import MASTER_HEADER, MASTER_TYPES, STRONG_A_EVIDENCE
 from english_pipeline.errors import ValidationError
+from english_pipeline.formal import serialize_csv
 from english_pipeline.learning_state import formal_versions
 from english_pipeline.packages import create_conversation_package
 from english_pipeline.transport_contracts import REFERENCE_VERSION
@@ -313,7 +314,17 @@ class TransportContractTests(unittest.TestCase):
                 broken.write_bytes(zipped({**files, "manifest.json": canonical_bytes(changed)}))
                 self.rejected_by_both(broken, {**manifest, "input_zip_sha256": file_sha256(broken)}, outgoing, state=state)
 
-    def proposals(self):
+    def proposals(self, *, bank_item="open to dispute"):
+        # The issuer and importer share this real, synthetic formal revision.
+        bank_file = self.repo / "bank/master_bank.csv"
+        if bank_item is not None:
+            bank_row = dict.fromkeys(MASTER_HEADER, "")
+            bank_row.update(id="20260820-001", date="2026-08-20", type="词组", item=bank_item,
+                            source_article="source.md", source_sentence="The finding remains open to dispute.",
+                            meaning="contestable", usage="open to dispute", writing_value="一般",
+                            appear_count=1, last_seen="2026-08-20")
+            bank_file.write_bytes(serialize_csv([bank_row], MASTER_HEADER))
+        self.snapshot["formal_version"] = object_sha256(formal_versions(self.repo))
         path = "context/personal-summary/current.json"
         context = canonical_bytes({"routes": {"synthetic": "phrase:open to dispute"}})
         study, _, outgoing = self.delivery(context={path: context})
@@ -330,7 +341,7 @@ class TransportContractTests(unittest.TestCase):
         history = dict(origin="input_context", path=path, sha256=bytes_sha256(context), locator="#/routes/synthetic")
         summary = dict(key="phrase:open to dispute", aliases=[], visibility="answer_free", teaching_hint="Check context.",
                        episodes=[episode], history_refs=[history])
-        bank = dict(origin="study_library", path="bank/master_bank.csv", sha256="e" * 64,
+        bank = dict(origin="study_library", path="bank/master_bank.csv", sha256=file_sha256(bank_file),
                     source_commit=self.snapshot["source_commit"], locator="row:20260820-001")
         vocab = dict(item="open to dispute", pos="phrase", article_meaning="contestable", priority="A",
                      priority_reason="Main claim", source_id=item["source_id"], source_article="source.md",
@@ -355,16 +366,16 @@ class TransportContractTests(unittest.TestCase):
         result = prepare_return(self.repo, self.state, valid)
         for name, payload in outgoing.items():
             self.assertEqual((Path(result["original_directory"]) / name).read_bytes(), payload)
-        original, _ = checked_zip(study)
+        original, members = checked_zip(study)
         original["packages"][0]["formal_status"] = "already_formal"
         advice = json.loads(outgoing["advice.json"])
         advice["items"][0].update(formal_status="already_formal", decision="already_formal", actions=[])
-        items = validate_return(original, {**outgoing, "advice.json": canonical_bytes(advice)})
+        items = validate_return(original, {**outgoing, "advice.json": canonical_bytes(advice)}, original_files=members)
         self.assertEqual(items[0]["decision"], "already_formal")
 
     def test_vocabulary_scope_accepts_supported_tiers_and_deferrals(self):
         study, _, outgoing = self.proposals()
-        original, _ = checked_zip(study)
+        original, members = checked_zip(study)
         name = "vocab-export-draft.json"
         draft = json.loads(outgoing[name])
         item, = draft["items"]
@@ -379,8 +390,15 @@ class TransportContractTests(unittest.TestCase):
                 row = dict(item, priority=priority, effective_status=status, export_decision=decision, example_status=example)
                 if decision == "needs_context":
                     row.update(history_refs=[], source_sentence=None, existing_bank_id=None, match_status="needs_context")
+                elif status in ("reactivated", "review_excluded", "mastered"):
+                    with self.assertRaisesRegex(ValueError, "ledger locator"):
+                        validate_return(original, {**outgoing, name: canonical_bytes({**draft, "items": [row]})},
+                                        original_files=members)
+                    ledger = {**item["history_refs"][0], "path": "bank/review_exclusion_ledger.jsonl",
+                              "sha256": "f" * 64, "locator": "event:synthetic-" + status}
+                    row["history_refs"] = [*row["history_refs"], ledger]
                 data = canonical_bytes({**draft, "items": [row]})
-                self.assertEqual(len(validate_return(original, {**outgoing, name: data})), 2)
+                self.assertEqual(len(validate_return(original, {**outgoing, name: data}, original_files=members)), 2)
 
     def test_proposals_cannot_supply_local_authority_or_unbound_references(self):
         study, valid, outgoing = self.proposals()

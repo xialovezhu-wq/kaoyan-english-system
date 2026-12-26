@@ -22,12 +22,13 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from scripts.build_english_web_return import (ADVICE_SCHEMA, BUNDLE_SCHEMA, CONTRACT, DRAFTS, RETURN_SCHEMA,
-                                              inventory, read_archive, validate_return)
+                                              TRANSCRIPT_GAP, inventory, read_archive, return_validation,
+                                              template_uncertainties, transcript_unavailable, validate_return)
 
 from .errors import PipelineError, ValidationError, IdempotencyConflict
 from .cold_storage import cold_artifacts, cold_directory, guard_write
 from .runtime_paths import REPO_ROOT, bridge_root
-from .transport_contracts import ENHANCEMENT, transport_files
+from .transport_contracts import ENHANCEMENT, frozen_vocab_history, transport_files
 from .packages import (validate_conversation_package, processed_package_sha256s,
                        create_conversation_package, validate_evidence_refs,
                        whole_article_unit_id)
@@ -72,9 +73,169 @@ def local_snapshot() -> dict[str, Any]:
         identity = snap.identity()
         return {"source_commit": identity["source_commit"],
                 "snapshot_id": identity.get("snapshot_id", identity["source_commit"]),
-                "publication_target": "local", "formal_version": fresh["current_formal_version"]}
+                "publication_target": identity.get("publication_target", "local"),
+                "formal_version": fresh["current_formal_version"]}
     finally:
         store.close()
+
+
+def _freeze_targets(repo: Path, snapshot: dict[str, Any], *, published: bool) -> dict[str, Any]:
+    """Bind the local lookup index to the same formal revision as the exported captures."""
+    from .formal import validate_sentence_patterns_text
+    from .learning_state import formal_versions
+
+    if (not isinstance(snapshot, dict) or snapshot.get("publication_target") != "local"
+            or not isinstance(snapshot.get("source_commit"), str)
+            or not re.fullmatch(r"[a-f0-9]{40}(?:[a-f0-9]{24})?", snapshot["source_commit"])
+            or snapshot.get("snapshot_id") != snapshot["source_commit"]
+            or snapshot.get("formal_version") != object_sha256(formal_versions(repo))):
+        raise ValidationError("bundle requires a current local formal_version and matching source_commit/snapshot_id")
+    history = frozen_vocab_history(repo, snapshot["source_commit"])
+    patterns = validate_sentence_patterns_text((repo / "bank/sentence_patterns.md").read_text(encoding="utf-8"))
+    if snapshot["formal_version"] != object_sha256(formal_versions(repo)):
+        raise ValidationError("FORMAL_CHANGED_DURING_BUNDLE: formal targets changed while freezing")
+    return {**history, "formal_version": snapshot["formal_version"], "sentence_pattern_ids": patterns["ids"],
+            "publication_verified": published}
+
+
+def _read_targets(state: Path, original: dict[str, Any]) -> dict[str, Any] | None:
+    digest = original.get("frozen_targets_sha256")
+    if "frozen_targets_sha256" not in original:
+        return None  # Historical ZIPs were sealed without a local target index.
+    if not isinstance(digest, str) or not SHA.fullmatch(digest):
+        raise ValidationError("invalid frozen web target index digest")
+    path = state / "web-review/frozen-targets" / digest / "targets.json"
+    data = path.read_bytes() if path.is_file() else b""
+    if not data or bytes_sha256(data) != digest:
+        raise ValidationError("frozen web target index is missing or changed")
+    targets = json.loads(data)
+    if (targets["formal_version"] != original["snapshot"]["formal_version"]
+            or targets["source_commit"] != original["snapshot"]["source_commit"]):
+        raise ValidationError("frozen web target index belongs to a different snapshot")
+    return targets
+
+
+def _target_refs(action: dict):
+    kind = action["action_type"]
+    if kind == "master_bank_update":
+        yield "bank", action["record_id"]
+    elif kind == "sentence_pattern_merge":
+        yield "sentence_pattern_ids", action["existing_sp_id"]
+    elif kind == "mastered_insert":
+        if not isinstance(action["row"], dict):
+            raise ValidationError("invalid mastery target row")
+        if matched := action["row"].get("matched_id"):
+            yield "bank", matched
+    elif kind in {"review_exclusion_append", "review_reactivation_append"} and action["bank_id"]:
+        yield "bank", action["bank_id"]
+    elif kind == "learning_event_append":
+        event = action["event"]
+        for field in ("bank_ids", "sentence_pattern_ids", "concept_ids"):
+            if not isinstance(event, dict) or not isinstance(event.get(field, []), list):
+                raise ValidationError("invalid learning event target list")
+            for value in event.get(field, []):
+                if field != "concept_ids":
+                    yield ("bank" if field == "bank_ids" else field), value
+                elif isinstance(value, str) and value.startswith(("bank:", "sp:")):
+                    namespace, _, target = value.partition(":")
+                    yield ("bank" if namespace == "bank" else "sentence_pattern_ids"), target
+
+
+def _action_targets(items: list[dict]):
+    """Yield formal references in returned advice, before any local reviewer edits."""
+    for item in items:
+        for action in item["actions"]:
+            yield from _target_refs(action)
+
+
+def _check_local_targets(repo: Path, version: str, ordered_items: list[dict]) -> None:
+    """Reject only impossible references. The native writer decides all new IDs."""
+    from .constants import MASTER_HEADER
+    from .formal import SP_HEADING_RE, read_csv
+    from .learning_state import formal_versions
+
+    may_create, required = set(), []
+    for item in ordered_items:
+        for action in item["actions"]:
+            kind = action.get("action_type")
+            if kind == "master_bank_insert":
+                may_create.add("bank")
+            elif kind == "sentence_pattern_append":
+                may_create.add("sentence_pattern_ids")
+            elif kind in {"master_bank_update", "sentence_pattern_merge", "learning_event_append"}:
+                required.extend((key, value) for key, value in _target_refs(action) if key not in may_create)
+    if not required:
+        return
+    known = {}
+    for key in {key for key, _ in required}:
+        if key == "bank":
+            known[key] = {r["id"] for r in read_csv(repo / "bank/master_bank.csv", MASTER_HEADER)}
+        else:
+            text = (repo / "bank/sentence_patterns.md").read_text(encoding="utf-8")
+            known[key] = {match[1] for match in SP_HEADING_RE.finditer(text)}
+    if object_sha256(formal_versions(repo)) != version:
+        raise ValidationError("LOCAL_REVIEW_STALE: formal values changed during target verification")
+    for key, value in required:
+        if not isinstance(value, str) or value not in known[key]:
+            raise ValidationError(f"LOCAL_REVIEW_TARGET_MISSING: {key} {value}")
+
+
+def _check_action_targets(repo: Path, original: dict, items: list[dict], targets: dict | None) -> None:
+    """A later local addition cannot retroactively justify a returned ID."""
+    for key, value in _action_targets(items):
+        if targets is None:
+            snap = original["snapshot"]
+            targets = _freeze_targets(repo, {"snapshot_id": snap["source_commit"],
+                                             "publication_target": "local", **snap}, published=False)
+        if not isinstance(value, str) or value not in targets[key]:
+            raise ValidationError(f"unknown frozen {key} target: {value}")
+
+
+def _missing_legacy_proof(root: Path, original: dict, manifest: dict, return_sha: str, items: list[dict]):
+    if "frozen_targets_sha256" in original or not any(_action_targets(items)):
+        return None
+    expected = {"input_zip_sha256": manifest["input_zip_sha256"], "return_zip_sha256": return_sha,
+                "formal_version": original["snapshot"]["formal_version"], "source_commit": manifest["source_commit"]}
+    path = root / "legacy-targets.json"
+    if not path.is_file():
+        return expected
+    if load_json(path) != expected:
+        raise ValidationError("legacy target verification differs from the frozen pair")
+    return None
+
+
+def _historical_readback(receipt: dict) -> dict:
+    return {**receipt, "read_only": True, "formal_write_authorized": False,
+            "unverified_components": ["frozen_action_targets"]}
+
+
+def _sealed_bundle_manifest(state: Path, bid: str) -> dict:
+    root = state / "web-review/bundles" / bid
+    with zipfile.ZipFile(root / "study.zip") as archive:
+        original = archive.read("manifest.json")
+    if original != (root / "manifest.json").read_bytes():
+        raise ValidationError("external bundle manifest differs from the sealed study ZIP")
+    return json.loads(original)
+
+
+def _revalidate_old_targets(repo: Path, state: Path, original: dict, manifest: dict, items: list[dict]) -> None:
+    study = state / "web-review/bundles" / original["bundle_id"] / "study.zip"
+    if original["bundle_id"] != manifest["bundle_id"] or file_sha256(study) != manifest["input_zip_sha256"]:
+        raise ValidationError("historical target verification requires the exact original study ZIP")
+    _check_action_targets(repo, original, items, None)
+
+
+def _reopen_historical_return(root: Path, files: dict, expected: dict) -> dict:
+    """Reopen a pre-upgrade receipt without sealing new evidence or rerunning the prescreen."""
+    if ((root / "prepared.json").read_bytes() != canonical_bytes(expected)
+            or file_sha256(root / "return.zip") != expected["return_zip_sha256"]
+            or any((root / "original" / name).read_bytes() != data for name, data in files.items())):
+        raise ValidationError("historical preparation differs from the original return bytes")
+    template = load_json(root / "review.template.json")
+    if (template.get("schema_version") != "english_local_web_review_v1"
+            or template.get("return_id") != expected["return_id"]):
+        raise ValidationError("historical review template belongs to another return")
+    return _historical_readback(expected)
 
 
 def package_root(state: Path, repo: Path, package_id: str) -> Path:
@@ -162,8 +323,28 @@ def _capture_order(row: dict[str, Any]):
     return row["study_date"], created, row["package_id"]
 
 
+def _article_bindings(repo: Path) -> dict[str, dict]:
+    """Index the verified catalog once, including aliases, while retaining standalone IDs."""
+    from .sources import build_source_catalog, package_article_ids
+    bindings = {}
+    for entry in build_source_catalog(repo, skip_unregistered=True)["entries"]:
+        for name in package_article_ids(entry):
+            if name in bindings:
+                raise ValidationError("article source identifiers overlap another catalog entry")
+            bindings[name] = entry
+    return bindings
+
+
+def _group_source(bindings: dict, source_id: str | None, package_id: str) -> str:
+    return bindings[source_id]["source_id"] if source_id in bindings else source_id or package_id
+
+
 def select_bundle_roots(repo: Path, state: Path, *, date: str | None = None, source_id: str | None = None,
-                        package_ids: list[str] | None = None):
+                        package_ids: list[str] | None = None, bindings: dict | None = None):
+    from .sources import package_belongs_to_article
+    if bindings is None:
+        bindings = _article_bindings(repo)
+    requested = bindings.get(source_id, {"source_id": source_id})
     requested_date = date
     date = day(date)
     ids = list(dict.fromkeys(package_ids or []))
@@ -189,8 +370,11 @@ def select_bundle_roots(repo: Path, state: Path, *, date: str | None = None, sou
         m = validate_conversation_package(root)
         if not package_ids and requested_date and m["study_date"] != requested_date:
             raise ValidationError("daily bundle accidentally includes another study date")
-        if source_id and m["source_identity"].get("source_id") != source_id:
+        identity = m["source_identity"]
+        if source_id and not package_belongs_to_article(identity, requested):
             continue
+        if not source_id and (binding := bindings.get(identity.get("source_id"))):
+            package_belongs_to_article(identity, binding)  # Raises on a version conflict.
         roots.append(root)
         if not package_ids:
             order[root] = _capture_order(m)
@@ -300,15 +484,20 @@ def web_reference_files(repo: Path, state: Path) -> dict[str, bytes]:
 @cold_artifacts("bundle")
 def bundle(repo: Path, state: Path, *, date: str | None = None, source_id: str | None = None,
            package_ids: list[str] | None = None, snapshot: dict[str, Any] | None = None,
-           part_prompt: str | None = None, reference_files: dict[str, bytes] | None = None) -> dict[str, Any]:
+           part_prompt: str | None = None, reference_files: dict[str, bytes] | None = None,
+           _bindings: dict | None = None, _targets: dict | None = None) -> dict[str, Any]:
     # An exact partition's date pins the ZIP identity, not a second study-day filter.
     requested_date = None if package_ids and part_prompt is not None else date
-    date, roots, legacy = select_bundle_roots(repo, state, date=date, source_id=source_id, package_ids=package_ids)
+    bindings = _article_bindings(repo) if _bindings is None else _bindings
+    date, roots, legacy = select_bundle_roots(repo, state, date=date, source_id=source_id,
+                                             package_ids=package_ids, bindings=bindings)
     if not roots:
         return {"status": "NOOP", "date": date,
                 "package_count": 0, "legacy_event_count": len(legacy), "zip_path": None,
                 "formal_write_count": 0, "reason": "No complete conversation packages in the requested scope"}
-    snapshot = snapshot or local_snapshot()
+    published = snapshot is None
+    snapshot = local_snapshot() if published else snapshot
+    targets = _freeze_targets(repo, snapshot, published=published) if _targets is None else _targets
     processed = processed_package_sha256s(state)
     files: dict[str, bytes] = {}
     rows, items = [], []
@@ -338,6 +527,16 @@ def bundle(repo: Path, state: Path, *, date: str | None = None, source_id: str |
             "study_date_filter": requested_date,
             "snapshot": snapshot, "packages": rows, "source_id_filter": source_id,
             "original_files": inventory(files)}
+    if validation := return_validation(files):
+        core["return_validation"] = validation
+        for item in items:
+            item["uncertainties"] = template_uncertainties(files, item, item["support_record"])
+    # Preserve a previously sealed ZIP exactly. Only an index digest travels with a new ZIP.
+    previous_id = "EN-BUNDLE-" + object_sha256(core)[:24].upper()
+    if not (state / "web-review/bundles" / previous_id / "study.zip").is_file():
+        digest = core["frozen_targets_sha256"] = object_sha256(targets)
+        index = cold_directory(state / "web-review/frozen-targets" / digest, "frozen-targets", digest)
+        jwrite(index / "targets.json", targets)
     bid = "EN-BUNDLE-" + object_sha256(core)[:24].upper()
     template = {"schema_version": ADVICE_SCHEMA, "bundle_id": bid,
                 "source_commit": snapshot["source_commit"], "items": items}
@@ -360,8 +559,11 @@ def bundle(repo: Path, state: Path, *, date: str | None = None, source_id: str |
     target_root = cold_directory(state / "web-review" / "bundles" / bid, "bundles", bid)
     target = target_root / "study.zip"
     immutable(target, zipped(files))
-    checked_zip(target)
+    if checked_zip(target)[0] != manifest:
+        raise ValidationError("study ZIP manifest readback differs")
     jwrite(target_root / "manifest.json", manifest)
+    if (target_root / "manifest.json").read_bytes() != files["manifest.json"]:
+        raise ValidationError("external bundle manifest differs from study ZIP")
     with exclusive_lock(state / "locks/formal.lock"):
         from .learning_state import formal_versions
         if object_sha256(formal_versions(repo)) != snapshot["formal_version"]:
@@ -371,7 +573,8 @@ def bundle(repo: Path, state: Path, *, date: str | None = None, source_id: str |
                 jwrite(state / "web-review/holds" / (row["package_id"] + ".json"),
                        {"package_id": row["package_id"], "package_sha256": row["package_sha256"]})
     return {"status": "READY", "bundle_id": bid, "date": date, "package_count": len(rows),
-            "article_count": len({r["source_id"] for r in rows}), "zip_path": str(target),
+            "article_count": len({_group_source(bindings, r["source_id"], r["package_id"]) for r in rows}),
+            "zip_path": str(target),
             "zip_sha256": file_sha256(target), "snapshot": snapshot,
             "web_project_url": os.environ.get("ENGLISH_WEB_PROJECT_URL"),
             "web_start_prompt": "按本包 WEB_INSTRUCTIONS.txt 和固定 source_commit 核对证据，按 manifest 的包范围返回 advice.zip。",
@@ -386,16 +589,20 @@ def bundle_parts(repo: Path, state: Path, *, date: str | None = None, source_id:
     """Partition complete captures, never build a giant aggregate ZIP first."""
     if min(max_packages, max_text_bytes, max_attachments, max_bytes) < 1:
         raise ValidationError("partition budgets must be positive")
-    packing_date, roots, legacy = select_bundle_roots(repo, state, date=date, source_id=source_id, package_ids=package_ids)
+    bindings = _article_bindings(repo)
+    packing_date, roots, legacy = select_bundle_roots(repo, state, date=date, source_id=source_id,
+                                                      package_ids=package_ids, bindings=bindings)
     if not roots:
         return {"status": "NOOP", "parts": [], "package_count": 0, "legacy_event_count": len(legacy), "formal_write_count": 0}
-    snapshot = snapshot or local_snapshot()
+    published = snapshot is None
+    snapshot = local_snapshot() if published else snapshot
+    targets = _freeze_targets(repo, snapshot, published=published)
     rows = []
     for root in roots:
         m = validate_conversation_package(root)
         content = package_files(root)
         rows.append({"package_id": m["package_id"], "package_sha256": m["package_canonical_sha256"],
-                     "source_id": m["source_identity"].get("source_id") or m["package_id"],
+                     "source_id": _group_source(bindings, m["source_identity"].get("source_id"), m["package_id"]),
                      "study_date": m["study_date"], "created_at": m["created_at"],
                      "text_bytes": sum(len(v) for k,v in content.items() if Path(k).suffix.lower() in {".json", ".txt", ".md", ".csv", ".jsonl"}),
                      "bytes": sum(map(len, content.values())), "attachments": len(m.get("attachments", []))})
@@ -414,6 +621,9 @@ def bundle_parts(repo: Path, state: Path, *, date: str | None = None, source_id:
         rows.sort(key=lambda r: (r["source_id"], _capture_order(r)))
         ordered = {**identity, "rows": rows, "package_order": "capture_time_v1"}
         collection_id = "EN-PARTS-" + object_sha256(ordered)[:24].upper()
+        if not (collections / collection_id).is_dir():
+            ordered["frozen_targets_sha256"] = object_sha256(targets)
+            collection_id = "EN-PARTS-" + object_sha256(ordered)[:24].upper()
     groups, current = [], []
     def oversized(group):
         return (len(group) > max_packages or sum(r["text_bytes"] for r in group) > max_text_bytes
@@ -444,7 +654,8 @@ def bundle_parts(repo: Path, state: Path, *, date: str | None = None, source_id:
             part_date = previous["date"]
             prompt = frozen["PART_PROMPT.txt"].decode("utf-8")
         result = bundle(repo, state, date=part_date, package_ids=sorted(group_ids) if legacy_order else group_ids,
-                        snapshot=snapshot, part_prompt=prompt, reference_files=references)
+                        snapshot=snapshot, part_prompt=prompt, reference_files=references,
+                        _bindings=bindings, _targets=targets)
         # A copy preserves the exact input ZIP hash used by the native return contract.
         immutable(jwrite_path, Path(result["zip_path"]).read_bytes())
         immutable(prompt_path, prompt.encode("utf-8"))
@@ -463,12 +674,30 @@ def bundle_parts(repo: Path, state: Path, *, date: str | None = None, source_id:
               "package_count": len(actual), "part_count": len(parts), "parts": parts,
               "legacy_event_count": len(legacy), "formal_write_count": 0}
     jwrite(destination / "manifest.json", result)
+    if (destination / "manifest.json").read_bytes() != canonical_bytes(result):
+        raise ValidationError("collection manifest readback differs")
+
+    def identities(records):
+        return [(r["package_id"], r["package_sha256"], r["study_date"]) for r in records]
+
+    for part, group in zip(parts, groups, strict=True):
+        study = Path(part["zip_path"])
+        prompt_bytes = Path(part["prompt_path"]).read_bytes()
+        if file_sha256(study) != part["zip_sha256"] or prompt_bytes != part["prompt"].encode("utf-8"):
+            raise ValidationError("collection ZIP or prompt readback differs")
+        reopened, members = checked_zip(study)
+        rows_in_zip_order = sorted(group, key=lambda r: r["package_id"]) if legacy_order else group
+        if (reopened["bundle_id"] != part["bundle_id"] or reopened["snapshot"] != snapshot
+                or members.get("PART_PROMPT.txt") != prompt_bytes
+                or identities(reopened["packages"]) != identities(rows_in_zip_order)):
+            raise ValidationError("collection part identity, coverage or paired prompt differs")
     return {**result, "manifest_path": str(destination / "manifest.json"),
             "web_project_url": os.environ.get("ENGLISH_WEB_PROJECT_URL")}
 
 
 @cold_artifacts("prepare_return")
 def prepare_return(repo: Path, state: Path, path: Path) -> dict[str, Any]:
+    from .learning_state import formal_versions
     manifest, files = checked_zip(path)
     if (manifest.get("schema_version") != RETURN_SCHEMA
             or manifest.get("subject") != "english" or manifest.get("contract_version") != CONTRACT):
@@ -477,38 +706,58 @@ def prepare_return(repo: Path, state: Path, path: Path) -> dict[str, Any]:
     if not isinstance(bid, str) or not re.fullmatch(r"EN-BUNDLE-[A-F0-9]{24}", bid):
         raise ValidationError("invalid original bundle ID")
     original_path = state / "web-review/bundles" / bid / "study.zip"
-    original = checked_zip(original_path)[0]
+    original, original_files = checked_zip(original_path)
     if manifest.get("input_zip_sha256") != file_sha256(original_path):
         raise ValidationError("return ZIP does not bind the original study ZIP bytes")
     if original.get("bundle_id") != bid:
         raise ValidationError("original bundle ID differs")
     try:
-        items = validate_return(original, files)
+        try:
+            targets = _read_targets(state, original)
+            if original.get("return_validation") and targets is None:
+                raise ValidationError("current web return requires its frozen local target index")
+        except ValidationError:
+            # An invalid wire document has the same diagnosis in the portable and local readers.
+            validate_return(original, files, original_files=original_files)
+            raise
+        # Even a caller-supplied snapshot has a local bank bound by the formal version.
+        # Publication provenance is separate from whether that bank is empty.
+        items = validate_return(original, files, original_files=original_files,
+                                verified_history=targets if original.get("return_validation") else None)
     except ValueError as exc:
         raise ValidationError(str(exc)) from exc
     if manifest.get("source_commit") != original["snapshot"]["source_commit"]:
         raise ValidationError("return uses a different MCP snapshot")
-    rid = "EN-RETURN-" + file_sha256(path)[:24].upper()
-    target = cold_directory(state / "web-review/returns" / rid, "returns", rid)
+    return_sha = file_sha256(path)
+    rid = "EN-RETURN-" + return_sha[:24].upper()
+    target = (state / "web-review/returns" / rid).absolute()
+    template_path = target / "review.template.json"
+    receipt = {"status": "PREPARED", "return_id": rid, "bundle_id": bid,
+               "return_zip_sha256": return_sha, "package_count": len(items),
+               "review_template": str(template_path), "original_directory": str(target / "original"),
+               "base_formal_version": original["snapshot"]["formal_version"], "formal_write_count": 0}
+    current_version = object_sha256(formal_versions(repo))
+    current = {"current_formal_version": current_version,
+               "formal_changed_since_web": current_version != receipt["base_formal_version"]}
+    legacy_proof = _missing_legacy_proof(target, original, manifest, return_sha, items)
+    if legacy_proof and (target / "prepared.json").is_file():
+        return {**_reopen_historical_return(target, files, receipt), **current}
+    if targets is not None or legacy_proof:
+        _check_action_targets(repo, original, items, targets)
+    target = cold_directory(target, "returns", rid)
     immutable(target / "return.zip", path.read_bytes())
+    if legacy_proof:
+        jwrite(target / "legacy-targets.json", legacy_proof)
     for name, data in files.items():
         immutable(target / "original" / name, data)
-    current_version = object_sha256(__import__("english_pipeline.learning_state", fromlist=["formal_versions"]).formal_versions(repo))
     template = {"schema_version": "english_local_web_review_v1", "return_id": rid,
                 "reviewed_formal_version": current_version,
                 "reviewer_model": "unknown", "items": [
                     {**i, "local_decision": "needs_user"} for i in items]}
-    template_path = target / "review.template.json"
     if not template_path.exists():
         jwrite(template_path, template)
-    result = {"status": "PREPARED", "return_id": rid, "bundle_id": bid,
-              "return_zip_sha256": file_sha256(path), "package_count": len(items),
-              "review_template": str(template_path), "original_directory": str(target / "original"),
-              "base_formal_version": original["snapshot"]["formal_version"],
-              "current_formal_version": current_version,
-              "formal_changed_since_web": current_version != original["snapshot"]["formal_version"],
-              "formal_write_count": 0}
-    jwrite(target / "prepared.json", {k: v for k, v in result.items() if k not in {"current_formal_version", "formal_changed_since_web"}})
+    jwrite(target / "prepared.json", receipt)
+    result = {**receipt, **current}
     # Only the returned envelope gets this additive advisory. The immutable
     # prepare receipt and review template remain byte-for-byte native inputs.
     try:
@@ -540,8 +789,11 @@ def resolved_review_source(repo: Path, root: Path, resolution: dict[str, Any]) -
         attachments = original.get("attachments", [])
         if match is None or int(match[1]) >= len(attachments):
             raise ValidationError("source binding requires an exact article attachment")
+        attachment = attachments[int(match[1])]
+        if "derivation" in attachment:
+            raise ValidationError("a derived attachment cannot prove the original article")
         record = query(repo / DEFAULT_OUTPUT, source_id=resolution["source_id"], repo_root=repo)
-        attached = (root / attachments[int(match[1])]["path"]).read_text(encoding="utf-8")
+        attached = (root / attachment["path"]).read_text(encoding="utf-8")
         if (record["source_id"] not in attached
                 or not record.get("paragraphs")
                 or any(p["text"] not in attached for p in record["paragraphs"])
@@ -607,6 +859,64 @@ def _preserved_grouped_identity(identity: dict[str, Any], canonical: dict[str, A
     return preserved
 
 
+def _review_breakdown(approved: dict, review: dict, original: dict) -> dict:
+    """Only original captures receive a local decision. Supplements have separate native IDs."""
+    decisions = {item["package_id"]: item["local_decision"] for item in review["items"]}
+    selected = {row["package_id"] for row in approved["packages"]}
+    groups = {}
+    for row in original["packages"]:
+        pid = row["package_id"]
+        by_decision = groups.setdefault(row["study_date"], {
+            "accepted": [], "modified": [], "rejected": [], "needs_user": [], "already_formal": []})
+        # A previously committed original is skipped even if an old template proposed a new action.
+        decision = decisions[pid] if pid in selected or pid in approved["needs_user"] else "already_formal"
+        by_decision[decision].append(pid)
+    for group in groups.values():
+        for ids in group.values():
+            ids.sort()
+    return groups
+
+
+def _prior_dispositions(state: Path, groups: dict, original: dict) -> dict:
+    from .archive import _formal_ids_by_package
+    from .backlog import _pending_component_for_closeout, _trusted_closeouts_for_package, _trusted_consumed_pointer
+
+    digests = {row["package_id"]: row["package_sha256"] for row in original["packages"]}
+    prior, pending = {}, []
+    for date, decisions in sorted(groups.items()):
+        for pid in decisions["needs_user"]:
+            pending.append({"study_date": date, "package_id": pid, "pending_component": "needs_user"})
+        for pid in decisions["already_formal"]:
+            closed = _trusted_consumed_pointer(state, date, pid, digests[pid])
+            rows = [row for row in _trusted_closeouts_for_package(state, pid, digests[pid])
+                    if row["disposition"] == "completed"]
+            if not rows:
+                component = "writer_receipt"
+            else:
+                row = rows[-1]
+                writer = load_json(Path(row["receipt_path"]))
+                prior[pid] = {"writer_receipt": str(Path(row["receipt_path"]).resolve()),
+                              "formal_ids": _formal_ids_by_package(writer, [pid])[pid], **(closed or {})}
+                if closed:
+                    archive = load_json(Path(closed["archive_receipt_path"]))
+                    package = next(p for p in archive["package_results"] if p["package_id"] == pid)
+                    prior[pid]["display_closure"] = package["display_asset_closure"]
+                    if archive.get("sentence_support_refresh"):
+                        prior[pid]["support_receipt"] = archive["sentence_support_refresh"]["receipt_path"]
+                    quality = state / "receipts/local-quality" / (row["receipt_id"] + ".json")
+                    if quality.is_file():
+                        prior[pid]["local_quality_receipt"] = str(quality)
+                component = None if closed else _pending_component_for_closeout(state, date, pid, row)
+            if component:
+                pending.append({"study_date": date, "package_id": pid, "pending_component": component})
+    return {"prior_formal": prior, "outstanding": pending}
+
+
+def _approval_report(state: Path, approved: dict, review: dict, original: dict) -> dict:
+    groups = _review_breakdown(approved, review, original)
+    return {**approved, "decisions_by_date": groups, **_prior_dispositions(state, groups, original)}
+
+
 @cold_artifacts("approve_return")
 def approve_return(repo: Path, state: Path, review_path: Path) -> dict[str, Any]:
     """Seal local model decisions and original returned bytes, never apply them."""
@@ -623,7 +933,10 @@ def approve_return(repo: Path, state: Path, review_path: Path) -> dict[str, Any]
     imported = state / "web-review/returns" / rid
     prepared = load_json(imported / "prepared.json")
     manifest, files = checked_zip(imported / "return.zip")
-    original = load_json(state / "web-review/bundles" / manifest["bundle_id"] / "manifest.json")
+    if (prepared["return_id"] != rid or prepared["bundle_id"] != manifest["bundle_id"]
+            or prepared["return_zip_sha256"] != file_sha256(imported / "return.zip")):
+        raise ValidationError("the sealed return differs from its preparation receipt")
+    original = _sealed_bundle_manifest(state, manifest["bundle_id"])
     wanted = {p["package_id"]: p for p in original["packages"]}
     items = review.get("items", [])
     if (len(items) != len(wanted) or {i.get("package_id") for i in items} != set(wanted)
@@ -631,10 +944,26 @@ def approve_return(repo: Path, state: Path, review_path: Path) -> dict[str, Any]
         raise ValidationError("local review must cover the input set exactly and name its actual reviewer")
     review_bytes = canonical_bytes(review)
     review_id = "EN-REVIEW-" + bytes_sha256(review_bytes)[:24].upper()
-    root = cold_directory(state / "web-review/reviews" / review_id, "reviews", review_id)
+    root = state / "web-review/reviews" / review_id
+    advice_items = json.loads(files["advice.json"])["items"]
+    if _missing_legacy_proof(imported, original, manifest, prepared["return_zip_sha256"], advice_items):
+        if (root / "approval.json").is_file():
+            from .web_review_gate import approval
+            return _historical_readback(_approval_report(state, approval(state, review_id), review, original))
+        # Explicit continuation may recheck the identical formal revision in memory.
+        # This never upgrades a historical receipt or creates a retrospective proof.
+        _revalidate_old_targets(repo, state, original, manifest, advice_items)
+    root = cold_directory(root, "reviews", review_id)
     if (root / "approval.json").exists():
         from .web_review_gate import approval
-        return approval(state, review_id)
+        return _approval_report(state, approval(state, review_id), review, original)
+    try:
+        transcript_gap = transcript_unavailable(original, files)
+    except ValueError as exc:
+        raise ValidationError(str(exc)) from exc
+    # A local edit cannot erase a gap recorded in the original returned evidence.
+    transcript_gaps = {item["package_id"] for item in [*advice_items, *items]
+                       if isinstance(item.get("uncertainties"), list) and TRANSCRIPT_GAP in item["uncertainties"]}
     if review.get("reviewed_formal_version") != object_sha256(formal_versions(repo)):
         raise ValidationError("LOCAL_REVIEW_STALE: reread changed formal values and update the local decision")
     processed = processed_package_sha256s(state)
@@ -683,6 +1012,9 @@ def approve_return(repo: Path, state: Path, review_path: Path) -> dict[str, Any]
                 raise ValidationError("formal actions cannot mix original study dates")
             if action.get("action_type") == "master_bank_insert" and action.get("row", {}).get("date") != wanted[item["package_id"]]["study_date"]:
                 raise ValidationError("new formal vocabulary must preserve its original study date")
+    # prepare_day emits original dates in order and preserves review order within each date.
+    _check_local_targets(repo, review["reviewed_formal_version"],
+                         sorted(selected, key=lambda item: wanted[item["package_id"]]["study_date"]))
     jwrite(root / "review.json", review)
     started_path = root / "started.json"
     if not started_path.exists():
@@ -706,8 +1038,12 @@ def approve_return(repo: Path, state: Path, review_path: Path) -> dict[str, Any]
             "capture_mode": "independent_unit", "occurred_at": captured_at,
             "study_date": wanted[pid]["study_date"], "source": identity,
             "conversation": load_json(original_root / "conversation.json")["messages"],
-            "attachments": [{"path": str(original_root / a["path"]), "role": a["role"]}
-                            for a in original_manifest.get("attachments", [])],
+            "attachments": [
+                {"path": str(original_root / a["path"]), "role": a["role"],
+                 "expected_sha256": original_manifest["files"][a["path"]]["sha256"],
+                 **{k: a[k] for k in ("message_sequence", "mime_type", "derivation") if k in a}}
+                for a in original_manifest.get("attachments", [])
+            ],
             "missing_fields": original_manifest.get("missing_fields", []),
         })
         corrected = validate_conversation_package(corrected_path)
@@ -801,11 +1137,12 @@ def approve_return(repo: Path, state: Path, review_path: Path) -> dict[str, Any]
                                          "original_message_sha256": object_sha256(message),
                                          "not_new_learner_observation": True, **reviewed_tags},
                         })
+            incomplete = transcript_gap or any(item["package_id"] in transcript_gaps for item in chunk)
             request = {"idempotency_key": key, "segment_key": key, "thread_ref": "english-web-review:" + key,
                        "occurred_at": captured_at, "study_date": study_date, "source": identity,
                        "conversation": messages,
                        "attachments": attachments,
-                       "missing_fields": [] if "web_conversation.json" in files else ["web_full_conversation_not_supplied"]}
+                       "missing_fields": ["web_full_conversation_not_supplied"] if incomplete else []}
             path, receipt = create_conversation_package(state, request)
             m = validate_conversation_package(path)
             row = {"package_id": m["package_id"], "package_sha256": m["package_canonical_sha256"],
@@ -834,14 +1171,62 @@ def approve_return(repo: Path, state: Path, review_path: Path) -> dict[str, Any]
         jwrite(previous_root / "superseded.json",
                {"review_id": superseded["review_id"], "replacement_review_id": review_id,
                 "reason": "Uncommitted review corrected after native validation; evidence retained in replacement archive set."})
-    return result
+    return _approval_report(state, result, review, original)
+
+
+def _validate_target_fields(actions) -> None:
+    """Native SP lists and increments are additive. Scalar replacements must agree per day."""
+    writes = {}
+    for action in actions:
+        kind = action.get("action_type")
+        if kind == "master_bank_update":
+            target, fields = action.get("record_id"), action.get("updates")
+        elif kind == "sentence_pattern_merge":
+            target, fields = action.get("existing_sp_id"), action.get("additions")
+        else:
+            continue
+        if not isinstance(target, str) or not isinstance(fields, dict):
+            raise ValidationError("invalid reviewed action target or fields")
+        for field, value in fields.items():
+            if kind == "sentence_pattern_merge" and field != "last_used":
+                continue
+            key = (kind, target, field)
+            if writes.setdefault(key, str(value)) != str(value):
+                raise ValidationError(f"conflicting reviewed updates for {target}.{field}")
+
+
+def recheck_legacy_targets(repo: Path, state: Path, approved: dict) -> None:
+    """A pre-upgrade preparation is evidence of import, not proof of target identity."""
+    reviews = state / "web-review"
+    original = _sealed_bundle_manifest(state, approved["bundle_id"])
+    if "frozen_targets_sha256" not in original:
+        imported = reviews / "returns" / approved["return_id"]
+        manifest, files = checked_zip(imported / "return.zip")
+        advice_items = json.loads(files["advice.json"])["items"]
+        if _missing_legacy_proof(imported, original, manifest, approved["return_zip_sha256"], advice_items):
+            _revalidate_old_targets(repo, state, original, manifest, advice_items)
+
+
+def _check_review_version(repo: Path, state: Path, approved: dict, date: str) -> str:
+    from .learning_state import formal_versions
+    root = state / "web-review/reviews" / approved["review_id"]
+    recheck_legacy_targets(repo, state, approved)
+    earlier = [d for d in approved["daily_dates"] if d < date]
+    expected = approved["reviewed_formal_version"]
+    if earlier:
+        previous = root / earlier[-1] / "complete.json"
+        if not previous.exists():
+            raise ValidationError("process original learning dates in order")
+        expected = load_json(previous)["formal_version"]
+    if object_sha256(formal_versions(repo)) != expected:
+        raise ValidationError("LOCAL_REVIEW_STALE: formal values changed outside this reviewed sequence")
+    return expected
 
 
 @cold_artifacts("prepare_day")
 def prepare_day(repo: Path, state: Path, review_id: str, date: str) -> dict[str, Any]:
     from .web_review_gate import approval
     from .nightly import freeze_nightly
-    from .learning_state import formal_versions
     from .sentence_support import current_index_sha256
     date = day(date)
     superseded_path = state / "web-review/reviews" / review_id / "superseded.json"
@@ -860,20 +1245,16 @@ def prepare_day(repo: Path, state: Path, review_id: str, date: str) -> dict[str,
     wanted = [r for r in approved["packages"] if r["study_date"] == date]
     if not wanted:
         raise ValidationError("review has no approved packages for this date")
-    earlier = [d for d in approved["daily_dates"] if d < date]
-    expected_version = approved["reviewed_formal_version"]
-    if earlier:
-        previous = root / earlier[-1] / "complete.json"
-        if not previous.exists():
-            raise ValidationError("process original learning dates in order")
-        expected_version = load_json(previous)["formal_version"]
-    if object_sha256(formal_versions(repo)) != expected_version:
-        raise ValidationError("LOCAL_REVIEW_STALE: formal values changed outside this reviewed sequence")
+    version = _check_review_version(repo, state, approved, date)
+    selected = {r["package_id"] for r in wanted}
+    reserved_ids = {"WEB-" + pid for pid in selected} | {"RETAIN-" + pid for pid in selected}
+    day_items = [item for item in review["items"] if item["package_id"] in selected]
+    _check_local_targets(repo, version, day_items)
+    _validate_target_fields(action for item in day_items for action in item["actions"])
     manifest_path, m = freeze_nightly(state, repo, study_date=date,
-                                    package_ids={r["package_id"] for r in wanted}, web_review_id=review_id)
+                                    package_ids=selected, web_review_id=review_id)
     if m["status"] == "NOOP":
         raise ValidationError("already committed packages require existing native closeout recovery, not another prepare")
-    selected = {r["package_id"] for r in wanted}
     native = {r["package_id"]: r for r in m["package_documents"]}
     actions: dict[str, Any] = {}
     supports = []
@@ -915,6 +1296,8 @@ def prepare_day(repo: Path, state: Path, review_id: str, date: str) -> dict[str,
             if correction_ref:
                 action["evidence_refs"].append(correction_ref)
             aid = action["action_id"]
+            if aid in reserved_ids:
+                raise ValidationError("review action_id collides with a generated native action")
             if aid in actions and actions[aid] != action:
                 raise ValidationError("two items gave different actions with the same action_id")
             actions[aid] = action
@@ -996,6 +1379,139 @@ def prepare_day(repo: Path, state: Path, review_id: str, date: str) -> dict[str,
     return result
 
 
+def _require_previous_terminal(state: Path, review_id: str) -> None:
+    """Serialize actual web commits, not independent preparations or dry runs."""
+    from .backlog import _trusted_consumed_pointer
+    from .web_review_gate import approval
+    from .writer import OPEN_TRANSACTION_STATUSES
+
+    # This hot locator is written under the web lock immediately before the writer.
+    # On upgrade, discover in-flight returns from existing native transactions.
+    owner = state / "web-review/last-apply.json"
+    if owner.is_file():
+        previous = {load_json(owner)["review_id"]}
+    else:
+        previous = set()
+        for path in (state / "nightly").glob("*/*/transactions/*/transaction.json"):
+            batch = path.parents[2]
+            manifest = batch.parent / (batch.name + ".manifest.json")
+            if manifest.is_file() and (prior := load_json(manifest).get("web_review_id")):
+                previous.add(prior)
+    for prior in sorted(previous - {review_id}):
+        root = state / "web-review/reviews" / prior
+        old = approval(state, prior)
+        started = False
+        for date in old["daily_dates"]:
+            prepared = root / date / "prepared.json"
+            if not prepared.is_file():
+                continue
+            folder = state / "nightly" / date / load_json(prepared)["batch_id"] / "transactions"
+            if any(load_json(path)["status"] in OPEN_TRANSACTION_STATUSES | {"closed"}
+                   for path in folder.glob("*/transaction.json")):
+                started = True
+                break
+        if started:
+            for row in old["packages"]:
+                if not _trusted_consumed_pointer(state, row["study_date"], row["package_id"], row["package_sha256"]):
+                    raise ValidationError(f"WEB_RETURN_PENDING: resume {prior} on {row['study_date']} before another return")
+    if previous != {review_id}:
+        atomic_write_json(owner, {"review_id": review_id})
+
+
+def _day_report(repo: Path, state: Path, manifest: dict, result: dict) -> dict:
+    """Report the native evidence for this batch, including after archive-only recovery."""
+    from .archive import _formal_ids_by_package
+    from .backlog import _pending_component_for_closeout, _trusted_consumed_pointer
+    from .display_assets import validate_display_asset_closure
+    from .sentence_support import support_receipt_path, validate_sentence_support_refresh
+
+    date, batch = manifest["study_date"], manifest["batch_id"]
+    root = state / "web-review/reviews" / result["review_id"]
+    approved = load_json(root / "approval.json")
+    original = load_json(state / "web-review/bundles" / approved["bundle_id"] / "manifest.json")
+    decisions = _review_breakdown(approved, load_json(root / "review.json"), original)[date]
+    report = {**result, "decisions": decisions, **_prior_dispositions(state, {date: decisions}, original),
+              "formal_ids": [], "formal_ids_by_package": {}, "display_closures": {}}
+    terminal = result["status"] in {"COMPLETE", "ALREADY_COMPLETE"}
+    archive_path = state / "receipts/archive" / date / (batch + ".json")
+    try:
+        archived = load_json(archive_path) if archive_path.is_file() else None
+    except (OSError, ValueError):
+        archived = None  # A failed post-commit step still has a writer receipt to report.
+    if terminal:
+        # run_day has independently verified every pointer, including the writer binding.
+        if not archived:
+            raise ValidationError("completed web day lacks readable native archive receipt")
+        report["writer_receipt"] = archived["writer_receipt_path"]
+    committed = False
+    if report.get("writer_receipt"):
+        writer_path = Path(report["writer_receipt"])
+        writer = load_json(writer_path)
+        committed = (writer.get("mode") == "apply" and writer.get("batch_id") == batch
+                     and writer.get("status") in {"APPLIED", "NO_ACTION", "PARTIAL"})
+        report["writer_status"] = writer["status"]
+    if committed:
+        report["formal_ids_by_package"] = _formal_ids_by_package(writer, manifest["package_ids"])
+        report["formal_ids"] = sorted({r["assigned_id"] for r in writer["action_results"] if r.get("assigned_id")})
+        manifest_path = state / "nightly" / date / (batch + ".manifest.json")
+        support = support_receipt_path(state, date, batch)
+        if support.is_file() and "support_status" not in report:
+            try:
+                proof, _ = validate_sentence_support_refresh(state, manifest_path=manifest_path,
+                                                              writer_receipt_path=writer_path, receipt_path=support)
+                report["support_status"] = proof["status"]
+            except (OSError, ValueError, PipelineError):
+                report["support_status"] = "PENDING"
+        if support.is_file() and report.get("support_status") == "PASS":
+            report["support_receipt"] = str(support)
+        quality = state / "receipts/local-quality" / (writer["receipt_id"] + ".json")
+        if quality.is_file():
+            try:
+                receipt = load_json(quality)
+            except (OSError, ValueError):
+                receipt = {}
+            if receipt.get("writer_receipt_sha256") == object_sha256(writer):
+                report["local_quality_receipt"] = str(quality)
+                if not isinstance(report.get("local_quality"), dict) or terminal:
+                    report["local_quality"] = receipt
+        if (archived and archived.get("status") == "PASS" and archived.get("batch_id") == batch
+                and archived.get("writer_receipt_sha256") == file_sha256(writer_path)
+                and archived.get("receipt_id") == "EN-ARCHIVE-" + object_sha256(
+                    {k: v for k, v in archived.items() if k != "receipt_id"})[:16].upper()):
+            report["archive_receipt"] = str(archive_path)
+            report["display_closures"] = {row["package_id"]: row["display_asset_closure"]
+                                          for row in archived["package_results"]}
+        elif report.get("support_status") == "PASS":
+            for package in manifest["package_documents"]:
+                pid = package["package_id"]
+                display = state / "receipts/display-assets" / date / (pid + ".json")
+                if display.is_file():
+                    try:
+                        report["display_closures"][pid] = validate_display_asset_closure(
+                            state, repo, Path(package["path"]), display)
+                    except (OSError, ValueError, PipelineError):
+                        pass  # Preserve the original failure and report this package as pending.
+        report["display_status"] = "PASS" if set(report["display_closures"]) == set(manifest["package_ids"]) else "PENDING"
+        report.setdefault("support_status", "PENDING")
+        report.setdefault("archive_status", "PENDING")
+    if not terminal:
+        for package in manifest["package_documents"]:
+            pid = package["package_id"]
+            if not committed:
+                component = {"DRY_RUN_VALID": "formal_apply", "RECOVERY_REQUIRED": "writer_recovery",
+                             "RECOVERY_PENDING": "writer_recovery"}.get(result["status"], "formal_writer")
+            elif writer["package_dispositions"].get(pid) != "completed":
+                component = writer["package_dispositions"].get(pid) or "formal_writer"
+            elif _trusted_consumed_pointer(state, date, pid, package["package_sha256"]):
+                continue
+            else:
+                component = _pending_component_for_closeout(state, date, pid, {
+                    "batch_id": batch, "receipt_id": writer["receipt_id"], "receipt_path": str(writer_path),
+                    "manifest_path": str(manifest_path)})
+            report["outstanding"].append({"study_date": date, "package_id": pid, "pending_component": component})
+    return report
+
+
 @cold_artifacts("run_day")
 def run_day(repo: Path, state: Path, review_id: str, date: str, *, apply: bool = False,
             authorization: str | None = None, archive_contract: Any = None) -> dict[str, Any]:
@@ -1015,36 +1531,48 @@ def run_day(repo: Path, state: Path, review_id: str, date: str, *, apply: bool =
         m = load_json(mp)
         result = {"review_id": review_id, "study_date": date, "batch_id": m["batch_id"],
                   "package_ids": m["package_ids"], "formal_write_count": 0}
+
+        def finish(status, **extra):
+            report = _day_report(repo, state, m, {**result, **extra, "status": status})
+            if status == "COMPLETE":
+                jwrite(root / "complete.json", report)
+            return report
+
         if (root / "complete.json").exists():
             for p in m["package_documents"]:
                 if not _trusted_consumed_pointer(state, date, p["package_id"], p["package_sha256"]):
                     raise ValidationError("completed web day lacks current native archive closure proof")
-            return {**load_json(root / "complete.json"), "status": "ALREADY_COMPLETE", "formal_write_count": 0}
+            closed = load_json(root / "complete.json")
+            if closed.get("status") != "COMPLETE" or any(
+                    closed.get(key) != result[key] for key in ("review_id", "study_date", "batch_id", "package_ids")):
+                raise ValidationError("web completion receipt differs from the prepared batch")
+            result.update(closed)
+            return finish("ALREADY_COMPLETE", formal_write_count=0)
         transactions = sorted((state / "nightly" / date / m["batch_id"] / "transactions").glob("*/transaction.json"))
         all_closed = all(_trusted_consumed_pointer(state, date, p["package_id"], p["package_sha256"])
                          for p in m["package_documents"])
         if all_closed:
+            archive_path = state / "receipts/archive" / date / (m["batch_id"] + ".json")
+            result.update(writer_receipt=load_json(archive_path)["writer_receipt_path"],
+                          support_status="PASS", archive_status="COMPLETE")
             if not apply:
-                return {**result, "status": "FORMAL_COMMITTED_LOCAL_VERIFICATION_PENDING"}
+                return finish("FORMAL_COMMITTED_LOCAL_VERIFICATION_PENDING")
             quality_receipts = []
             for transaction in transactions:
                 recovered = recover_nightly(state, repo, transaction_path=transaction,
                                             archive_contract=archive_contract)
                 if recovered["status"] != "PASS":
-                    return {**result, "status": "FORMAL_COMMITTED_LOCAL_VERIFICATION_PENDING", "recovery": recovered}
+                    return finish("FORMAL_COMMITTED_LOCAL_VERIFICATION_PENDING", recovery=recovered)
                 quality_receipts.extend(recovered.get("local_quality", []))
-            result.update(status="COMPLETE", formal_version=object_sha256(formal_versions(repo)),
-                          support_status="PASS", archive_status="COMPLETE", local_quality=quality_receipts)
-            jwrite(root / "complete.json", result)
-            return result
+            return finish("COMPLETE", formal_version=object_sha256(formal_versions(repo)), local_quality=quality_receipts)
         for transaction in transactions:
             if load_json(transaction).get("status") in OPEN_TRANSACTION_STATUSES:
                 if not apply:
-                    return {**result, "status": "RECOVERY_REQUIRED", "transaction_path": str(transaction)}
+                    return finish("RECOVERY_REQUIRED", transaction_path=str(transaction))
                 recovered = recover_nightly(state, repo, transaction_path=transaction,
                                             archive_contract=archive_contract)
                 if recovered["status"] != "PASS":
-                    return {**result, "status": "RECOVERY_PENDING", "recovery": recovered}
+                    return finish("RECOVERY_PENDING", recovery=recovered)
         existing = _existing_closeout_for_batch(state, m, load_json(ap)["action_set_id"])
         if existing is None:
             # After partial cleanup the ordinary native root is gone. Every
@@ -1060,6 +1588,8 @@ def run_day(repo: Path, state: Path, review_id: str, date: str, *, apply: bool =
                 if receipt.get("action_set_id") == load_json(ap)["action_set_id"]:
                     existing = (path, receipt)
         if not existing:
+            _check_review_version(repo, state, load_json(root.parent / "approval.json"), date)
+            _validate_target_fields(load_json(ap)["actions"])
             dry_binding_path = root / "dry-binding.json"
             if dry_binding_path.exists():
                 binding = load_json(dry_binding_path)
@@ -1071,23 +1601,24 @@ def run_day(repo: Path, state: Path, review_id: str, date: str, *, apply: bool =
             else:
                 dry_path, dry = apply_nightly(state, repo, manifest_path=mp, actions_path=ap, apply=False)
                 if dry["status"] not in {"DRY_RUN_VALID", "DRY_RUN_NO_ACTION"}:
-                    return {**result, "status": dry["status"], "dry_run_receipt": str(dry_path)}
+                    return finish(dry["status"], dry_run_receipt=str(dry_path))
                 pf_path, pf = preflight_sentence_support(state, manifest_path=mp, proposal_path=sp,
                                                         dry_run_receipt_path=dry_path, expected_completed_ids=set(m["package_ids"]))
                 jwrite(dry_binding_path, {"dry_run_path": str(dry_path), "dry_run_sha256": file_sha256(dry_path),
                                          "preflight_path": str(pf_path), "preflight_sha256": file_sha256(pf_path)})
             if not apply:
-                return {**result, "status": "DRY_RUN_VALID", "dry_run_receipt": str(dry_path),
-                        "support_preflight": str(pf_path)}
+                return finish("DRY_RUN_VALID", dry_run_receipt=str(dry_path), support_preflight=str(pf_path))
+            _require_previous_terminal(state, review_id)
             writer_path, writer = apply_nightly(state, repo, manifest_path=mp, actions_path=ap, apply=True,
-                                               authorization=m["batch_id"], support_preflight_path=pf_path)
+                                               authorization=m["batch_id"], support_preflight_path=pf_path,
+                                               authorization_origin={"command": "run-day", "id": review_id})
             if writer["status"] not in {"APPLIED", "PARTIAL", "NO_ACTION"}:
-                return {**result, "status": writer["status"], "writer_receipt": str(writer_path)}
+                return finish(writer["status"], writer_receipt=str(writer_path))
             result["formal_write_count"] = writer.get("formal_write_count", 0)
         else:
             writer_path, writer = existing
             if not apply:
-                return {**result, "status": "FORMAL_COMMITTED_CLOSEOUT_PENDING", "writer_receipt": str(writer_path)}
+                return finish("FORMAL_COMMITTED_CLOSEOUT_PENDING", writer_receipt=str(writer_path))
         result.update(writer_receipt=str(writer_path), writer_status=writer["status"])
         try:
             support_path, support = _ensure_support_refresh(
@@ -1095,24 +1626,22 @@ def run_day(repo: Path, state: Path, review_id: str, date: str, *, apply: bool =
                 support_provider=None, support_dir=None, actions_path=ap, proposal_path_override=sp)
             result["support_status"] = support["status"]
         except (OSError, ValueError, PipelineError) as exc:
-            return {**result, "status": "FORMAL_COMMITTED_SUPPORT_PENDING", "error": str(exc)}
+            return finish("FORMAL_COMMITTED_SUPPORT_PENDING", error=str(exc))
         try:
             archived = archive_committed_batch(state, repo, manifest_path=mp, writer_receipt_path=writer_path,
                                               contract=archive_contract or VolumeContract())
             result["archive_status"] = archived["status"]
             if archived["status"] != "COMPLETE":
-                return {**result, "status": "FORMAL_COMMITTED_ARCHIVE_PENDING", "archive": archived}
+                return finish("FORMAL_COMMITTED_ARCHIVE_PENDING", archive=archived)
             result["local_quality"] = archived["local_quality"]
             if result["local_quality"]["status"] != "VERIFIED_CURRENT":
-                return {**result, "status": result["local_quality"]["status"]}
+                return finish(result["local_quality"]["status"])
             for p in m["package_documents"]:
                 if not _trusted_consumed_pointer(state, date, p["package_id"], p["package_sha256"]):
                     raise ValidationError("native package archive/locator/cleanup proof is incomplete")
         except (OSError, ValueError, PipelineError) as exc:
-            return {**result, "status": "FORMAL_COMMITTED_ARCHIVE_PENDING", "error": str(exc)}
-        result.update(status="COMPLETE", formal_version=object_sha256(formal_versions(repo)))
-        jwrite(root / "complete.json", result)
-        return result
+            return finish("FORMAL_COMMITTED_ARCHIVE_PENDING", error=str(exc))
+        return finish("COMPLETE", formal_version=object_sha256(formal_versions(repo)))
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1162,7 +1691,10 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0 if result.get("status") in {"READY", "PREPARED", "NOOP", "DRY_RUN_VALID", "COMPLETE", "ALREADY_COMPLETE", "APPROVED_FOR_PREPARATION"} else 2
     except (PipelineError, OSError, ValueError, KeyError, TypeError, zipfile.BadZipFile) as exc:
-        print(json.dumps({"status": "FAILED", "error": str(exc), "command": args.command}, ensure_ascii=False))
+        failure = {"status": "FAILED", "error": str(exc), "command": args.command}
+        if notes := getattr(exc, "__notes__", None):
+            failure["notes"] = notes
+        print(json.dumps(failure, ensure_ascii=False))
         return 2
 
 

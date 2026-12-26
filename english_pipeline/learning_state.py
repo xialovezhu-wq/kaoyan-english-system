@@ -15,9 +15,9 @@ from typing import Any, Iterable
 from .constants import MASTER_HEADER, MASTERED_HEADER
 from .errors import IdempotencyConflict, ValidationError
 from .formal import SP_HEADING_RE, read_csv
-from .packages import evidence_texts, whole_article_unit_id
+from .packages import evidence_texts, validate_evidence_refs, whole_article_unit_id
 from .review_status import effective_review_status, effective_mastered_norms, effective_mastered_ids, load_review_status_ledger
-from .util import canonical_bytes, file_sha256, learner_message_spans, normalize_item, object_sha256, parse_iso_date, utc_now, atomic_write_json, sentence_sha256
+from .util import canonical_bytes, file_sha256, learner_message_spans, normalize_item, object_sha256, parse_iso_date, utc_now, atomic_write_json, sentence_sha256, text_sha256
 
 
 EVENT_SCHEMA = "english_formal_learning_event_v1"
@@ -251,9 +251,54 @@ def _grouped_capture_unit_bound(event: dict[str, Any], package: dict[str, Any],
     return False
 
 
+def _event_scope(documents: list[dict[str, Any]]) -> dict[str, str] | None:
+    if not any("learning_event_scope" in row for row in documents):
+        return None
+    scope = documents[0].get("learning_event_scope")
+    if (len(documents) != 1 or not isinstance(scope, dict)
+            or set(scope) != {"package_id", "event_key", "user_message_pointer", "user_response_sha256"}
+            or not all(isinstance(item, str) and item.strip() for item in scope.values())
+            or scope["package_id"] != documents[0]["package_id"]
+            or not re.fullmatch(r"conversation\.json#/messages/(0|[1-9]\d*)", scope["user_message_pointer"])
+            or not re.fullmatch(r"[a-f0-9]{64}", scope["user_response_sha256"])):
+        raise ValidationError("single-event review requires one exact package, event key, user message and response hash")
+    return scope
+
+
+def scope_learning_event_documents(documents: list[dict[str, Any]], scope: dict[str, Any]) -> list[dict[str, Any]]:
+    """Freeze the selected observation in the batch identity without changing its package."""
+    if len(documents) != 1:
+        raise ValidationError("single-event review requires one exact package")
+    scoped = [{**documents[0], "learning_event_scope": scope}]
+    _event_scope(scoped)
+    validate_evidence_refs([{"package_id": scope["package_id"], "package_sha256": documents[0]["package_sha256"],
+                             "pointer": scope["user_message_pointer"], "kind": "user_message"}], scoped)
+    return [{**documents[0], "learning_event_scope": dict(scope)}]
+
+
+def validate_learning_scope(documents: list[dict[str, Any]], resolved: list[dict[str, Any]],
+                            *, event: dict[str, Any] | None = None, result: dict[str, Any] | None = None) -> None:
+    scope = _event_scope(documents)
+    if scope is None:
+        return
+    users = {(row["binding"]["package_id"], row["binding"]["pointer"]) for row in resolved
+             if row["binding"].get("resolved_role") == "user"}
+    if users != {(scope["package_id"], scope["user_message_pointer"])}:
+        raise ValidationError("single-event review cannot cite a different learner message")
+    if event is not None:
+        if (event["kind"] == "adjudication" or event["event_key"] != scope["event_key"]
+                or text_sha256(event["user_response"]) != scope["user_response_sha256"]):
+            raise ValidationError("learning event differs from the authorized observation")
+    if result is not None:
+        expected = "EN-LEARN-" + object_sha256({"event_key": scope["event_key"]})[:24].upper()
+        if result.get("action_type") != "learning_event_append" or result.get("assigned_id") != expected:
+            raise ValidationError("writer receipt differs from the authorized learning event")
+
+
 def validate_learning_event(event: Any, resolved: list[dict[str, Any]], *, study_date: str,
                             package_documents: list[dict[str, Any]], repo_root: Path | None = None) -> str:
     _validate_event_fields(event)
+    validate_learning_scope(package_documents, resolved, event=event)
     if parse_iso_date(event["observed_at"]) != study_date and not (event["kind"] == "adjudication" and event["origin"] == "project-E"):
         # An immutable learning unit can span midnight. Its package date remains
         # the unit's start date; each real observation must keep its own exact

@@ -18,9 +18,10 @@ from .backlog import (
     write_backlog_gate,
 )
 from .constants import DEFAULT_STATE_DIR, REPO_ROOT
+from .capture_answer_scope import validate_answer_scope
 from .errors import PipelineError, SourceHashMismatch, ValidationError
 from .display_assets import publish_display_assets
-from .nightly import freeze_nightly, pipeline_status
+from .nightly import FORMAL_SCOPE, freeze_nightly, pipeline_status
 from .packages import (
     SegmentCapturePending,
     complete_article_packages,
@@ -51,6 +52,24 @@ def _common_parser() -> argparse.ArgumentParser:
         help=f"Canonical pipeline state root (default: {DEFAULT_STATE_DIR})",
     )
     return parser
+
+
+def _authorization_mapping(raw: str) -> dict[str, list[str]]:
+    def unique(pairs):
+        mapping = dict(pairs)
+        if len(mapping) != len(pairs):
+            raise ValueError("duplicate key")
+        return mapping
+
+    try:
+        mapping = json.loads(raw, object_pairs_hook=unique)
+        if not isinstance(mapping, dict) or any(
+                not isinstance(values, list) or not all(isinstance(value, str) for value in values)
+                for values in mapping.values()):
+            raise ValueError("invalid mapping")
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("expected a JSON object mapping file names to lists of strings") from exc
+    return mapping
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -269,6 +288,14 @@ def build_parser() -> argparse.ArgumentParser:
     freeze.add_argument("--output", type=Path)
     freeze.add_argument("--package-id", action="append", default=[])
     freeze.add_argument("--local-review-id")
+    freeze.add_argument("--scope", action="append", dest="authorization_scope", choices=FORMAL_SCOPE,
+                        help="Limit the frozen authorization to these files. Repeat for each file.")
+    freeze.add_argument("--authorization-fields", type=_authorization_mapping,
+                        help="JSON object mapping master_bank to editable columns.")
+    freeze.add_argument("--authorization-targets", type=_authorization_mapping,
+                        help="JSON object mapping scoped files to exact target IDs.")
+    freeze.add_argument("--learning-event-scope-json", type=Path,
+                        help="One exact package, learning event and user-response identity.")
 
     backlog_plan = subparsers.add_parser(
         "plan-backlog", aliases=["plan-local-intake"],
@@ -443,7 +470,9 @@ def build_parser() -> argparse.ArgumentParser:
         parents=[common],
         help="Verify and reopen one exact archived package through its locator note; never scans the volume.",
     )
-    reopen.add_argument("--package-id", required=True)
+    retrieval = reopen.add_mutually_exclusive_group(required=True)
+    retrieval.add_argument("--package-id")
+    retrieval.add_argument("--retrieval-key", help="Exact source, question, formal or package ID in one locator.")
     reopen.add_argument("--message-sequence", type=int, action="append", default=[])
     reopen.add_argument(
         "--attachment-role",
@@ -720,6 +749,7 @@ def _capture_request(args: argparse.Namespace, repo_root: Path) -> dict[str, Any
     from .current_unit import capture_identity_issue
     if issue := capture_identity_issue(source, request.get("attachments")):
         raise ValidationError(issue)
+    validate_answer_scope(source, request["conversation"], request.get("attachments"), normalize_protected=True)
     if source.get("source_article"):
         from .sources import resolve_article_source
         binding = resolve_article_source(repo_root, source["source_article"])
@@ -929,13 +959,24 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             repo_root=repo_root,
         )
     if args.command == "freeze-nightly":
-        requested = set(args.package_id) if args.package_id else None
+        limits = {key: getattr(args, key) for key in
+                  ("authorization_scope", "authorization_fields", "authorization_targets")
+                  if getattr(args, key, None) is not None}
+        package_filter = args.package_id
+        if getattr(args, "learning_event_scope_json", None) is not None:
+            limits["learning_event_scope"] = load_json(args.learning_event_scope_json)
+            selected = limits["learning_event_scope"].get("package_id")
+            if (not isinstance(selected, str) or not selected.strip() or selected.strip() != selected
+                    or (package_filter and set(package_filter) != {selected})):
+                raise ValidationError("learning event requires its one exact package")
+            package_filter = [selected]
+        requested = set(package_filter) if package_filter else None
         local_id = args.local_review_id
         if not local_id:
             # Older operator instructions may enter directly at the dated
             # freeze. Bind the same pending scope the local author would use.
             _, local_plan = build_backlog_plan(state_dir, repo_root, cutoff_date=args.study_date,
-                    only_today=True, package_ids=args.package_id, include_legacy_audit=False, local_authoring=True)
+                    only_today=True, package_ids=package_filter, include_legacy_audit=False, local_authoring=True)
             local_id = local_plan.get("local_review_id")
             requested = {row["package_id"] for row in local_plan["packages"] if row["status"] == "pending"}
         path, manifest = freeze_nightly(
@@ -944,6 +985,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             study_date=args.study_date,
             output=args.output,
             package_ids=requested, local_review_id=local_id,
+            **limits,
         )
         return {
             "schema_version": "english_freeze_receipt_v1",
@@ -955,6 +997,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             "package_count": len(manifest["package_documents"]),
             "package_ids": manifest["package_ids"],
             "package_sha256s": manifest["package_sha256s"],
+            **({"authorization": manifest["authorization"]} if limits else {}),
             "formal_write_count": 0,
             "formal_writeback": "none",
         }
@@ -1095,6 +1138,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         return reopen_archived_package(
             repo_root,
             package_id=args.package_id,
+            **({"retrieval_key": args.retrieval_key} if getattr(args, "retrieval_key", None) is not None else {}),
             message_sequences=args.message_sequence,
             attachment_roles=args.attachment_role,
         )

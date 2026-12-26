@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import json
 import os
+import plistlib
 import re
 import shutil
+import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
@@ -28,10 +30,10 @@ from .sentence_support import (
 from .util import (
     atomic_write_json,
     atomic_write_text,
-    bytes_sha256,
     file_sha256,
     load_json,
     object_sha256,
+    text_sha256,
     utc_now,
 )
 
@@ -80,6 +82,22 @@ def verify_volume_contract(contract: VolumeContract) -> dict[str, Any]:
         raise ValidationError("archive sentinel volume_name mismatch")
     if sentinel.get("volume_uuid") != contract.volume_uuid:
         raise ValidationError("archive sentinel volume UUID mismatch")
+    # A copied sentinel cannot identify the mounted device. Synthetic directory
+    # contracts use non-UUID labels and do not require a physical disk.
+    if (root.is_relative_to("/Volumes") or contract.archive_root.is_relative_to("/Volumes")
+            or root.is_mount() or re.fullmatch(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}",
+                                               contract.volume_uuid)):
+        try:
+            info = plistlib.loads(subprocess.run(
+                ["/usr/sbin/diskutil", "info", "-plist", str(root)],
+                check=True, capture_output=True, timeout=10,
+            ).stdout)
+        except (OSError, ValueError, subprocess.SubprocessError, plistlib.InvalidFileException) as exc:
+            raise ValidationError("mounted archive volume identity is unavailable") from exc
+        if (not isinstance(info, dict) or info.get("MountPoint") != str(root)
+                or info.get("VolumeName") != contract.volume_name
+                or str(info.get("VolumeUUID", "")).casefold() != contract.volume_uuid.casefold()):
+            raise ValidationError("mounted archive volume identity mismatch")
     expected_mount = sentinel.get("expected_mount_point")
     if expected_mount and Path(str(expected_mount)) != contract.archive_root:
         raise ValidationError("archive sentinel expected_mount_point mismatch")
@@ -383,23 +401,19 @@ def _retrieval_keys_for_package(
     return sorted(values)
 
 
-def _package_locator(
-    repo: Path, archived: Path, *, binding: dict[str, Any], resume_legacy: bool,
-) -> tuple[Path, str, list[str]]:
-    """Reuse an exact pre-receipt locator only for an already verified older copy."""
-    keys = _retrieval_keys_for_package(archived, binding["formal_ids"])
-    if resume_legacy:
-        path = repo.resolve() / "wiki/raw_archives" / (binding["package_id"] + ".md")
-        if path.is_file() and not path.is_symlink():
-            previous = _retrieval_keys_for_package(archived, binding["formal_ids"], include_unit_id=False)
-            expected = _render_locator(**binding, retrieval_keys=previous).encode("utf-8")
-            if previous != keys and path.read_bytes() == expected:
-                proof = validate_archive_locator_binding(
-                    path, **binding, retrieval_keys=previous, expected_locator_sha256=bytes_sha256(expected),
-                )
-                return path, proof["locator_sha256"], previous
-    path, digest = write_and_verify_locator(repo, **binding, retrieval_keys=keys)
-    return path, digest, keys
+def _historical_intent(intent: dict[str, Any]) -> bool:
+    """Only the original, pre-destination-seal schema can use historical evidence."""
+    return not {"package_bindings", "archive_root", "writer_receipt_path", "display_receipts"}.intersection(intent)
+
+
+def _legacy_locator(archived: Path, result: dict[str, Any], verified_at: str) -> tuple[list[str], str]:
+    """The only historical rendering difference is omission of the standalone unit ID."""
+    keys = _retrieval_keys_for_package(archived, result["formal_ids"], include_unit_id=False)
+    text = _render_locator(package_id=result["package_id"], formal_ids=result["formal_ids"],
+                           archive_relative_path=result["archive_relative_path"],
+                           manifest_sha256=result["archive_manifest_sha256"], package_sha256=result["package_sha256"],
+                           verified_at=verified_at, retrieval_keys=keys)
+    return keys, text
 
 
 def resolve_archived_package_from_pointer(
@@ -438,7 +452,10 @@ def resolve_archived_package_from_pointer(
     if (
         locator.get("type") != "raw_archive_locator"
         or locator.get("subject") != "english"
+        or locator.get("archive_volume") != "T9-Data"
+        or locator.get("archive_status") != "verified"
         or locator.get("package_id") != package_id
+        or ("locator_sha256" in pointer and pointer["locator_sha256"] != file_sha256(locator_path))
         or locator.get("raw_archive_package_sha256") != pointer.get("package_sha256")
         or not isinstance(locator.get("retrieval_keys"), list)
         or package_id not in locator.get("retrieval_keys", [])
@@ -448,6 +465,17 @@ def resolve_archived_package_from_pointer(
         or pointer.get("archive_relative_path") != relative.as_posix()
     ):
         raise ValidationError("exact archive locator binding mismatch")
+    if "archive_receipt_sha256" in pointer:
+        archive_path = Path(pointer["archive_receipt_path"])
+        if (archive_path.parent != state_root / "receipts/archive" / study_date
+                or file_sha256(archive_path) != pointer["archive_receipt_sha256"]):
+            raise ValidationError("exact archive pointer receipt mismatch")
+        receipt = load_json(archive_path)
+        _verified_archive_intent(archive_path, receipt, Path(receipt["writer_receipt_path"]))
+        results = [r for r in receipt["package_results"] if r["package_id"] == package_id]
+        if (len(results) != 1 or receipt["archive_root"] != str(archive_root)
+                or any(pointer.get(key) != value for key, value in _cleanup_evidence(results[0], archive_path).items())):
+            raise ValidationError("exact archive pointer evidence mismatch")
     archived_root = (archive_root / relative).resolve(strict=True)
     try:
         archived_root.relative_to(archive_root)
@@ -477,7 +505,13 @@ def _terminal_outcomes_from_writer(
 ) -> tuple[dict[str, str], dict[str, list[str]]]:
     dispositions: dict[str, str] = {}
     terminal_outcomes: dict[str, list[str]] = {}
+    event_scope = (writer_receipt.get("authorization") or {}).get("learning_event_scope") or {}
     for package_id in package_ids:
+        if event_scope.get("package_id") == package_id:
+            # An authorization for one event never consumes the whole capture.
+            dispositions[package_id] = "incomplete"
+            terminal_outcomes[package_id] = ["incomplete"]
+            continue
         rows = [
             row
             for row in writer_receipt.get("action_results", [])
@@ -532,6 +566,9 @@ def _archive_intent(
     manifest_path: Path,
     writer_receipt_path: Path,
     *,
+    volume: dict[str, Any],
+    formal_ids: dict[str, list[str]],
+    package_roots: dict[str, Path],
     completed_package_ids: list[str],
     retained_package_ids: list[str],
     display_closures: dict[str, dict[str, Any]],
@@ -545,11 +582,40 @@ def _archive_intent(
         / manifest["study_date"]
         / f"{manifest['batch_id']}.json"
     )
+    existing = load_json(path) if path.exists() else None
+    verified_at = existing.get("verified_at") if existing is not None else utc_now()
+    if not isinstance(verified_at, str) or not verified_at:
+        raise ValidationError("archive intent lacks a verification timestamp")
+    writer_sha = file_sha256(writer_receipt_path)
+    package_bindings = {}
+    for record in manifest["package_documents"]:
+        pid = record["package_id"]
+        if pid not in completed_package_ids:
+            continue
+        root = package_roots[pid]
+        relative = (volume["subject_root"] / manifest["study_date"] / pid).relative_to(volume["archive_root"])
+        locator = dict(package_id=pid, formal_ids=formal_ids[pid], archive_relative_path=relative.as_posix(),
+                       manifest_sha256=record["manifest_sha256"], package_sha256=record["package_sha256"],
+                       verified_at=verified_at, retrieval_keys=_retrieval_keys_for_package(root, formal_ids[pid]))
+        package_bindings[pid] = {
+            "package_id": pid, "package_sha256": record["package_sha256"],
+            "archive_root": str(volume["archive_root"]), "archive_relative_path": relative.as_posix(),
+            "archive_manifest_sha256": record["manifest_sha256"], "tree_sha256": object_sha256(_tree_hashes(root)),
+            "writer_receipt_path": str(writer_receipt_path), "writer_receipt_sha256": writer_sha,
+            "locator_path": str(state_dir.resolve().parent / "wiki/raw_archives" / f"{pid}.md"),
+            "locator_sha256": text_sha256(_render_locator(**locator)),
+            "formal_ids": formal_ids[pid], "retrieval_keys": locator["retrieval_keys"],
+            "display_asset_closure": display_closures[pid], "sentence_support_status": sentence_support_status,
+            "sentence_support_closure": sentence_support_closures.get(pid), "local_path": record["path"],
+        }
     binding = {
         "schema_version": "english_archive_intent_v1",
         "batch_id": manifest["batch_id"],
         "manifest_sha256": file_sha256(manifest_path),
-        "writer_receipt_sha256": file_sha256(writer_receipt_path),
+        "writer_receipt_sha256": writer_sha,
+        "writer_receipt_path": str(writer_receipt_path),
+        "archive_root": str(volume["archive_root"]),
+        "package_bindings": package_bindings,
         "completed_package_ids": completed_package_ids,
         "retained_package_ids": retained_package_ids,
         "display_closures": [display_closures[package_id] for package_id in completed_package_ids],
@@ -564,12 +630,47 @@ def _archive_intent(
             else []
         ),
     }
-    if path.exists():
-        existing = load_json(path)
+    # The closure includes the original verification instant and the original
+    # copy dispositions. Recreating it later with a fresh timestamp changes its
+    # hash even when every displayed asset is identical.
+    if existing is None or "display_receipts" in existing:
+        binding["display_receipts"] = {
+            pid: load_json(Path(display_closures[pid]["receipt_path"])) for pid in completed_package_ids
+        }
+    if existing is not None:
         comparable = {key: value for key, value in existing.items() if key != "verified_at"}
         comparable_binding = dict(binding)
-        if "locator_policy" in existing:
+        if "locator_policy" in existing or not _historical_intent(existing):
             comparable_binding["locator_policy"] = _LOCATOR_POLICY
+        if _historical_intent(existing):
+            # A historical intent has no destination. Never create a copy from
+            # it. Require the exact final tree at the verified canonical path.
+            prior_path = state_dir / "receipts/archive" / manifest["study_date"] / f"{manifest['batch_id']}.json"
+            prior = load_json(prior_path) if prior_path.is_file() else None
+            if path.is_symlink() or prior is not None and (
+                    prior.get("archive_intent_sha256") != file_sha256(path)
+                    or prior.get("archive_root") != binding["archive_root"]
+                    or prior.get("writer_receipt_path") != str(writer_receipt_path)):
+                raise ValidationError("legacy archive intent destination differs")
+            for key in ("package_bindings", "archive_root", "writer_receipt_path"):
+                comparable_binding.pop(key)
+            sealed = {r["package_id"]: r for r in prior["package_results"]} if prior else {}
+            for pid, result in package_bindings.items():
+                final = volume["archive_root"] / result["archive_relative_path"]
+                if (not final.is_dir() or final.resolve(strict=True) != final
+                        or object_sha256(_tree_hashes(final)) != result["tree_sha256"]
+                        or file_sha256(final / "manifest.json") != result["archive_manifest_sha256"]
+                        or validate_conversation_package(final)["package_canonical_sha256"] != result["package_sha256"]):
+                    raise ValidationError("historical intent requires the verified original archive copy")
+                if "locator_policy" not in existing:
+                    locator = Path(result["locator_path"])
+                    keys, text = _legacy_locator(final, result, verified_at)
+                    # Before the archive seal, the locator itself must match
+                    # byte for byte. After it, the receipt pins those bytes.
+                    legacy = (sealed.get(pid, {}).get("locator_sha256") == text_sha256(text) if prior else
+                              locator.is_file() and not locator.is_symlink() and locator.read_bytes() == text.encode())
+                    if legacy:
+                        result.update(retrieval_keys=keys, locator_sha256=text_sha256(text))
         if sentence_support_status == "legacy_support_not_required":
             for key in (
                 "sentence_support_status",
@@ -580,13 +681,22 @@ def _archive_intent(
                 comparable_binding.pop(key, None)
         if comparable != comparable_binding:
             raise IdempotencyConflict("archive intent already binds different committed evidence")
-        return path, existing
-    intent = {**binding, "locator_policy": _LOCATOR_POLICY, "verified_at": utc_now()}
+        return path, {**existing, "package_bindings": package_bindings}
+    intent = {**binding, "locator_policy": _LOCATOR_POLICY, "verified_at": verified_at}
     atomic_write_json(path, intent)
     reopened = load_json(path)
     if reopened != intent:
         raise ValidationError("archive intent failed byte-stable reopen")
     return path, intent
+
+
+def _cleanup_evidence(result: dict[str, Any], archive_path: Path) -> dict[str, Any]:
+    """Preserve historical cleanup receipts while pinning every new link."""
+    if "writer_receipt_sha256" not in result:
+        return {}
+    return {**{key: result[key] for key in ("writer_receipt_path", "writer_receipt_sha256",
+                                            "locator_sha256", "archive_relative_path")},
+            "archive_receipt_sha256": file_sha256(archive_path)}
 
 
 def _display_cleanup_binding(package_result: dict[str, Any]) -> dict[str, Any]:
@@ -691,6 +801,7 @@ def _cleanup_local_package(
         "archive_receipt_sha256": file_sha256(archive_receipt_path),
         "locator_path": str(locator_path),
         "locator_sha256": file_sha256(locator_path),
+        **_cleanup_evidence(package_result, archive_receipt_path),
         **_display_cleanup_binding(package_result),
         "pending_component": "cleanup",
         "cleanup_authorized": True,
@@ -718,6 +829,7 @@ def _cleanup_local_package(
         "archive_relative_path": package_result["archive_relative_path"],
         "archive_receipt_path": str(archive_receipt_path),
         "archive_locator_path": str(locator_path),
+        **_cleanup_evidence(package_result, archive_receipt_path),
         **_display_cleanup_binding(package_result),
         "pending_component": "cleanup",
         "created_at": cleanup_intent["pointer_created_at"],
@@ -728,10 +840,30 @@ def _cleanup_local_package(
     else:
         atomic_write_json(pointer_path, pointer)
     reopened = load_json(pointer_path)
-    if reopened["package_sha256"] != package_result["package_sha256"]:
+    if reopened != pointer:
         raise ValidationError("archive pointer verification failed")
     if fault_at == "after_pointer":
         raise SimulatedArchiveFailure(str(pointer_path))
+    receipt = load_json(archive_receipt_path)
+    archive_root = Path(package_result["archive_root"])
+    archived_root = archive_root / package_result["archive_relative_path"]
+    if (not any({**row, "sentence_support_status": row.get("sentence_support_status", "legacy_support_not_required")}
+                == package_result for row in receipt["package_results"])
+            or file_sha256(archive_receipt_path) != cleanup_intent["archive_receipt_sha256"]
+            or file_sha256(Path(receipt["archive_intent_path"])) != receipt["archive_intent_sha256"]
+            or file_sha256(Path(receipt["writer_receipt_path"])) != receipt["writer_receipt_sha256"]
+            or file_sha256(locator_path) != package_result["locator_sha256"]
+            or load_json(cleanup_intent_path) != cleanup_intent
+            or object_sha256(_tree_hashes(archived_root)) != package_result["tree_sha256"]
+            or object_sha256(_tree_hashes(local_root)) != package_result["tree_sha256"]):
+        raise ValidationError("archive evidence changed before cleanup")
+    if package_result.get("sentence_support_status") == "closed":
+        _, support = validate_sentence_support_refresh(
+            state_root, manifest_path=state_root / "nightly" / relative.parts[0] / f"{receipt['batch_id']}.manifest.json",
+            writer_receipt_path=Path(receipt["writer_receipt_path"]), package_id=package_result["package_id"],
+        )
+        if support != package_result.get("sentence_support_closure"):
+            raise ValidationError("sentence-support closure changed before local cleanup")
     shutil.rmtree(local_root)
     if local_root.exists():
         raise ValidationError("local package cleanup did not complete")
@@ -753,6 +885,7 @@ def _cleanup_local_package(
         "pointer_path": str(pointer_path),
         "archive_receipt_path": str(archive_receipt_path),
         "locator_path": str(locator_path),
+        **_cleanup_evidence(package_result, archive_receipt_path),
         **_display_cleanup_binding(package_result),
         "pending_component": None,
         "local_package_removed": True,
@@ -796,6 +929,8 @@ def _resume_cleanup_after_local_delete(
         or intent.get("archive_receipt_sha256") != file_sha256(archive_receipt_path)
         or intent.get("locator_path") != package_result["locator_path"]
         or intent.get("locator_sha256") != file_sha256(Path(package_result["locator_path"]))
+        or any(pointer.get(key) != value or intent.get(key) != value
+               for key, value in _cleanup_evidence(package_result, archive_receipt_path).items())
         or any(
             pointer.get(key) != value or intent.get(key) != value
             for key, value in _display_cleanup_binding(package_result).items()
@@ -820,6 +955,7 @@ def _resume_cleanup_after_local_delete(
                 "pointer_path": str(pointer_path),
                 "archive_receipt_path": str(archive_receipt_path),
                 "locator_path": package_result["locator_path"],
+                **_cleanup_evidence(package_result, archive_receipt_path),
                 **_display_cleanup_binding(package_result),
                 "pending_component": None,
                 "local_package_removed": True,
@@ -837,6 +973,7 @@ def _resume_cleanup_after_local_delete(
         "pointer_path": str(pointer_path),
         "archive_receipt_path": str(archive_receipt_path),
         "locator_path": package_result["locator_path"],
+        **_cleanup_evidence(package_result, archive_receipt_path),
         **_display_cleanup_binding(package_result),
         "pending_component": None,
         "local_package_removed": True,
@@ -869,6 +1006,88 @@ def _archive_publication_basis(receipt: dict[str, Any], cleaned_package_ids: lis
     }
 
 
+def _verified_archive_intent(archive_path: Path, receipt: dict[str, Any], writer_path: Path) -> dict[str, Any]:
+    """Validate the seal independently of local staging or cleanup state."""
+    state = archive_path.parents[3]
+    batch = receipt.get("batch_id")
+    day = archive_path.parent.name
+    intent_path = state / "archive-intents" / day / f"{batch}.json"
+    manifest_path = state / "nightly" / day / f"{batch}.manifest.json"
+    core = {k: v for k, v in receipt.items() if k != "receipt_id"}
+    if (archive_path.name != f"{batch}.json" or archive_path.is_symlink()
+            or receipt.get("schema_version") != "english_package_archive_receipt_v2"
+            or receipt.get("status") != "PASS" or receipt.get("local_cleanup_authorized") is not True
+            or receipt.get("receipt_id") != "EN-ARCHIVE-" + object_sha256(core)[:16].upper()
+            or receipt.get("writer_receipt_path") != str(writer_path)
+            or receipt.get("writer_receipt_sha256") != file_sha256(writer_path)
+            or receipt.get("manifest_sha256") != file_sha256(manifest_path)
+            or receipt.get("archive_intent_path") != str(intent_path) or intent_path.is_symlink()
+            or receipt.get("archive_intent_sha256") != file_sha256(intent_path)):
+        raise ValidationError("archive receipt seal mismatch")
+    intent = load_json(intent_path)
+    results = receipt["package_results"]
+    if (intent.get("schema_version") != "english_archive_intent_v1"
+            or ("locator_policy" in intent or not _historical_intent(intent))
+            and intent.get("locator_policy") != _LOCATOR_POLICY
+            or any(intent.get(key) != receipt.get(key) for key in (
+                "batch_id", "manifest_sha256", "writer_receipt_sha256", "verified_at",
+                "retained_package_ids", "display_closures", "sentence_support_refresh", "sentence_support_closures"))
+            or intent.get("completed_package_ids") != [r["package_id"] for r in results]):
+        raise ValidationError("archive receipt differs from intent")
+    if "package_bindings" in intent:
+        if (intent.get("archive_root") != receipt.get("archive_root")
+                or intent.get("writer_receipt_path") != str(writer_path)
+                or set(intent["package_bindings"]) != set(intent["completed_package_ids"])):
+            raise ValidationError("archive intent destination mismatch")
+        for result in results:
+            expected = intent["package_bindings"][result["package_id"]]
+            if (not expected or any(result.get(k) != v for k, v in expected.items())
+                    or result.get("archive_root") != receipt.get("archive_root")
+                    or result.get("writer_receipt_sha256") != receipt["writer_receipt_sha256"]):
+                raise ValidationError("archive package differs from intent")
+    return intent
+
+
+def _verify_archived_files(receipt: dict[str, Any], result: dict[str, Any], day: str) -> Path:
+    root = Path(receipt["archive_root"])
+    relative = Path(receipt["subject_relative_root"]) / day / result["package_id"]
+    final = root / relative
+    if (relative.is_absolute() or ".." in relative.parts or result["archive_root"] != str(root)
+            or result["archive_relative_path"] != relative.as_posix() or final.resolve(strict=True) != final
+            or result.get("verification") != "PASS"):
+        raise ValidationError("archive package destination mismatch")
+    manifest = validate_conversation_package(final)
+    if (manifest["package_id"] != result["package_id"] or manifest["study_date"] != day
+            or manifest["package_canonical_sha256"] != result["package_sha256"]
+            or file_sha256(final / "manifest.json") != result["archive_manifest_sha256"]
+            or object_sha256(_tree_hashes(final)) != result["tree_sha256"]):
+        raise ValidationError("archived package evidence mismatch")
+    if _retrieval_keys_for_package(final, result["formal_ids"]) != result["retrieval_keys"]:
+        intent_path = Path(receipt["archive_intent_path"])
+        intent = load_json(intent_path)
+        keys, text = _legacy_locator(final, result, receipt["verified_at"])
+        if (not _historical_intent(intent) or "locator_policy" in intent
+                or file_sha256(intent_path) != receipt["archive_intent_sha256"]
+                or result["retrieval_keys"] != keys or result["locator_sha256"] != text_sha256(text)):
+            raise ValidationError("archived package retrieval keys differ from the sealed locator policy")
+    return final
+
+
+def _verify_result_locator(repo: Path, receipt: dict[str, Any], result: dict[str, Any], *,
+                           restore_missing: bool = False) -> None:
+    locator = repo.resolve() / "wiki/raw_archives" / f"{result['package_id']}.md"
+    fields = {key: result[key] for key in ("package_id", "formal_ids", "archive_relative_path",
+                                          "package_sha256", "retrieval_keys")}
+    fields.update(manifest_sha256=result["archive_manifest_sha256"], verified_at=receipt["verified_at"])
+    if result["locator_path"] != str(locator) or locator.is_symlink():
+        raise ValidationError("archive locator path differs from package")
+    if restore_missing and not locator.exists():
+        if text_sha256(_render_locator(**fields)) != result["locator_sha256"]:
+            raise ValidationError("missing archive locator cannot reproduce the sealed bytes")
+        write_and_verify_locator(repo, **fields)
+    validate_archive_locator_binding(locator, **fields, expected_locator_sha256=result["locator_sha256"])
+
+
 def retry_archived_publication(
     state_dir: Path, repo_root: Path, writer_receipt: dict[str, Any], *,
     writer_receipt_path: Path, cleanup_local: bool | None = None,
@@ -885,12 +1104,25 @@ def retry_archived_publication(
     if not archive_path.is_file():
         return None
     receipt = load_json(archive_path)
+    _verified_archive_intent(archive_path, receipt, writer_receipt_path)
     if (receipt.get("status") != "PASS" or receipt.get("batch_id") != writer_receipt["batch_id"]
             or receipt.get("manifest_sha256") != writer_receipt["manifest_sha256"]
             or receipt.get("writer_receipt_sha256") != file_sha256(writer_receipt_path)):
         raise ValidationError("archive publication writer binding mismatch")
     cleaned = []
     for row in receipt["package_results"]:
+        archived = _verify_archived_files(receipt, row, day)
+        _verify_result_locator(repo_root, receipt, row)
+        if validate_display_asset_closure(
+            state_dir, repo_root, archived, Path(row["display_asset_closure"]["receipt_path"])
+        ) != row["display_asset_closure"]:
+            raise ValidationError("archive publication display closure mismatch")
+        if row.get("sentence_support_status") == "closed":
+            _, support = validate_sentence_support_refresh(
+                state_dir, manifest_path=state_dir / "nightly" / day / f"{receipt['batch_id']}.manifest.json",
+                writer_receipt_path=writer_receipt_path, package_id=row["package_id"])
+            if support != row["sentence_support_closure"]:
+                raise ValidationError("archive publication sentence-support mismatch")
         cleanup = state_dir / "receipts/archive-cleanup" / day / f"{row['package_id']}.json"
         if cleanup.is_file():
             value = load_json(cleanup)
@@ -899,6 +1131,7 @@ def retry_archived_publication(
                     or value.get("local_package_removed") is not True
                     or Path(row["local_path"]).exists()):
                 raise ValidationError("archive publication cleanup binding mismatch")
+            _resume_cleanup_after_local_delete(state_dir, day, row, archive_receipt_path=archive_path)
             cleaned.append(row["package_id"])
     if cleanup_local is True and len(cleaned) != len(receipt["package_results"]):
         return None
@@ -964,8 +1197,14 @@ def archive_committed_batch(
         / f"{manifest['batch_id']}.json"
     )
     package_root_overrides: dict[str, Path] = {}
+    prior_intent: dict[str, Any] | None = None
     if archive_receipt_path.exists():
         existing_archive_receipt = load_json(archive_receipt_path)
+        prior_intent = _verified_archive_intent(archive_receipt_path, existing_archive_receipt, writer_receipt_path)
+        if any(existing_archive_receipt.get(key) != str(volume[key]) for key in (
+                "archive_root", "volume_name", "volume_uuid", "sentinel_sha256")) or (
+                existing_archive_receipt.get("subject_relative_root") != contract.subject_relative_root.as_posix()):
+            raise ValidationError("archive resume volume differs from the sealed destination")
         for row in existing_archive_receipt.get("package_results", []):
             if not isinstance(row, dict) or row.get("package_id") not in package_ids:
                 continue
@@ -978,6 +1217,16 @@ def archive_committed_batch(
             except ValueError as exc:
                 raise ValidationError("archive resume package override escapes subject root") from exc
             package_root_overrides[row["package_id"]] = archived_root
+    else:
+        prior = state_dir.resolve() / "archive-intents" / manifest["study_date"] / f"{manifest['batch_id']}.json"
+        if prior.is_file():
+            prior_intent = load_json(prior)
+            if (prior.is_symlink()
+                    or (not _historical_intent(prior_intent)
+                        and prior_intent.get("archive_root") != str(volume["archive_root"]))
+                    or prior_intent.get("writer_receipt_sha256") != file_sha256(writer_receipt_path)
+                    or prior_intent.get("manifest_sha256") != file_sha256(manifest_path)):
+                raise IdempotencyConflict("archive intent differs from writer or destination")
     validated_receipt, validated_manifest = validate_canonical_writer_closeout(
         state_dir,
         writer_receipt_path,
@@ -1054,12 +1303,22 @@ def archive_committed_batch(
             / manifest["study_date"]
             / f"{package_id}.json"
         )
+        if prior_intent is not None and not receipt_path.exists():
+            snapshot = prior_intent.get("display_receipts", {}).get(package_id)
+            expected = prior_intent.get("package_bindings", {}).get(package_id, {}).get("display_asset_closure", {})
+            if (not isinstance(snapshot, dict) or snapshot.get("package_id") != package_id
+                    or snapshot.get("package_sha256") != record["package_sha256"]
+                    or expected.get("receipt_path") != str(receipt_path) or receipt_path.is_symlink()
+                    or expected.get("receipt_sha256") != text_sha256(json.dumps(snapshot, ensure_ascii=False, indent=2) + "\n")):
+                raise ValidationError("missing display receipt lacks its original verified bytes")
+            atomic_write_json(receipt_path, snapshot)
         if receipt_path.is_file():
             closure = validate_display_asset_closure(
                 state_dir,
                 repo_root,
                 package_root,
                 receipt_path,
+                repair_missing=True,
             )
         else:
             receipt_path, _ = publish_display_assets(
@@ -1090,6 +1349,10 @@ def archive_committed_batch(
         manifest,
         manifest_path,
         writer_receipt_path,
+        volume=volume,
+        formal_ids=formal_ids,
+        package_roots={pid: package_root_overrides.get(pid, Path(records_by_id[pid]["path"]))
+                       for pid in completed_package_ids},
         completed_package_ids=completed_package_ids,
         retained_package_ids=retained_package_ids,
         display_closures=display_closures,
@@ -1121,13 +1384,13 @@ def archive_committed_batch(
         if [row.get("package_id") for row in package_results] != completed_package_ids:
             raise ValidationError("existing archive receipt package set mismatch")
         for result in package_results:
-            final_root = volume["archive_root"] / result["archive_relative_path"]
-            archived = validate_conversation_package(final_root)
-            if archived["package_canonical_sha256"] != result["package_sha256"]:
-                raise ValidationError("existing archived package failed resume verification")
-            locator = Path(result["locator_path"])
-            if not locator.is_file() or file_sha256(locator) != result["locator_sha256"]:
-                raise ValidationError("existing locator failed resume verification")
+            expected = archive_intent["package_bindings"][result["package_id"]]
+            if (any(result.get(k) != v for k, v in expected.items()
+                    if k not in ("writer_receipt_path", "writer_receipt_sha256"))
+                    or result.get("terminal_outcomes") != terminal_outcomes[result["package_id"]]):
+                raise ValidationError("existing archive receipt package evidence mismatch")
+            _verify_archived_files(existing_receipt, result, manifest["study_date"])
+            _verify_result_locator(repo_root, existing_receipt, result, restore_missing=True)
             closure = display_closures.get(result["package_id"])
             if result.get("display_asset_closure") != closure:
                 raise ValidationError("existing archive receipt display closure binding mismatch")
@@ -1158,51 +1421,38 @@ def archive_committed_batch(
                 / manifest["study_date"]
                 / record["package_id"]
             )
-            tree_hashes, copy_status = _stage_and_finalize_package(
-                local_root,
-                final_root,
-                batch_id=manifest["batch_id"],
-                expected_package_sha256=record["package_sha256"],
-                fault_at=fault_at,
-            )
+            expected = archive_intent["package_bindings"][record["package_id"]]
+            if final_root.exists():
+                if (final_root.resolve(strict=True) != final_root or _tree_hashes(final_root) != _tree_hashes(local_root)
+                        or validate_conversation_package(final_root)["package_canonical_sha256"] != record["package_sha256"]):
+                    raise IdempotencyConflict("existing archive package differs from local bytes")
+                tree_hashes, copy_status = _tree_hashes(final_root), "idempotent_noop"
+            else:
+                if prior_intent is not None and _historical_intent(prior_intent):
+                    raise ValidationError("historical archive copy disappeared before verification")
+                tree_hashes, copy_status = _stage_and_finalize_package(
+                    local_root,
+                    final_root,
+                    batch_id=manifest["batch_id"],
+                    expected_package_sha256=record["package_sha256"],
+                    fault_at=fault_at,
+                )
             archive_relpath = final_root.relative_to(volume["archive_root"]).as_posix()
-            locator_path, locator_sha, retrieval_keys = _package_locator(
-                repo_root, final_root,
-                binding={
-                    "package_id": record["package_id"],
-                    "formal_ids": formal_ids[record["package_id"]],
-                    "archive_relative_path": archive_relpath,
-                    "manifest_sha256": file_sha256(final_root / "manifest.json"),
-                    "package_sha256": record["package_sha256"],
-                    "verified_at": verified_at,
-                },
-                resume_legacy=("locator_policy" not in archive_intent
-                               and copy_status == "idempotent_noop"
-                               and not archive_intent_path.is_symlink()),
-            )
+            if (expected["tree_sha256"] != object_sha256(tree_hashes)
+                    or expected["archive_manifest_sha256"] != file_sha256(final_root / "manifest.json")
+                    or expected["archive_relative_path"] != archive_relpath):
+                raise ValidationError("archive copy differs from intent")
+            _verify_result_locator(repo_root, archive_intent, expected, restore_missing=True)
             package_results.append(
                 {
-                    "package_id": record["package_id"],
-                    "package_sha256": record["package_sha256"],
-                    "archive_root": str(volume["archive_root"]),
-                    "archive_relative_path": archive_relpath,
-                    "archive_manifest_sha256": file_sha256(final_root / "manifest.json"),
-                    "tree_sha256": object_sha256(tree_hashes),
-                    "locator_path": str(locator_path),
-                    "locator_sha256": locator_sha,
-                    "formal_ids": formal_ids[record["package_id"]],
-                    "retrieval_keys": retrieval_keys,
-                    "display_asset_closure": display_closures[record["package_id"]],
-                    "sentence_support_status": sentence_support_status,
-                    "sentence_support_closure": sentence_support_closures.get(record["package_id"]),
+                    **expected,
                     "terminal_outcomes": terminal_outcomes[record["package_id"]],
                     "copy_status": copy_status,
                     "verification": "PASS",
-                    "local_path": str(local_root),
                 }
             )
             if fault_at == "after_locator":
-                raise SimulatedArchiveFailure(str(locator_path))
+                raise SimulatedArchiveFailure(expected["locator_path"])
     receipt_core = {
         "schema_version": "english_package_archive_receipt_v2",
         "status": "PASS",
@@ -1243,13 +1493,16 @@ def archive_committed_batch(
     else:
         atomic_write_json(archive_receipt_path, receipt)
     reopened_receipt = load_json(archive_receipt_path)
-    if reopened_receipt.get("status") != "PASS":
+    if reopened_receipt != receipt:
         raise ValidationError("archive receipt did not reopen as PASS")
+    _verified_archive_intent(archive_receipt_path, reopened_receipt, writer_receipt_path)
     if fault_at == "after_archive_receipt":
         raise SimulatedArchiveFailure(str(archive_receipt_path))
 
     cleanup_results: list[dict[str, Any]] = []
     if cleanup_local:
+        if verify_volume_contract(contract) != volume:
+            raise ValidationError("archive volume changed before local cleanup")
         for result in package_results:
             local_root = Path(result["local_path"])
             if not local_root.exists():
@@ -1353,20 +1606,44 @@ def _protected_message_content(row: dict[str, Any]) -> bool:
     )
 
 
+def _package_for_retrieval_key(repo: Path, key: str) -> str:
+    """Search the local locator notes only. Never enumerate archive packages."""
+    if not isinstance(key, str) or not key.strip() or key.strip() != key or re.fullmatch(r"\d{4}-\d{2}-\d{2}", key):
+        raise ValidationError("archive lookup needs an exact retrieval key")
+    if re.fullmatch(r"EN-PKG-[0-9]{8}-[A-F0-9]{16}", key):
+        return key
+    candidates = []
+    for path in (repo / "wiki/raw_archives").glob("EN-PKG-*.md"):
+        if path.is_symlink() or not re.fullmatch(r"EN-PKG-[0-9]{8}-[A-F0-9]{16}", path.stem):
+            continue
+        note = _parse_locator(path.read_text(encoding="utf-8"))
+        keys = note.get("retrieval_keys")
+        if isinstance(keys, list) and key in keys:
+            candidates.append(path.stem)
+    if len(candidates) != 1:
+        raise ValidationError("archive retrieval key is absent or ambiguous")
+    return candidates[0]
+
+
 def reopen_archived_package(
     repo_root: Path,
     *,
-    package_id: str,
+    package_id: str | None = None,
+    retrieval_key: str | None = None,
     message_sequences: list[int] | None = None,
     attachment_roles: list[str] | None = None,
     contract: VolumeContract = VolumeContract(),
 ) -> dict[str, Any]:
     """Reopen exact locators and ordinary prose. Exam answers require query_review's own scope."""
-    if not re.fullmatch(r"EN-PKG-[0-9]{8}-[A-F0-9]{16}", package_id):
+    if retrieval_key is not None:
+        if package_id is not None:
+            raise ValidationError("choose one archive lookup key")
+        package_id = _package_for_retrieval_key(repo_root.resolve(), retrieval_key)
+    if not isinstance(package_id, str) or not re.fullmatch(r"EN-PKG-[0-9]{8}-[A-F0-9]{16}", package_id):
         raise ValidationError("archive reopen requires an exact package_id")
     volume = verify_volume_contract(contract)
     locator_path = repo_root.resolve() / "wiki" / "raw_archives" / f"{package_id}.md"
-    if not locator_path.is_file():
+    if locator_path.is_symlink() or not locator_path.is_file():
         raise ValidationError("exact raw archive locator note is missing")
     locator_text = locator_path.read_text(encoding="utf-8")
     locator = _parse_locator(locator_text)
@@ -1401,12 +1678,35 @@ def reopen_archived_package(
     if manifest["package_canonical_sha256"] != locator.get("raw_archive_package_sha256"):
         raise ValidationError("archived package SHA does not match locator")
     retrieval_keys = locator.get("retrieval_keys")
+    formal_ids = locator.get("formal_ids")
     if (
         not isinstance(retrieval_keys, list)
-        or package_id not in retrieval_keys
-        or manifest.get("study_date") not in retrieval_keys
+        or not isinstance(formal_ids, list)
+        or not all(isinstance(value, str) and value.strip() for value in formal_ids)
+        or (retrieval_key is not None and retrieval_key not in retrieval_keys)
     ):
         raise ValidationError("archived package locator retrieval_keys are incomplete")
+    if retrieval_keys != _retrieval_keys_for_package(archived_root, formal_ids):
+        # The narrow, pre-unit-ID exception requires the original archive
+        # seal. No arbitrary note can elect itself into historical handling.
+        state = repo_root.resolve() / "intake"
+        day = manifest["study_date"]
+        pointer_path = state / "archive-pointers" / day / f"{package_id}.json"
+        if not pointer_path.is_file() or pointer_path.is_symlink():
+            raise ValidationError("historical locator requires its verified archive pointer")
+        pointer = load_json(pointer_path)
+        archive_path = Path(str(pointer.get("archive_receipt_path", "")))
+        if (archive_path.parent != state / "receipts/archive" / day
+                or resolve_archived_package_from_pointer(
+                    state, repo_root, study_date=day, package_id=package_id,
+                    expected_package_sha256=manifest["package_canonical_sha256"]) != archived_root):
+            raise ValidationError("historical locator archive pointer mismatch")
+        seal = load_json(archive_path)
+        _verified_archive_intent(archive_path, seal, Path(seal["writer_receipt_path"]))
+        rows = [r for r in seal["package_results"] if r["package_id"] == package_id]
+        if len(rows) != 1 or _verify_archived_files(seal, rows[0], day) != archived_root:
+            raise ValidationError("historical locator archive identity mismatch")
+        _verify_result_locator(repo_root, seal, rows[0])
 
     from .current_unit import capture_identity_issue
 
