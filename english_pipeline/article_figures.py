@@ -247,7 +247,9 @@ def reading_lookup_texts(model, *, history_cards=False):
                         ("source_form", "context_meaning", "user_translation", "sense_cue"))
             for use in entry.get("exam_usages", []):
                 yield from (use[field] for field in ("example", "translation"))
-                yield from reading_lookup_texts(use["diagram"], history_cards=history_cards)
+                diagram = use.get("diagram")
+                if isinstance(diagram, dict) and diagram.get("sentence") and isinstance(diagram.get("nodes"), list):
+                    yield from reading_lookup_texts(diagram, history_cards=history_cards)
             for sense in entry.get("meanings", []):
                 yield from (sense.get(field, "") for field in ("pos", "meaning", "cue", "example", "translation"))
             ref = entry.get("reference") or {}

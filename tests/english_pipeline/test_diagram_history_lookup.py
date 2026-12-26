@@ -139,6 +139,20 @@ class DiagramHistoryLookup(unittest.TestCase):
         observation["key"] = "syntax:wait"
         self.assertFalse(figures.reading_figure_has_word(rendered(), "weight"))
 
+    def test_legacy_example_without_map_does_not_block_the_next_meaning(self):
+        renderer = figures.native_renderer(self.repo)
+        data = renderer.prepare_sentence(self.diagram, context=dict(
+            sentence=self.diagram["sentence"], vocabulary=[], memory={"matched": [self.point]}))
+        data["nodes"][0]["vocabulary"] = [
+            dict(item="wait", source_form="wait", exam_usages=[dict(
+                example="They pause here.", translation="他们在此停下。", private_note="unavailable")]),
+            dict(item="We", source_form="We", sense_cue="subject"),
+        ]
+        figure = renderer.render_sentence(data, self.root / "test.html")[1].encode()
+        self.assertTrue(figures.reading_figure_has_word(figure, "pause"))
+        self.assertTrue(figures.reading_figure_has_word(figure, "subject"))
+        self.assertFalse(figures.reading_figure_has_word(figure, "unavailable"))
+
     def test_missing_legacy_coverage_does_not_interrupt_lookup_of_later_public_words(self):
         renderer = figures.native_renderer(self.repo)
         data = renderer.prepare_sentence(self.diagram, context=dict(
