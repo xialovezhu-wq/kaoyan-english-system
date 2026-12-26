@@ -1,5 +1,6 @@
 // Offline postMessage schedules for the real frequency client. No browser or HTTP service.
 import assert from 'node:assert/strict';
+import {execFileSync} from 'node:child_process';
 import {readFileSync} from 'node:fs';
 import test from 'node:test';
 import vm from 'node:vm';
@@ -22,6 +23,7 @@ function client({parent,seed=0,request,pathname='/english/a/SYN-TEST',withCrypto
     remove(){this.isConnected=false;if(panel===this)panel=null}
     closest(selector){
       if(this.tag==='button' && selector.includes('.word-form'))return this;
+      if(selector.includes('[data-node-id]'))return this.chunk;
       if(selector.startsWith('p,'))return this.parentElement;
       return null;
     }
@@ -38,8 +40,9 @@ function client({parent,seed=0,request,pathname='/english/a/SYN-TEST',withCrypto
   code.runInContext(ctx);
   return {
     bridge:ctx.EnglishReadingFrequency,
-    click(form){
+    click(form,chunk){
       const target=new Element('button');
+      if(chunk)target.chunk={textContent:chunk};
       target.textContent=form;target.parentElement=new Element('p');
       listeners.click({target});
     },
@@ -51,6 +54,7 @@ function client({parent,seed=0,request,pathname='/english/a/SYN-TEST',withCrypto
       timers.delete(id);fn();
     },
     get text(){return panel?.children[1]?.children[0]?.textContent??null},
+    get rows(){return panel?.children.slice(1).map(row=>row.children.map(cell=>cell.textContent))??[]},
     get open(){return !!panel},
     get waiting(){return timers.size}
   };
@@ -155,3 +159,111 @@ for(const [pathname,endpoint] of [['/english/a/SYN-TEST','/english/reading-frequ
     doc.close();assert.equal(doc.open,false);
   });
 }
+
+function frameResults(){
+  const messages=[],doc=client({parent:{postMessage:data=>messages.push(data)}});
+  return (word,entries,chunk)=>{
+    doc.click(word,chunk);
+    const request=messages.shift();
+    assert.ok(request,'click must start a lookup');
+    doc.receive({type:'english-reading-frequency-result',id:request.id,entries});
+    return doc.rows;
+  };
+}
+
+test('native and review clients preserve real zero results and count all 17 hit years',async()=>{
+  const years=Object.fromEntries(Array.from({length:17},(_,i)=>[2010+i,4]));
+  for(const pathname of ['/english/a/SYN-TEST','/review']){
+    const output=[{form:'made progress',hits:68,texts:68,years},{form:'harbor',hits:0,texts:0,years:{}},
+                  {form:'harbor',hits:0,texts:0,years:{2026:1}}];
+    const doc=client({pathname,request:async()=>({ok:true,json:async()=>output.shift()})});
+    doc.click('Made progress');await settle();
+    assert.deepEqual(doc.rows,[['Made progress · 原样 68 次',
+      Object.keys(years).map(year=>year+' 年 4 次').join('、')]]);
+    doc.click('harbor');await settle();
+    assert.deepEqual(doc.rows,[['harbor · 原样 0 次','暂无命中年份']]);
+    doc.click('harbor');await settle();
+    assert.deepEqual(doc.rows,[['harbor · 词频暂不可用']]);
+  }
+});
+
+test('only the exact native lexicon key matches a requested surface, including acronyms',()=>{
+  const show=frameResults();
+  for(const [asked,key,wrong] of [
+    ['US','US','us'],['us','us','US'],['Us','us','US'],['IT','IT','it'],['it','it','IT'],
+    ['WHO','WHO','who'],['Who','who','WHO'],['U.S.','U.S.','US'],['U.S','U.S','U.S.'],
+    ['US Study','US study','us study'],['Us Study','us study','US study'],
+    ['W.T.O. Talks','W.T.O. talks','w.t.o. talks'],['FOLLOW','follow','FOLLOW'],
+    ['Café','café','cafe'],['Straße','strasse','straße'],['ＡＩ','AI','ai'],
+    ['Harbor','harbor','orchard']
+  ]){
+    assert.deepEqual(show(asked,[result(key,3)]),[[asked+' · 原样 3 次','2024 年 3 次']],asked);
+    assert.deepEqual(show(asked,[result(wrong,3)]),[[asked+' · 词频暂不可用']],asked);
+  }
+});
+
+test('the client accepts the Python lexicon echo for every native acronym and ordinary case variant',()=>{
+  const probes=JSON.parse(execFileSync(process.env.PYTHON || 'python3',['-B','-c',`
+import json
+from english_pipeline.exam_lexicon import ACRONYMS, WORD, key
+forms = {"Harbor", "harbor", "HARBOR", "Made progress", "Café", "Straße", "ＡＩ", "Don't", "Part-time"}
+for term in ACRONYMS:
+    forms.update([term, term.title(), term.lower(), ".".join(term) + ".", term + " Study", "The " + term])
+def echo(value):
+    normalized = key(value)
+    return normalized if " ".join(WORD.findall(normalized)) == normalized else None
+print(json.dumps([(value, echo(value)) for value in sorted(forms)]))
+`],{cwd:new URL('../',import.meta.url),encoding:'utf8'}));
+  const show=frameResults();
+  for(const [asked,echo] of probes){
+    // The native lexicon also has non-word entries such as R&D, outside both lookup grammars.
+    if(echo===null){
+      const doc=client({parent:{postMessage:()=>assert.fail('unexpected lookup: '+asked)}});
+      doc.click(asked);
+      assert.equal(doc.open,false);
+      continue;
+    }
+    assert.deepEqual(show(asked,[result(echo,1)]),[[asked+' · 原样 1 次','2024 年 1 次']],asked);
+    const wrong=echo===echo.toLowerCase()?echo.toUpperCase():echo.toLowerCase();
+    if(wrong!==echo)assert.deepEqual(show(asked,[result(wrong,1)]),[[asked+' · 词频暂不可用']],asked);
+  }
+});
+
+test('mismatched counts, invalid year maps and malformed reply types cannot become counts',()=>{
+  const show=frameResults(),ok=result('harbor',2);
+  const unavailable=[['harbor · 词频暂不可用']];
+  for(const entries of [null,undefined,'wrong',{}, {0:ok}, [], [null],[{}],[false],['wrong']]){
+    assert.deepEqual(show('harbor',entries),unavailable);
+  }
+  for(const value of [-1,0.5,true,false,'2',null,undefined,Infinity,NaN,Number.MAX_SAFE_INTEGER+1,[],{}]){
+    for(const row of [{...ok,hits:value},{...ok,years:{2024:value}},{...ok,form:value}]){
+      assert.deepEqual(show('harbor',[row]),unavailable);
+    }
+  }
+  for(const years of [null,undefined,1,true,'2024',[],new Map(),new Date()]){
+    assert.deepEqual(show('harbor',[{...ok,hits:0,years}]),unavailable);
+  }
+  for(const year of [2009,2027,'02010','2010 ','02025','2e3','2024.0','２０２４','year']){
+    assert.deepEqual(show('harbor',[{...ok,years:{[year]:2}}]),unavailable);
+  }
+  for(const years of [{},{2010:1},{2010:2,2026:1},{2010:2,2026:0},{2010:3,2026:-1},
+                      {2010:1.5,2026:0.5},{2010:1,2026:'1'}]){
+    assert.deepEqual(show('harbor',[{...ok,years}]),unavailable);
+  }
+  assert.deepEqual(show('harbor',[{...ok,years:{2026:1,2010:1}}]),
+                   [['harbor · 原样 2 次','2010 年 1 次、2026 年 1 次']]);
+});
+
+test('word and phrase slots validate independently without trusting reply size or order',()=>{
+  const show=frameResults(),word=result('US',3),phrase=result('US policy',2);
+  const wordOk=['单词 US · 原样 3 次','2024 年 3 次'],wordBad=['单词 US · 词频暂不可用'];
+  const phraseOk=['整组 US policy · 原样 2 次','2024 年 2 次'],phraseBad=['整组 US policy · 词频暂不可用'];
+  for(const [entries,expected] of [
+    [[word,phrase],[wordOk,phraseOk]],[[phrase,word],[wordBad,phraseBad]],
+    [[result('us',3),phrase],[wordBad,phraseOk]],[[word,result('us policy',2)],[wordOk,phraseBad]],
+    [[word,word],[wordOk,phraseBad]],[[word],[wordOk,phraseBad]],
+    [[undefined,phrase],[wordBad,phraseOk]],[[word,phrase,result('extra',99)],[wordOk,phraseOk]],
+    [[{...word,hits:1},phrase],[wordBad,phraseOk]],[[word,{...phrase,years:{2027:2}}],[wordOk,phraseBad]],
+    [null,[wordBad,phraseBad]]
+  ])assert.deepEqual(show('US',entries,'US policy'),expected);
+});

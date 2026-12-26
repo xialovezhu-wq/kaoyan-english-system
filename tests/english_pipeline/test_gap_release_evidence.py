@@ -2,6 +2,7 @@
 import json
 from pathlib import Path
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 import unittest
 
@@ -46,6 +47,31 @@ class ReleaseEvidenceCheck(unittest.TestCase):
         errors = tracked_violations(self.root)
         self.assertEqual(len(errors), len(samples) + 2)
         self.assertTrue(all(any(f"label{i}.py" in line for line in errors) for i in range(len(samples))))
+
+    def test_large_ignored_index_still_checks_both_ends_and_the_remaining_sources(self):
+        self.stage(".gitignore", b"held-*/\n")
+        self.stage("scripts/keep.py", b"assert True\n")
+        self.stage("scripts/misplaced.py", b'{"role":"user","content":"synthetic sample"}')
+        names = [f"held-{n:04d}/source file and long note-{n:04d}.py" for n in range(640)]
+        names.extend(["held-a/first\nsecond.py", "held-a/a\tb.py", "held-b/例子.py"])
+        for name in names:
+            path = self.root / name
+            path.parent.mkdir(exist_ok=True)
+            path.write_bytes(b"assert True\n")
+        subprocess.run(["git", "add", "-f", "."], cwd=self.root, check=True)
+        # Bound the subprocess so a saturated stdin/stdout pair cannot stall the suite.
+        check = (
+            "from pathlib import Path;import json,sys;"
+            "from scripts.verify_gpt56_prompt_stack import tracked_violations;"
+            "print(json.dumps(tracked_violations(Path(sys.argv[1]))))"
+        )
+        proc = subprocess.run([sys.executable, "-B", "-c", check, str(self.root)],
+                              cwd=Path(__file__).resolve().parents[2],
+                              timeout=12, capture_output=True, text=True, check=True)
+        self.assertCountEqual(json.loads(proc.stdout), [
+            *("excluded file in public index: " + name for name in names),
+            "unapproved material in public index: scripts/misplaced.py",
+        ])
 
     def test_explicit_synthetic_examples_and_real_schemas_remain_publishable(self):
         for i, item in enumerate([{"example_only": True, "subject": "english"},
