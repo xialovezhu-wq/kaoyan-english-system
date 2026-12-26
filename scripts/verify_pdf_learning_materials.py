@@ -15,6 +15,10 @@ from urllib.parse import unquote
 
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+from english_pipeline.syllabus_index import SyllabusIndexError, validate_syllabus_index
+
 FAILURES: list[str] = []
 PASSES: list[str] = []
 
@@ -185,6 +189,14 @@ def verify_syllabus_reference() -> None:
         "raw/reference_sources/syllabus_vocabulary/syllabus_vocabulary_strategic_review.jsonl"
     )
     pending = load_jsonl("raw/reference_sources/syllabus_vocabulary/syllabus_vocabulary_pending_review.jsonl")
+
+    unique = load_jsonl("raw/reference_sources/syllabus_vocabulary/syllabus_vocabulary_unique.jsonl")
+    try:
+        validate_syllabus_index(entries, unique, source_id=manifest.get("source_id"))
+    except SyllabusIndexError as exc:
+        check(False, "大纲词汇去重索引与出现记录一致", str(exc))
+    else:
+        check(True, "大纲词汇去重索引与出现记录一致", f"unique={len(unique)}")
 
     targets = manifest["printed_targets"]
     section_actual = Counter(item.get("section") for item in entries)

@@ -33,6 +33,7 @@ from english_pipeline.review_status import (
     load_review_status_ledger,
     review_window as _review_window,
 )
+from english_pipeline.syllabus_index import SOURCE_ID, VERIFIED, SyllabusIndexError, validate_syllabus_index
 from english_pipeline.util import file_sha256 as _file_sha256
 
 
@@ -308,17 +309,16 @@ def select_writing_vocab(
 def syllabus_indexes(
     unique_rows: list[dict[str, Any]], entries: list[dict[str, Any]]
 ) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
-    by_id = {str(row.get("entry_id")): row for row in entries}
-    by_norm = {norm(str(row.get("normalized", ""))): row for row in unique_rows}
-    verified_by_norm: dict[str, dict[str, Any]] = {}
+    by_id = validate_syllabus_index(entries, unique_rows)
+    by_norm = {norm(row["normalized"]): row for row in unique_rows}
+    if len(by_norm) != len(unique_rows):
+        raise SyllabusIndexError("duplicate normalized syllabus lookup")
+    # A mixed group can still have an individually verified occurrence.
+    verified_by_norm = {}
     for item_norm, row in by_norm.items():
-        verified_occurrences = [
-            by_id[entry_id]
-            for entry_id in row.get("entry_ids", [])
-            if entry_id in by_id and str(by_id[entry_id].get("verification_status", "")).startswith("verified_")
-        ]
-        if verified_occurrences:
-            verified_by_norm[item_norm] = verified_occurrences[0]
+        canonical = by_id[row["canonical_entry_id"]]
+        if canonical["verification_status"] == VERIFIED:
+            verified_by_norm[item_norm] = canonical
     return by_norm, by_id, verified_by_norm
 
 
@@ -351,7 +351,19 @@ def select_syllabus(
         if not item_norm or item_norm in seen:
             return
         if item_norm in verified_by_norm:
-            selected.append(syll_ref(verified_by_norm[item_norm], basis))
+            occurrence = verified_by_norm[item_norm]
+            index = by_norm.get(item_norm, {})
+            ids = index.get("entry_ids")
+            # The caller can pass separate or stale lookup tables.
+            if (index.get("normalized") != item_norm or occurrence.get("normalized") != item_norm
+                    or occurrence.get("source_id") != SOURCE_ID
+                    or occurrence.get("verification_status") != VERIFIED
+                    or occurrence.get("entry_id") != index.get("canonical_entry_id")
+                    or not isinstance(ids, list) or occurrence.get("entry_id") not in ids
+                    or type(index.get("occurrence_count")) is not int or index["occurrence_count"] != len(ids)
+                    or index.get("verification_status") not in (VERIFIED, "mixed_with_pending_review")):
+                raise SyllabusIndexError(f"syllabus occurrence does not support {item_norm}")
+            selected.append(syll_ref(occurrence, basis))
             seen.add(item_norm)
         elif item_norm in by_norm:
             row = by_norm[item_norm]
@@ -1077,7 +1089,10 @@ def main() -> None:
     args = parser.parse_args()
 
     root = Path(args.root).resolve()
-    result = verify(root) if args.verify_only else build_packet(args)
+    try:
+        result = verify(root) if args.verify_only else build_packet(args)
+    except SyllabusIndexError as exc:
+        raise SystemExit(str(exc)) from exc
     print(json.dumps(result, ensure_ascii=False, indent=None if args.compact else 2, sort_keys=True))
     if result.get("status") == "FAIL":
         raise SystemExit(1)

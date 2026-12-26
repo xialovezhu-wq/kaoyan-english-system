@@ -19,6 +19,7 @@ import json
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unicodedata
 from collections import Counter, defaultdict
@@ -32,12 +33,17 @@ from PIL import Image
 
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+from english_pipeline.syllabus_index import (
+    SOURCE_ID, SyllabusIndexError, build_unique, status_rollup, validate_syllabus_index,
+)
+
 DEFAULT_PDF = Path(
     "/Users/your-user/Desktop/1. 1980-2025考研英一真题+解析/"
     "5.  大纲词汇背诵宝典 英语一.pdf"
 )
 
-SOURCE_ID = "SRC-SYLLABUS-VOCABULARY-BOOKLET-001"
 BODY_START_PAGE = 5
 BODY_END_PAGE = 90
 EXPECTED_PDF_PAGES = 92
@@ -1513,46 +1519,6 @@ def apply_strategic_review(
     return overlay_rows, validate_strategic_review(entries, overlay_rows)
 
 
-def status_rollup(statuses: Iterable[str]) -> str:
-    values = set(statuses)
-    if values == {"verified_manual_visual"}:
-        return "verified_manual_visual"
-    if values and all(
-        value.startswith(("ocr_consensus", "ocr_majority")) and "pending_review" not in value
-        for value in values
-    ):
-        return "ocr_consensus_unreviewed"
-    if "verified_manual_visual" in values or any(
-        value.startswith(("ocr_consensus", "ocr_majority")) for value in values
-    ):
-        return "mixed_with_pending_review"
-    return "pending_review_only"
-
-
-def build_unique(entries: Sequence[dict[str, object]]) -> list[dict[str, object]]:
-    grouped: dict[str, list[dict[str, object]]] = defaultdict(list)
-    for entry in entries:
-        grouped[str(entry["normalized"])].append(entry)
-    unique_rows: list[dict[str, object]] = []
-    for normalized in sorted(grouped):
-        occurrences = grouped[normalized]
-        canonical = next(
-            (row for row in occurrences if row["verification_status"] == "verified_manual_visual"),
-            occurrences[0],
-        )
-        unique_rows.append(
-            {
-                "normalized": normalized,
-                "canonical_entry_id": canonical["entry_id"],
-                "occurrence_count": len(occurrences),
-                "entry_ids": [row["entry_id"] for row in occurrences],
-                "sections": list(dict.fromkeys(str(row["section"]) for row in occurrences)),
-                "verification_status": status_rollup(str(row["verification_status"]) for row in occurrences),
-            }
-        )
-    return unique_rows
-
-
 def write_unique(unique_rows: Sequence[dict[str, object]]) -> None:
     jsonl_write(UNIQUE_JSONL_PATH, unique_rows)
     with UNIQUE_TSV_PATH.open("w", encoding="utf-8", newline="") as handle:
@@ -2321,9 +2287,6 @@ def verify_outputs(*, strict_count: bool) -> dict[str, object]:
         if status.startswith("verified_") and status != "verified_manual_visual":
             failures.append(f"row {index}: OCR-only status must not claim verified: {status}")
 
-    expected_unique = len({str(row["normalized"]) for row in entries})
-    if expected_unique != len(unique_rows):
-        failures.append(f"unique mismatch: expected={expected_unique} actual={len(unique_rows)}")
     validation = json.loads(VALIDATION_JSON_PATH.read_text(encoding="utf-8"))
     if validation.get("actual_occurrences") != len(entries):
         failures.append("validation actual_occurrences mismatch")
@@ -2342,6 +2305,10 @@ def verify_outputs(*, strict_count: bool) -> dict[str, object]:
     elif strategic_stats is not None and validation_strategic != strategic_stats:
         failures.append("validation strategic_visual_review mismatch")
     manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+    try:
+        validate_syllabus_index(entries, unique_rows, source_id=manifest.get("source_id"))
+    except SyllabusIndexError as exc:
+        failures.append(str(exc))
     manifest_strategic = manifest.get("strategic_visual_review")
     if not isinstance(manifest_strategic, dict):
         failures.append("manifest strategic_visual_review missing")

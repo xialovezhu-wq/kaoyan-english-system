@@ -20,7 +20,6 @@ import sys
 import tempfile
 import unicodedata
 from collections import Counter, defaultdict
-from functools import cache
 from itertools import zip_longest
 from pathlib import Path
 from typing import Any, Iterable
@@ -30,6 +29,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 from english_pipeline.review_status import effective_mastered_norms, effective_mastered_ids, effective_review_status, load_review_status_ledger
+from english_pipeline.syllabus_index import VERIFIED, SyllabusIndexError, validate_syllabus_index
 from english_pipeline.util import normalize_item
 
 WRITING_MANIFEST = ROOT / "raw/writing_reference/manifest.json"
@@ -437,6 +437,62 @@ def add_edge(
         )
 
 
+def syllabus_nodes(
+    manifest: dict[str, Any], entries: list[dict[str, Any]], unique_rows: list[dict[str, Any]],
+) -> Iterable[tuple[dict[str, Any], str]]:
+    syllabus_source_id = manifest.get("source_id")
+    try:
+        entry_by_id = validate_syllabus_index(entries, unique_rows, source_id=syllabus_source_id)
+    except SyllabusIndexError as exc:
+        raise GraphError(str(exc)) from exc
+    unique_path = relpath(SYLLABUS_UNIQUE)
+    entries_path = relpath(SYLLABUS_ENTRIES)
+    for row in unique_rows:
+        node_id = row["canonical_entry_id"]
+        canonical = entry_by_id[node_id]
+        status = row["verification_status"]
+        allowed = status == VERIFIED
+        source_ref = f"{unique_path}#L{row['_line_no']}"
+        yield {
+            "schema": "writing_vocab_relation_node_v1",
+            "node_id": node_id,
+            "node_type": "syllabus_headword",
+            "label": row["normalized"],
+            "normalized": normalize_text(row["normalized"]),
+            "status": status,
+            "automatic_use_allowed": allowed,
+            "automatic_use_scope": "eligible_as_syllabus_foundation" if allowed else "locator_only",
+            "canonical_entry_id": node_id,
+            "entry_ids": row.get("entry_ids", []),
+            "occurrence_count": row.get("occurrence_count", 0),
+            "sections": row.get("sections", []),
+            "pdf_page": canonical.get("pdf_page"),
+            "column": canonical.get("column"),
+            "source_id": syllabus_source_id,
+            "source_ref": sorted([source_ref, f"{entries_path}#{node_id}"]),
+        }, source_ref
+
+
+def verify_syllabus_nodes(nodes: list[dict[str, Any]], summary: dict[str, Any]) -> None:
+    """Check previously built nodes against the same source records as a fresh build."""
+    stored = {node["node_id"]: node for node in nodes if node["node_type"] == "syllabus_headword"}
+    if len(stored) != summary.get("syllabus_unique_count"):
+        raise GraphError("syllabus node count mismatch")
+    verified = 0
+    for expected, _ in syllabus_nodes(
+        read_json(SYLLABUS_MANIFEST), read_jsonl(SYLLABUS_ENTRIES), read_jsonl(SYLLABUS_UNIQUE),
+    ):
+        node_id = expected["node_id"]
+        node = stored.pop(node_id, None)
+        if node is None or any(
+            type(node.get(field)) is not type(value) or node[field] != value for field, value in expected.items()
+        ):
+            raise GraphError(f"syllabus node differs from its source: {node_id}")
+        verified += expected["automatic_use_allowed"]
+    if stored or summary.get("syllabus_verified_count") != verified:
+        raise GraphError("syllabus source coverage mismatch")
+
+
 def build_graph() -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any], dict[str, Any]]:
     writing_manifest = read_json(WRITING_MANIFEST)
     syllabus_manifest = read_json(SYLLABUS_MANIFEST)
@@ -503,7 +559,9 @@ def build_graph() -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str,
                 "source_ref": [f"{relpath(WRITING_MANIFEST)}#sources/{source_id}"],
             },
         )
-    syllabus_source_id = syllabus_manifest["source_id"]
+    syllabus_source_id = syllabus_manifest.get("source_id")
+    if not syllabus_source_id:
+        raise GraphError("missing syllabus source ID")
     add_node(
         nodes,
         {
@@ -755,40 +813,11 @@ def build_graph() -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str,
 
     # One node per normalized syllabus headword.  Only manually verified
     # statuses can be auto-used; OCR consensus is still a locator, not proof.
-    entry_by_id = {row["entry_id"]: row for row in syllabus_entries}
     syllabus_token_index: dict[str, str] = {}
-    # Resolve each path on first use, scoped to this build and its current root.
-    syllabus_relpath = cache(relpath)
-    for row in syllabus_unique:
-        node_id = row["canonical_entry_id"]
-        status = row.get("verification_status", "")
-        allowed = status.startswith("verified_")
-        canonical = entry_by_id.get(node_id)
-        if canonical is None:
-            raise GraphError(f"syllabus unique row references missing entry: {node_id}")
-        source_ref = f"{syllabus_relpath(SYLLABUS_UNIQUE)}#L{row['_line_no']}"
-        add_node(
-            nodes,
-            {
-                "schema": "writing_vocab_relation_node_v1",
-                "node_id": node_id,
-                "node_type": "syllabus_headword",
-                "label": row["normalized"],
-                "normalized": normalize_text(row["normalized"]),
-                "status": status,
-                "automatic_use_allowed": allowed,
-                "automatic_use_scope": "eligible_as_syllabus_foundation" if allowed else "locator_only",
-                "canonical_entry_id": node_id,
-                "entry_ids": row.get("entry_ids", []),
-                "occurrence_count": row.get("occurrence_count", 0),
-                "sections": row.get("sections", []),
-                "pdf_page": canonical.get("pdf_page"),
-                "column": canonical.get("column"),
-                "source_id": syllabus_source_id,
-                "source_ref": [source_ref, f"{syllabus_relpath(SYLLABUS_ENTRIES)}#{node_id}"],
-            },
-        )
-        normalized = normalize_text(row["normalized"])
+    for node, source_ref in syllabus_nodes(syllabus_manifest, syllabus_entries, syllabus_unique):
+        add_node(nodes, node)
+        node_id = node["node_id"]
+        normalized = node["normalized"]
         if re.fullmatch(r"[a-z]+(?:[-'][a-z]+)*", normalized):
             if normalized in syllabus_token_index:
                 raise GraphError(f"duplicate unique syllabus token: {normalized}")
@@ -1372,6 +1401,7 @@ def verify_only() -> dict[str, Any]:
     summary = read_json(SUMMARY_PATH)
     manifest = read_json(MANIFEST_PATH)
     validate_graph(nodes, edges, lookup, summary)
+    verify_syllabus_nodes(nodes, summary)
 
     current_inputs = input_hashes()
     recorded_inputs = {row["path"]: row["sha256"] for row in manifest.get("inputs", [])}
