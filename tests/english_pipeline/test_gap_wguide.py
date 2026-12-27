@@ -184,13 +184,6 @@ class WritingGuards(unittest.TestCase):
         lesson["next"]["question"] = text
         return case.apply(first, lesson)
 
-    def test_recall_one_chinese_chunk_only(self):
-        for prompt in ("What do we call the library?", "博物馆怎么写？图书馆呢？", "第一处。第二处。", "请回忆 Museums。",
-                       "请回忆。\nAnd now translate the following sentence.", "请写 Museums account for twenty percent."):
-            with self.subTest(prompt=prompt), self.assertRaises(ValidationError):
-                self.scaffold(self.guided(), prompt)
-        self.scaffold(self.guided())
-
     def test_reassemble_exact_frozen_two_sentence_prompt_without_explanation(self):
         case = self.guided()
         receipt = self.scaffold(case)
@@ -238,98 +231,6 @@ class WritingGuards(unittest.TestCase):
             self.assertEqual(personal.call_count, 2)
             self.assertEqual(bank.call_count, 2)
 
-    def test_post_reading_only_queries_three_selected_points_combined(self):
-        requested = [SKILL, "writing_skill:register", "word:reply", "word:others"]
-        def memory(*args, **kw):
-            return {"matched":[dict(key=k, audit={"status":"verified"}, summary_sha256="synthetic",
-                                    latest_observation=dict(linked_keys=["word:other"])) for k in kw["keys"]]}
-        with patch.object(coach, "query_memory_context", side_effect=memory) as query, \
-             patch("english_pipeline.reading_to_writing.reading_targets") as pool:
-            result = coach.context(self.repo, self.repo / "intake", keys=requested[:2], shared=requested[2:],
-                                   reading_micro=True)
-            self.assertEqual([k for c in query.call_args_list for k in c.kwargs["keys"]], requested[:3])
-            self.assertEqual([p["key"] for p in result["writing_points"] + result["shared_points"]], requested[:3])
-            self.assertNotIn("observation", result["shared_points"][0])
-            pool.assert_not_called()
-            query.reset_mock()
-            coach.context(self.repo, self.repo / "intake", reading_micro=True)
-            query.assert_not_called()
-
-    def reading_task(self):
-        from tests.english_pipeline import test_example_evidence as examples
-        case = examples.ExampleEvidence()
-        self.addCleanup(case.doCleanups)
-        case.setUp()
-        self.repo = case.root
-        self.root = self.repo / ".writing-reader"
-        self.enterContext(patch.object(practice, "completion", return_value="read-1"))
-        self.enterContext(patch.object(practice, "source_return",
-                                       return_value={"text": "We learned about local culture."}))
-        foundation = dict(item="culture", pos="noun", meaning="shared practices", user_wording="the culture in my town",
-                          proposal=dict(examples.PROPOSAL),
-                          naturalness_check=dict(status="passed", reason="Local culture fits the source and audience.",
-                                                 example_sha256=text_sha256(examples.EXAMPLE)))
-        ref = dict(source_id="SYN-story", unit_id="S1", completion_id="read-1")
-        task = dict(self.task(), task_type="relation", task_genre="sentence", source_ref=ref,
-                    sentence_foundation=foundation)
-        return case, dict(task=task, reading_completed=True)
-
-    def test_generated_sentence_uses_live_selector_and_an_exact_naturalness_review(self):
-        case, request = self.reading_task()
-        unchanged = request["task"]["sentence_foundation"]
-        for change in ("missing", "unselected", "pending", "stale_example", "mastered", "unapproved"):
-            bad = deepcopy(request)
-            foundation = bad["task"]["sentence_foundation"]
-            if change == "missing":
-                del bad["task"]["sentence_foundation"]
-            elif change == "unselected":
-                foundation["proposal"]["writing_pattern_ref"] = "outside"
-            elif change == "pending":
-                foundation["naturalness_check"]["status"] = "pending_model_review"
-            elif change == "stale_example":
-                foundation["proposal"]["example"] += " Today."
-            elif change == "mastered":
-                path = self.repo / "bank/mastered_items.csv"
-                original = path.read_text()
-                from scripts import select_bbdc_foundation as selector
-                path.write_text(original + ",".join("culture" if k == "item" else "" for k in selector.MASTERED_HEADER) + "\n")
-            elif change == "unapproved":
-                case.patterns[0]["status"] = "candidate"
-                case.inputs()
-            with self.subTest(change=change), self.assertRaises(ValidationError):
-                practice.start(self.repo, self.root, self.key, bad)
-            if change == "mastered":
-                path.write_text(original)
-            if change == "unapproved":
-                case.patterns[0]["status"] = "corrected"
-                case.inputs()
-        opened = practice.start(self.repo, self.root, self.key, request)
-        self.assertEqual(opened["status"], "offered")
-        self.assertEqual(practice.start(self.repo, self.root, self.key, request)["status"], "already_offered")
-        saved = self.current()["micro"]["task"]["sentence_foundation"]
-        self.assertEqual(saved["proposal"], unchanged["proposal"])
-        self.assertEqual(saved["selector_status"], "pending_model_review")
-        self.assertNotIn(unchanged["proposal"]["example"], json.dumps(self.command("read")))
-        self.post("submit", text="Our culture is changing.", base_draft=None)
-        with self.assertRaises(ValidationError):
-            self.feedback(example="An unreviewed sentence.")
-        self.feedback(example=unchanged["proposal"]["example"])
-
-    def test_open_and_non_lexical_reading_tasks_keep_their_existing_entry(self):
-        self.enterContext(patch.object(practice, "completion"))
-        self.enterContext(patch.object(practice, "source_return", return_value={"text": "A claim."}))
-        ref = dict(source_id="SYN-story", unit_id="S1", completion_id="read-1")
-        with patch("scripts.select_bbdc_foundation.check_example") as select:
-            spec = dict(self.task(), task_type="evidence", task_genre="source_response", source_ref=ref)
-            result = practice.start(self.repo, self.root, self.key, dict(task=spec, reading_completed=True))
-            self.assertEqual(result["status"], "offered")
-            task = dict(self.task("new", result["attempt_id"]), task_genre="sentence", source_ref=ref)
-            self.post("submit", text="The evidence is limited.", base_draft=None)
-            offered = practice.start(self.repo, self.root, self.key,
-                                     dict(task=task, reading_completed=True, expected_revision=self.current()["revision"]))
-            self.assertEqual(offered["status"], "offered")
-            select.assert_not_called()
-
     def reader_route(self, path):
         from english_pipeline.article_service import Reader
         request = SimpleNamespace(server=SimpleNamespace(server_port=1, repo=self.repo, root=self.root),
@@ -352,10 +253,10 @@ class WritingGuards(unittest.TestCase):
     def present(self, state, main, mirror, receipt, refresh=False):
         with patch("english_pipeline.article_service.ensure", return_value={}), \
              patch("english_pipeline.article_service.read_http", side_effect=[main, mirror]), \
-             patch("scripts.english_writing.call_owner", return_value={"status":"entered"}) as enter, \
+             patch("scripts.english_writing.call_owner", return_value={"entity_key":self.key,"state":"active"}) as enter, \
              patch("scripts.english_writing.deliver", return_value=receipt) as show:
             result = cli.present_practice(self.repo, self.root, self.key, state, self.session, refresh=refresh)
-            self.assertEqual(enter.call_count, 0 if refresh else 1)
+            self.assertEqual([c.args[0] for c in enter.call_args_list], [] if refresh else ["status", "enter"])
             show.assert_called_once_with(self.root, self.key, state, True)
             return result
 

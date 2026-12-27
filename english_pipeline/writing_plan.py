@@ -16,6 +16,8 @@ def duration(seconds):
 def brief(writing, lessons):
     if writing.get("course_label"):
         return writing["course_label"]
+    if writing["mode"] == "complete":
+        return "整篇练习日程已结束"
     if writing["mode"] != "course":
         if "tasks" in writing:
             labels = []
@@ -35,10 +37,14 @@ def brief(writing, lessons):
 
 def essay_parts(writing):
     """Use the part's own year, including on mixed-year genre practice days."""
-    tasks = writing.get("tasks") or [dict(part=part, year=writing["year"]) for part in ("B", "A")]
-    require(all(type(t["year"]) is int and 2020 <= t["year"] <= 2026 and t["part"] in {"A", "B"}
-                for t in tasks), "daily essay practice requires a 2020–2026 paper")
-    return sorted(tasks, key=lambda t:t["part"] != "B")
+    tasks = writing.get("tasks")
+    if tasks is None:
+        tasks = [dict(part=part, year=writing.get("year")) for part in ("B", "A")]
+    require(isinstance(tasks, list) and len(tasks) == 2
+            and all(isinstance(t, dict) and type(t.get("year")) is int and 2020 <= t["year"] <= 2026
+                    and t.get("part") in ("A", "B") for t in tasks)
+            and tasks[0]["part"] != tasks[1]["part"], "daily practice requires Part A and Part B from 2020–2026")
+    return sorted(tasks, key=lambda t: t["part"] != "B")
 
 
 def _writing_tasks(repo, day, writing, study_course):
@@ -70,28 +76,25 @@ def _essay_assignment(repo, snapshot, schedule):
     elif first and rule == "fixed_date":
         sequence = [(r["date"], r["writing"]) for r in schedule.get("days", [])
                     if r["writing"]["mode"] not in {"course", "complete"} and r["date"] >= first]
-    # A legacy stand-alone assignment does not imply a four-paper curriculum.
-    if len(sequence) >= 2:
-        for index, (due, writing) in enumerate(sequence):
-            if due > day:
-                break
-            if len(sequence) >= 4 and index < 4:
-                require({t["year"] for t in essay_parts(writing)} == {2026-index},
-                        "recent essay sequence does not match the four scheduled papers")
-            pending = _writing_tasks(repo, due, writing, None)
-            if pending or due == day:
-                return due, writing, pending, "pending" if pending else "complete"
-        if calendar["mode"] == "complete":
-            return day, calendar, [], "complete"
+    # Older schedules only have a date cursor. Before the first tracked pair,
+    # a missing file says nothing about what the learner did on that day.
+    from .writing_sessions import essay_pair_path
+    tracked = False
+    for index, (due, writing) in enumerate(sequence):
+        if due > day:
+            break
+        pending = _writing_tasks(repo, due, writing, None)
+        if not tracked and due < day and len(pending) == 2:
+            if not essay_pair_path(repo, due, essay_parts(writing)).is_file():
+                continue
+        if len(sequence) >= 4 and index < 4:
+            require({t["year"] for t in essay_parts(writing)} == {2026-index},
+                    "recent essay sequence does not match the four scheduled papers")
+        tracked = True
+        if pending or due == day:
+            return due, writing, pending, "pending" if pending else "complete"
     if calendar["mode"] == "complete":
-        if len(sequence) == 1 and sequence[0][0] < day:
-            due, writing = sequence[0]
-            pending = _writing_tasks(repo, due, writing, None)
-            if len(pending) == 1:
-                return due, writing, pending, "pending"
-            if not pending:
-                return day, calendar, [], "complete"
-        return day, calendar, [], "schedule_exhausted"
+        return day, calendar, [], "complete" if tracked else "schedule_exhausted"
     pending = _writing_tasks(repo, day, calendar, None)
     return day, calendar, pending, "pending" if pending else "complete"
 
@@ -108,6 +111,32 @@ def due_essays(repo, plan):
     return due_essay_progress(repo, plan)[:2]
 
 
+def _method_progress(progress, unit, video, day):
+    """A calendar slot and an unbound player state are not viewing reports."""
+    since = video.get("if_unfinished_since", day)
+    reports = []
+    for item in progress.get("method_observations", []):
+        if (not isinstance(item, dict) or item.get("unit") != unit or item.get("state") not in ("watched", "paused")
+                or not all(isinstance(item.get(k), str) and item[k].strip()
+                           for k in ("message_id", "session_id", "quote", "observed_at"))):
+            continue
+        try:
+            stamp = datetime.fromisoformat(item["observed_at"].replace("Z", "+00:00"))
+        except ValueError:
+            continue
+        if not stamp.tzinfo or not since <= parse_iso_date(item["observed_at"]) <= day:
+            continue
+        if item["state"] == "paused":
+            position = item.get("position")
+            if type(position) is not int or not video["start_seconds"] <= position < video["end_seconds"]:
+                continue
+        reports.append((stamp, item))
+    if not reports:
+        return "unconfirmed", None
+    latest = max(reports, key=lambda report:report[0])[1]
+    return latest["state"], latest.get("position") if latest["state"] == "paused" else None
+
+
 def _daily_tasks(repo, plan, row, readings, lessons, video, progress):
     day = row["date"]
     scope = minor_scope(row["minor"])
@@ -122,14 +151,18 @@ def _daily_tasks(repo, plan, row, readings, lessons, video, progress):
     if video:
         require(video["sequence"] in {"before", "after"}, "unknown method lesson order")
         unit = "method:" + row["method_video"]["key"]
-        reports = [o for o in progress.get("method_observations", []) if o["unit"] == unit
-                   and video.get("if_unfinished_since", plan.get("start", day)) <= parse_iso_date(o["observed_at"]) <= day]
-        watched = any(o["state"] == "watched" for o in reports)
-        video.update(training_paper_year=row["minor"].get("year"), watched=watched, unit=unit)
+        status, position = _method_progress(progress, unit, video, day)
+        video.update(training_paper_year=row["minor"].get("year"), watch_status=status, unit=unit,
+                     watched=True if status == "watched" else None, resume_seconds=position)
         if video["sequence"] == "after" and (not scope or minor):
             video.pop("url")
-        elif not watched:
-            minor.insert(0, dict(kind="method", unit=unit))
+            if not scope:
+                minor.append(dict(kind="method", unit=unit, status="awaiting_question_scope"))
+        elif status != "watched":
+            if position is not None:
+                url = plan["method_videos"][row["method_video"]["key"]]["url"]
+                video["url"] = url + ("&" if "?" in url else "?") + "t=" + str(position)
+            minor.insert(0, dict(kind="method", unit=unit, position=position))
     groups = {"reading":reading, "writing":lessons, "minor":minor}
     preferred = row.get("first_task")
     if preferred in {"method", "specialty"}:
@@ -246,7 +279,11 @@ def current_plan(repo, day=None):
     calendar = writing if writing["mode"] != "complete" else None
     snapshot = dict(date=row["date"], writing=writing, practice_starts=first_essays,
                     essay_start_rule=basis.get("essay_start_rule"), study_course=study_course)
-    writing_date, writing, pending_tasks, essay_status = _essay_assignment(repo, snapshot, plan)
+    from .writing_sessions import EssayEvidenceUnavailable
+    try:
+        writing_date, writing, pending_tasks, essay_status = _essay_assignment(repo, snapshot, plan)
+    except EssayEvidenceUnavailable:
+        return dict(status="pending", date=row["date"], essay_status="unverified", formal_write_count=0)
     if "reading_minutes" in row and "specialty_minutes" in row and "minutes" in writing:
         base = [row["reading_minutes"][i] + row["specialty_minutes"][i] for i in (0,1)]
         scheduled_minutes = snapshot["writing"].get("minutes", [0,0])
@@ -365,7 +402,15 @@ def screen_plan(repo):
         cards = []
     else:
         goal=state["writing_label"]
-        cards=[dict(id="plan-essays",title="先写大作文，再写小作文",body="大作文 30–35 分钟，小作文 15–20 分钟。两篇写完留 10 分钟核任务、改写一处。")]
+        parts = state["pending_parts"]
+        if len(parts) == 2:
+            cards=[dict(id="plan-essays",title="先写大作文，再写小作文",body="大作文 30–35 分钟，小作文 15–20 分钟。两篇写完留 10 分钟核任务、改写一处。")]
+        elif parts:
+            title,body = ("大作文", "30–35 分钟。") if parts == ["B"] else ("小作文", "15–20 分钟。")
+            cards=[dict(id="plan-essays", title=title, body=body)]
+        else:
+            goal = "两篇首稿均已提交。"
+            cards=[]
         if w.get("lessons") and w.get("practice_target"):
             cards.append(dict(id="plan-course",title="当天补的作文课",body=w["practice_target"]))
     reading_rows = [f'英一 {r["year"]} Text {r["text"]}（{r["questions"]} 题）' for r in state["readings"]]
@@ -394,7 +439,9 @@ def screen_plan(repo):
     elif task["kind"] == "minor":
         goal = state["minor"]["label"].rstrip("。") + f' · 剩余 {len(task["questions"])} 题。'
     elif task["kind"] == "method":
-        goal = clip
+        goal = clip if method.get("url") else "The original question scope still needs verification."
+        if method.get("url") and task.get("position") is not None:
+            goal += " · Resume at " + duration(task["position"])
     elif task.get("part"):
         goal = f'{task["year"]} 英一 · ' + ("大作文" if task["part"] == "B" else "小作文")
     return dict(section=section,goal=goal,cards=cards,date=state["date"],fingerprint=object_sha256([state["date"],goal,cards]))

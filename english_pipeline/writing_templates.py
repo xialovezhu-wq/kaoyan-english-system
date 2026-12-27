@@ -498,9 +498,8 @@ def handbook(bank):
     return "\n".join(lines)
 
 
-def refresh_locked(repo, state, projection):
-    """Use the writer's habit lock for both the materialized bank and its readable view."""
-    from .writing_coach import managed
+def _bank(repo, state, projection, *, persist):
+    """Build the same source-bound bank for the writer and the read-only daily view."""
     path = state / BANK
     reviewed = vocabulary.load_review(repo, choices=projection["items"])
     with closing(connect(repo / LEXICON_DB)) as source:
@@ -526,7 +525,8 @@ def refresh_locked(repo, state, projection):
                 revision = bank.pop("revision")
                 if bank["version"] == VERSION and bank["sources"] == sources and revision == object_sha256(bank):
                     bank["revision"] = revision
-                    if not (repo / READER).is_file():
+                    if persist and not (repo / READER).is_file():
+                        from .writing_coach import managed
                         managed(repo / READER, handbook(bank))
                     return bank
             except (KeyError, TypeError, ValueError, AttributeError):
@@ -541,8 +541,33 @@ def refresh_locked(repo, state, projection):
     bank.update(version=VERSION, sources=sources, scope=READING_SCOPE,
                 minimum_hits=MIN_HITS, minimum_texts=MIN_TEXTS)
     bank["revision"] = object_sha256(bank)
-    managed(repo / READER, handbook(bank))
-    atomic_write_json(path, bank)
+    if persist:
+        from .writing_coach import managed
+        managed(repo / READER, handbook(bank))
+        atomic_write_json(path, bank)
+    return bank
+
+
+def refresh_locked(repo, state, projection):
+    """The caller holds the writer's habit lock while publishing both views."""
+    return _bank(repo, state, projection, persist=True)
+
+
+def preview(repo, state):
+    """Read a consistent day projection without creating a lock, bank or handbook."""
+    from .writing_habits import CURRENT, source_stamp
+
+    sources = [repo / name for name in (BOOK, FORECASTS, GUIDE, ARGUMENTS, FIRST_PASS, LEXICON_DB, vocabulary.VOCAB)]
+    sources.extend(state / name for name in (CURRENT, EVIDENCE, BANK))
+    before = [source_stamp(p) for p in sources]
+    projection = current_projection(state)
+    if projection is None:
+        if (state / EVIDENCE).exists() or (repo / SUMMARY).exists():
+            raise ValidationError("个人作文习惯摘要待同步，请沿原入库回执验回")
+        projection = {"items": [], "items_sha256": object_sha256([])}
+    bank = _bank(repo, state, projection, persist=False)
+    if [source_stamp(p) for p in sources] != before:
+        raise ValidationError("本次读取期间模板材料有更新，请重读")
     return bank
 
 
@@ -556,12 +581,12 @@ def prepare(repo, state):
         return refresh_locked(repo, state, projection)
 
 
-def overview(repo, state, bank):
+def overview(repo, state, bank, *, include_forecast=True):
     summary = {"revision": bank["revision"], "path": str(state / BANK), "reader": str(repo / READER),
                "habits": len(bank["habits"]), "theme_groups": len(bank["groups"]), "theme_items": len(bank["themes"]),
                "angles": len(bank["predictions"]), "blocks": sum(len(a["blocks"]) for a in bank["predictions"].values()),
                "coach_entry": "themes day 或 themes bank --query 原词或场景"}
-    catalog = writing_forecast.load(repo)
+    catalog = writing_forecast.load(repo) if include_forecast else None
     if catalog:
         summary.update(legacy_angles=summary["angles"], angles=len(catalog["directions"]),
                        forecast_edition=catalog["edition"], forecast_counts=catalog["counts"])
@@ -672,7 +697,7 @@ def template_trial(repo, bank, event_id, fills=None, *, incoming_letter=None):
 def reference_blocks(repo, db, reference, prediction, phrases):
     """Bind actual English spans to prepared material. This is prep evidence, never a learner result."""
     from .writing_themes import same_form
-    bank = prepare(repo, repo / "intake")
+    bank = preview(repo, repo / "intake")
     requested = {key(p) for p in phrases if isinstance(p, str) and p.strip()}
     forecast = bank["predictions"].get(prediction, {"blocks": []})
     candidates = {b["form"]: {"prediction": prediction} for b in forecast["blocks"]}
@@ -725,12 +750,13 @@ def reference_blocks(repo, db, reference, prediction, phrases):
     return spans, bound
 
 
-def question_vocabulary(selection):
-    """One ordered coach list for both authorized lesson views. Never publish this automatically."""
+def question_vocabulary(selection, *, handout=()):
+    """Compute an ordered coach list from the selected words, never from an entire textbook."""
     rows = {}
     def add(row, prediction=False):
-        en = row["en"]
-        if row.get("kind") == "S" or len(en) > 200 or not en.strip():
+        en = row.get("en")
+        if (row.get("kind") == "S" or not isinstance(en, str) or len(en) > 200 or not en.strip()
+                or not isinstance(row.get("zh"), str) or not row["zh"].strip()):
             return
         form = key(en)
         ident = row.get("id") or selection["id"] + ":" + form
@@ -745,7 +771,9 @@ def question_vocabulary(selection):
         if exact:
             entry.update(exact_hits=exact["hits"], exact_texts=exact["texts"])
         if not prediction:
-            entry["stars"] = max(entry["stars"], row.get("stars", 0))
+            stars = row.get("stars", 0)
+            if type(stars) is int and 1 <= stars <= 3:
+                entry["stars"] = max(entry["stars"], stars)
         ids = entry["forecast_ids" if prediction else "handout_ids"]
         if ident not in ids:
             ids.append(ident)
@@ -757,8 +785,13 @@ def question_vocabulary(selection):
             add(row)
     for row in selection.get("theme_words", selection.get("blocks", [])):
         add(row, prediction=True)
-    for row in selection.get("handout_themes", selection["themes"] if "theme_words" not in selection else []):
+    for row in selection.get("handout_themes", selection.get("themes", []) if "theme_words" not in selection else []):
         add(row)
+    for row in handout:
+        en = row.get("en")
+        entry = rows.get(key(en)) if isinstance(en, str) and en.strip() and len(en) <= 200 else None
+        if entry and (row.get("id") in selection.get("theme_ids", []) or row.get("zh") in entry["zh"].split("／")):
+            add(row)
     for row in rows.values():
         star = ("", "讲义一星", "讲义二星", "讲义三星")[row["stars"]]
         label = "预测配词" if row["forecast_ids"] else ""
@@ -840,9 +873,10 @@ def _forecast_scenes(repo, selections, corpus_version):
 
 def _forecast_context(bank, forecast, item):
     words = item["theme_words"] + item["scene_words"]
-    forms = {key(f) for w in words for f in [w["en"], *w.get("production_forms", [])]}
+    expressions = {(key(f), w["zh"]) for w in words for f in [w["en"], *w.get("production_forms", [])]}
+    forms = {form for form, _ in expressions}
     handout = [r for r in bank["themes"].values() if r["id"] in item.get("theme_ids", [])
-               or len(r["en"]) <= 200 and key(r["en"]) in forms]
+               or len(r["en"]) <= 200 and (key(r["en"]), r["zh"]) in expressions]
     item["handout_themes"] = [projected_item(bank, row) for row in handout]
     ids = {item["id"], *(r["id"] for r in handout + words)}
     item["habits"], item["related_habits"] = [], []

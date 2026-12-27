@@ -9,11 +9,13 @@ import json
 import mimetypes
 import os
 import re
+import sqlite3
 from tempfile import TemporaryDirectory
 
 from .current_unit import collect_attachments
 from .packages import create_conversation_package, unit_binding_path
 from .constants import REPO_ROOT
+from .errors import PipelineError, ValidationError
 from .util import (LOCAL_ZONE, atomic_write_json, bytes_sha256, canonical_bytes, exclusive_lock,
                    file_sha256, load_json, object_sha256, text_sha256)
 from .web_review import package_root
@@ -33,21 +35,132 @@ def essay_pair_path(repo, day, tasks):
     return runtime_for(repo)/"writing/essay-pairs"/(object_sha256([day,dated])+".json")
 
 
+class EssayEvidenceUnavailable(ValidationError):
+    """A scheduling read could not establish the original prompt and learner draft."""
+
+
+def _essay_spans(unit, message, spans):
+    """Match two complete, separately marked drafts to the registered pair."""
+    from .util import learner_quote_at
+    origin = unit["task"]["origin"]
+    valid(isinstance(origin, dict) and origin.get("kind") == "essay_pair"
+          and isinstance(origin.get("question_ids"), dict) and set(origin["question_ids"]) == {"A", "B"}
+          and isinstance(spans, dict) and set(spans) == {"A", "B"}, "two bound essay questions required")
+    questions = origin["question_ids"]
+    valid(all(isinstance(q, str) and q.strip() for q in questions.values()) and questions["A"] != questions["B"],
+          "distinct essay questions required")
+    ranges = []
+    for part, span in spans.items():
+        valid(isinstance(span, dict) and set(span) == {"question_id", "offset", "length"}
+              and span["question_id"] == questions[part], "draft and question do not match")
+        start, length = span["offset"], span["length"]
+        valid(type(start) is int and start >= 0 and type(length) is int and length > 0
+              and start + length <= len(message["content"]), "invalid first-draft range")
+        quote = message["content"][start:start + length]
+        valid(quote.strip() and learner_quote_at(message, "", quote, start), "missing learner draft")
+        ranges.append((start, start + length))
+    (a, b), (c, d) = sorted(ranges)
+    text = message["content"]
+    valid(b <= c and not (text[:a] + text[b:c] + text[d:]).strip(),
+          "the two marked drafts must cover the full original without overlap")
+
+
+def _prompt_reference(prompt):
+    if prompt.get("image"):
+        prompt = {**prompt, "image_sha256":file_sha256(Path(prompt["image"]))}
+    return {"question_id":prompt["question_id"], "prompt_sha256":object_sha256(prompt)}
+
+
+def _checked_essay_pair(repo, day, tasks, pair):
+    from .evening_feedback import writing_prompt
+    from .personal_summary import _ACK
+    from .util import learner_quote_at
+    from .writing_sources import read_source, uuid
+
+    opened, submissions = pair.get("opened"), pair.get("submissions")
+    valid(isinstance(opened, dict) and isinstance(submissions, dict)
+          and submissions.keys() <= opened.keys() <= {"A", "B"}, "invalid essay pair record")
+    if not submissions:
+        return {}
+    # Only the current local conversation may supply a learner original. A
+    # receipt must never select an arbitrary conversation or a remote source.
+    thread = uuid(os.environ.get("CODEX_THREAD_ID"))
+    transcript = read_source(thread)
+    valid(transcript.native == thread and not transcript.gaps, "unverified native writing conversation")
+    messages = row_by_id(transcript)
+    book = read_book(directory(repo / "intake", transcript), transcript)
+    scope = scope_rows(book, transcript)
+    years = {task["part"]: task["year"] for task in tasks}
+    for part, ref in submissions.items():
+        prompt = writing_prompt(repo, years[part], part, "I")
+        reference = _prompt_reference(prompt)
+        original = opened[part]
+        valid(isinstance(original, dict) and isinstance(ref, dict)
+              and original.get("question_id") == ref.get("question_id") == prompt["question_id"]
+              and original.get("prompt_sha256") == ref.get("prompt_sha256") == reference["prompt_sha256"]
+              and isinstance(ref.get("at"), str) and original.get("at") == ref["at"]
+              and ref.get("session") == transcript.session
+              and ref.get("complete") is True and ref.get("hint_dependence") == "none"
+              and ref.get("receipt_sha256") == object_sha256([day, part, {k:v for k,v in ref.items() if k != "receipt_sha256"}]),
+              "first draft and scheduled original do not match")
+        row = messages.get(ref.get("message_id"))
+        opened_at = datetime.fromisoformat(ref["at"].replace("Z", "+00:00"))
+        valid(row and row["role"] == "user" and digest_message(row) == ref.get("original_sha256")
+              and not row["content"].lstrip().startswith(META) and not CLOSE.fullmatch(row["content"])
+              and opened_at.tzinfo and opened_at.astimezone(LOCAL_ZONE).date().isoformat() >= day
+              and datetime.fromisoformat(row["created_at"].replace("Z", "+00:00")) >= opened_at,
+              "unverified learner message")
+        # A self-consistent pair receipt does not establish why a learner sent
+        # a message. Require the course writer's own question and stage binding.
+        mid = row["message_id"]
+        mark, unit = book["annotations"].get(mid), scope.get(mid)
+        valid(isinstance(mark, dict) and mark.get("stage") == "first_draft" and mark.get("role") == "user"
+              and mark.get("complete") is True and mark.get("hint_dependence") == "none"
+              and mark.get("original_sha256") == ref["original_sha256"] and unit
+              and object_sha256(unit["task"]) == unit["sha256"], "unverified first-draft annotation")
+        # Revalidate the independent writer's annotation, including any original
+        # attachment bytes or the two distinct spans of a single message.
+        label = {k:v for k,v in mark.items() if k not in {"role", "original_sha256"}}
+        valid(staged(scope, messages, label, mid, transcript=transcript, marks=book["annotations"]) == mark,
+              "first-draft annotation changed")
+        task = unit["task"]
+        origin = task.get("origin")
+        offset, length = ref.get("offset"), ref.get("length")
+        valid(type(offset) is int and type(length) is int, "invalid draft offsets")
+        if "essay_parts" in mark:
+            span = mark["essay_parts"][part]
+            valid(span == {"question_id":prompt["question_id"], "offset":offset, "length":length},
+                  "draft range does not match its registered question")
+        else:
+            question = origin.get("question_id") if isinstance(origin, dict) else None
+            valid((question or task["task_id"]) == prompt["question_id"], "draft belongs to another question")
+            if "attachment_sha256" in mark:
+                valid(offset == length == 0 and mark["attachment_sha256"] == ref.get("draft_sha256"),
+                      "handwritten draft does not match its original")
+                continue
+            valid(offset == 0 and length > 0 and length == len(row["content"]), "unverified draft span")
+        quote = row["content"][offset:offset + length]
+        valid(quote.strip() and not _ACK.fullmatch(quote.strip().rstrip("。.!！"))
+              and learner_quote_at(row, prompt.get("directions", ""), quote, offset)
+              and text_sha256(quote) == ref.get("draft_sha256"), "unverified draft text")
+    if len(submissions) == 2:
+        a, b = submissions["A"], submissions["B"]
+        valid(a["draft_sha256"] != b["draft_sha256"]
+              and (a["original_sha256"] != b["original_sha256"]
+                   or a["offset"] + a["length"] <= b["offset"] or b["offset"] + b["length"] <= a["offset"]),
+              "the same draft cannot complete both essay parts")
+    return submissions
+
+
 def essay_submissions(repo, day, tasks):
-    """Return checked first-draft references only. Opening a prompt never earns credit."""
-    path = essay_pair_path(repo,day,tasks)
+    """Return verified first-draft references for scheduling only. Never release feedback."""
+    path = essay_pair_path(repo, day, tasks)
     if not path.is_file():
         return {}
-    pair = load_json(path)
-    checked = {}
-    for part,ref in pair["submissions"].items():
-        opened=pair["opened"].get(part)
-        valid(opened and all(opened[k]==ref.get(k) for k in ("question_id","at","prompt_sha256"))
-              and ref.get("complete") is True and ref.get("hint_dependence")=="none"
-              and ref.get("receipt_sha256")==object_sha256([day,part,{k:v for k,v in ref.items() if k!="receipt_sha256"}]),
-              "整篇首稿与题面、稿次或开题日不符")
-        checked[part]=ref
-    return checked
+    try:
+        return _checked_essay_pair(repo, day, tasks, load_json(path))
+    except (OSError, ValueError, TypeError, KeyError, sqlite3.Error, PipelineError) as exc:
+        raise EssayEvidenceUnavailable("The original essay prompt or submission could not be verified.") from exc
 
 
 def essay_pointer(repo,key):
@@ -60,8 +173,10 @@ def open_essay(repo,key,day,tasks,part,prompt):
     """Save only a runtime prompt locator, separate from Capture and the formal learning ledger."""
     from .util import utc_now
     path=essay_pair_path(repo,day,tasks)
-    reference = {"question_id":prompt["question_id"],"prompt_sha256":object_sha256(
-        {**prompt,**({"image_sha256":file_sha256(Path(prompt["image"]))} if prompt.get("image") else {})})}
+    from .evening_feedback import writing_prompt
+    years = {item["part"]:item["year"] for item in tasks}
+    valid(part in years and prompt == writing_prompt(repo, years[part], part, "I"), "unverified essay question")
+    reference = _prompt_reference(prompt)
     with exclusive_lock(path.with_suffix(".lock")):
         pair=load_json(path) if path.is_file() else {"opened":{},"submissions":{}}
         old=pair["opened"].get(part)
@@ -131,6 +246,9 @@ def essay_progress(repo,key,submissions=()):
                                old["offset"]+old["length"]<=offset or offset+len(quote)<=old["offset"]),
                               "不能将同一份原稿同时算作大、小作文")
                 pair["submissions"][part]=ref
+            # Validate the entire candidate before committing even the first
+            # part. A failed retry must leave the previous pair byte-identical.
+            _checked_essay_pair(repo, day, tasks, pair)
             atomic_write_json(path,pair)
     submitted=essay_submissions(repo,day,tasks)
     missing=[p for p in ("B","A") if p not in submitted]
@@ -365,8 +483,15 @@ def staged(scope,rows,stage,mid,*,transcript,marks):
     elif stage in {"first_draft","revision","transfer"}:
         valid(details.get("hint_dependence","not_observed") in {"none","hint","explanation","not_observed"},
               "提示状态须按本次作答核实")
-        if set(details)-{"hint_dependence"}:
-            valid(set(details)-{"hint_dependence"}=={"transcription","uncertainties","attachment_sha256"},
+        if "complete" in details:
+            valid(stage == "first_draft" and type(details["complete"]) is bool,
+                  "only a checked first draft can carry a completion judgment")
+        extras = set(details) - {"hint_dependence", "complete"}
+        if extras == {"essay_parts"}:
+            valid(stage == "first_draft", "essay pairs require first-draft evidence")
+            _essay_spans(scope[mid], m, details["essay_parts"])
+        elif extras:
+            valid(extras == {"transcription","uncertainties","attachment_sha256"},
                   "转录须附原件摘要、全文及疑字")
             text=details["transcription"]
             valid(isinstance(text,str) and text.strip() and isinstance(details["uncertainties"],list)

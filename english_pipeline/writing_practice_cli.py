@@ -52,14 +52,14 @@ def _check_page(page, meta, stage, receipt):
 
 def present_practice(repo, root, key, state, session, *, refresh=False):
     from .article_service import ensure, read_http, writing_version
-    from scripts.english_writing import call_owner, deliver
+    from scripts.english_writing import deliver, enter_layout
     result = {"presentation_status": "pending"}
     try:
         if state.get("training_chart"):
             verify_training_chart(root, state, practice.workspace.projection(repo, root, key))
         service = ensure(repo, root)
         if not refresh:
-            result["layout"] = call_owner("enter", {"entity_key": key})
+            result["layout"] = enter_layout(key)
         display = deliver(root, key, state, True)
         practice.check(isinstance(display, dict), "invalid writing display receipt")
         result.update(display=display, draft_reference=display.get("draft_reference"))

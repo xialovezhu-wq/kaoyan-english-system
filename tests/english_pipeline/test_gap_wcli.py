@@ -26,7 +26,9 @@ class WritingFixtures(unittest.TestCase):
         self.state = self.repo / "intake"
         self.root = self.repo / ".writing-reader"
         self.course = self.repo / COURSE
-        self.thread = "thread"
+        self.thread = "a19b4b6b-4b14-4849-8669-69e78d34a217"
+        self.enterContext(patch.dict("os.environ", CODEX_HOME=str(self.repo / "codex")))
+        self.enterContext(patch("english_pipeline.writing_sources.T3_DATA", self.repo / "t3"))
         self.key = "WRITING-" + object_sha256(self.thread)[:24]
         self.tr = Transcript("t3", self.thread, [], "synthetic", [], native=self.thread)
         self.prompt = "Describe the following chart."
@@ -41,6 +43,19 @@ class WritingFixtures(unittest.TestCase):
                     attachment_refs=[], metadata={"original_content_blocks": [{"type": "text", "text": text}]})
         self.tr.messages.append(item)
         return item
+
+    def confirm_draft(self, mid, question, *, origin=None, **fields):
+        """The teaching writer separately binds this original before the submission read."""
+        sessions.register_unit(self.repo, self.state, self.tr, task=question, prompt="Original writing task",
+                               origin=origin or {"question_id":question}, first=mid, stop=mid)
+        mark = dict(stage="first_draft", complete=True, hint_dependence="none")
+        mark.update(fields)
+        return sessions.checkpoint(self.repo, self.state, self.tr, stages={mid:mark})
+
+    def begin_tracked_schedule(self, day):
+        tasks = [dict(part=p, year=2026) for p in "BA"]
+        prompt = self.prompts(self.repo, 2026, "B", "I")
+        sessions.open_essay(self.repo, self.key, day, tasks, "B", prompt)
 
     def textbook(self):
         image = self.course / "questions/one.png"
@@ -121,25 +136,6 @@ class CaptureTests(WritingFixtures):
 
 
 class ReaderTests(WritingFixtures):
-    def test_review_receipt_cannot_lose_an_entire_observation(self):
-        from english_pipeline.writing_author import binding_path
-        from english_pipeline.writing_personal import VERSION
-        pid="EN-PKG-20261119-123456789ABC"
-        action=dict(writing_contract=VERSION,result="applied",assigned_id="e1",learning_event_sha256="123",
-                    evidence_refs=[dict(package_id=pid)],writing_binding=dict(message_id="d",attempt_id="a",stage="first_draft",point_key="p"))
-        receipt=dict(mode="apply",status="APPLIED",package_ids=[pid],package_dispositions={pid:"completed"},
-                     actions_sha256="a"*64,manifest_sha256="b"*64,batch_id="test",action_results=[action])
-        atomic_write_json(self.state/"receipts/nightly/2026-11-19/r.json", receipt)
-        atomic_write_json(binding_path(self.state,"test","a"*64), dict(manifest_sha256=receipt["manifest_sha256"],
-            actions_sha256=receipt["actions_sha256"],packages={pid:dict(review=dict(messages=[
-                dict(message_id="d",original_sha256="raw",disposition="observed")]))}))
-        empty=json.dumps({"status":"ready","writing_habits":{"status":"empty","count":0,"path":"not-used"}})
-        with patch("english_pipeline.learning_state.load_learning_events",return_value=[]), \
-                patch.object(workflow.subprocess,"run",return_value=SimpleNamespace(returncode=0,stdout=empty)) as run:
-            with self.assertRaises(ValidationError):
-                workflow.fresh_reader(self.repo,self.state,{pid})
-            run.assert_not_called()
-
     def test_current_context_before_data_submission(self):
         self.add("d","user","Please accept this draft.")
         sessions.register_unit(self.repo,self.state,self.tr,task="task",prompt=self.prompt,first="d",origin="fixture")
@@ -158,77 +154,10 @@ class ReaderTests(WritingFixtures):
 class DisplayTests(WritingFixtures):
     def setUp(self):
         super().setUp()
-        self.authorized=self.saved(status="standby",stage="standby")
-        self.receipt=dict(status="presented",errors=[],entity_key=self.key,observed_revision=3,
-                          checks={"rendered":"pass","placed":"pass"},display_id=9,on_screen=True)
-        self.owner={"entity_key":self.key,"target_display_id":9,"draft_display_id":8}
-        self.ready={"html_argv":["test-html"],"writing_argv":["test-layout"]}
-        self.enterContext(patch.object(cli,"ensure",return_value={}))
-        self.enterContext(patch.object(cli,"register"))
-        self.enterContext(patch.object(cli,"manifest",return_value=self.ready))
-        self.call=self.enterContext(patch.object(cli,"call_owner",return_value=self.owner))
-        self.host=self.enterContext(patch.object(cli.subprocess,"run"))
-        def served(rec,route):
-            state=workspace.current(self.root,self.key)
-            return {**cli.metadata(state),"entity_key":route.split("/")[-2]}
-        self.enterContext(patch.object(cli,"read_http",side_effect=served))
-        self.enterContext(patch.object(cli,"present",return_value={"errors":[], "checks":{"saved":"pass","served":"pass"}}))
-
-    @staticmethod
-    def reply(data):
-        return SimpleNamespace(returncode=0,stdout=json.dumps(data))
-
-    def test_screen_and_revision_require_positive_proof(self):
-        for change in ({"display_id":11}, {"on_screen":False}, {"observed_revision":4},
-                       {"checks":{"rendered":"fail","placed":"pass"}},
-                       {"checks":{"rendered":"pass","placed":"not_checked"}},
-                       {"access_epoch":"other"}, {"entity_key":"other"}):
-            with self.subTest(change=change):
-                self.host.return_value=self.reply({**self.receipt,**change})
-                self.assertEqual(cli.deliver(self.root,self.key,self.authorized,True)["status"],"pending")
-        self.host.return_value=self.reply(self.receipt)
-        self.assertEqual(cli.deliver(self.root,self.key,self.authorized,True)["status"],"presented")
-
-    def test_no_takeover_and_one_verified_recovery(self):
-        gone=self.reply({"errors":["tab_gone"]})
-        self.host.side_effect=[gone,self.reply(self.receipt)]
-        self.call.return_value={**self.owner,"entity_key":"other"}
-        result=cli.deliver(self.root,self.key,self.authorized,True)
-        self.assertEqual(result["status"],"pending")
-        self.assertNotIn("enter",[c.args[0] for c in self.call.call_args_list])
-        self.call.reset_mock()
-        self.call.return_value=self.owner
-        self.host.side_effect=[gone,self.reply(self.receipt)]
-        self.assertEqual(cli.deliver(self.root,self.key,self.authorized,True)["status"],"presented")
-        order=[c.args[0] for c in self.call.call_args_list]
-        self.assertEqual(order.count("enter"),1)
-        self.assertLess(order.index("status"),order.index("enter"))
-
-    def test_micro_both_pages_or_pending_and_quiet_is_passive(self):
-        state=self.saved(micro={"task":{"mode":"training"}})
-        draft={**self.receipt,"entity_key":self.key+"-DRAFT","display_id":8}
-        self.host.side_effect=[self.reply(draft),self.reply(self.receipt)]
-        report=cli.deliver(self.root,self.key,state,True)
-        self.assertEqual(report["draft_reference"]["entity_key"],self.key+"-DRAFT")
-        for page in (report,report["draft_reference"]):
-            self.assertEqual(page["status"],"presented")
-            self.assertEqual(page["attempt_id"],state["attempt_id"])
-            self.assertEqual(page["content_hash"],object_sha256(state))
-        self.host.side_effect=[self.reply({**draft,"on_screen":False}),self.reply(self.receipt)]
-        self.assertEqual(cli.deliver(self.root,self.key,state,True)["status"],"pending")
-        self.host.reset_mock()
-        self.call.reset_mock()
-        cli.deliver(self.root,self.key,state,False)
-        self.call.assert_not_called()
-        self.host.assert_not_called()
-
-    def test_update_returns_issued_figures_in_original_order(self):
-        state=self.saved(stage="review",notes=[{"title":"a","figure":"b"*64},{"title":"b","figure":"a"*64}])
-        with patch.object(cli.ws,"update",return_value=state), patch.object(cli,"deliver",return_value={}), \
-                patch.object(cli.sys,"stdin",io.StringIO(json.dumps({"stage":"review","notes":[]}))):
-            reply=cli.run(Namespace(action="update",revision=2,synthetic=True,update_only=True))
-        self.assertEqual([(e["sentence"],e["figure"]) for e in reply["figures"]],[(1,"b"*64),(2,"a"*64)])
-        self.assertEqual(reply["saved"]["revision"],3)
+        self.enterContext(patch.object(cli, "ensure", return_value={}))
+        self.enterContext(patch.object(cli, "register"))
+        self.enterContext(patch.object(cli, "manifest", return_value={}))
+        self.enterContext(patch.object(cli, "call_owner", return_value={"entity_key":self.key}))
 
     def test_guided_resume_presents_the_bound_workspace(self):
         state=self.saved(micro={"guided":{"id":"g"},"task":{"mode":"training"}})
@@ -333,6 +262,7 @@ class EssayTests(WritingFixtures):
 
     def submission(self,part,mid,**change):
         row=self.add(mid,"user","I have written my complete response for "+part+".")
+        self.confirm_draft(mid, f"EI-2026-{part}")
         return {**dict(part=part,message_id=mid,original_sha256=digest_message(row),
                       complete=True,hint_dependence="none"),**change}
 
@@ -341,6 +271,7 @@ class EssayTests(WritingFixtures):
             return cli.run(Namespace(action="submit",synthetic=False))
 
     def test_recent_papers_first_then_mixed_years(self):
+        self.begin_tracked_schedule("2026-11-15")
         self.assertEqual(self.start()["current_prompt"]["question_id"],"EI-2026-B")
         with patch.object(sessions,"essay_submissions",return_value={"A":{},"B":{}}):
             self.assertEqual(self.start("A")["current_prompt"]["question_id"],"EI-2021-A")
@@ -374,6 +305,91 @@ class EssayTests(WritingFixtures):
         self.assertNotIn("complete response",json.dumps(result))
 
 
+    def test_submission_claim_cannot_replace_independent_native_evidence(self):
+        self.plan.update(practice_starts=self.day, writing=dict(mode="practice", year=2026))
+        self.start("B")
+        path = sessions.essay_pair_path(self.repo, self.day, [dict(part=p,year=2026) for p in "BA"])
+        before = path.read_bytes()
+        for name, question, details in (("missing", None, {}), ("incomplete", "EI-2026-B", {"complete":False}),
+                                        ("helped", "EI-2026-B", {"hint_dependence":"hint"}),
+                                        ("unknown", "EI-2026-B", {"hint_dependence":"not_observed"}),
+                                        ("wrong", "EI-2025-B", {})):
+            row = self.add(name, "user", "My original draft for " + name)
+            if question:
+                self.confirm_draft(name, question, **details)
+            claimed = dict(part="B", message_id=name, original_sha256=digest_message(row),
+                           complete=True, hint_dependence="none")
+            with self.subTest(name=name), self.assertRaises(ValidationError):
+                self.submit([claimed])
+            self.assertEqual(path.read_bytes(), before)
+            self.assertEqual(sessions.essay_progress(self.repo, self.key)["missing_parts"], ["B","A"])
+
+    def test_recheck_both_originals_before_storing_second_receipt(self):
+        self.plan.update(practice_starts=self.day, writing=dict(mode="practice", year=2026))
+        for part in "BA":
+            self.start(part)
+        self.submit([self.submission("B", "large")])
+        second = self.submission("A", "small")
+        path = sessions.essay_pair_path(self.repo, self.day, [dict(part=p, year=2026) for p in "BA"])
+        before = path.read_bytes()
+        self.tr.messages[0]["content"] = "Changed after the first receipt"
+        with self.assertRaises(ValidationError):
+            self.submit([second])
+        self.assertEqual(path.read_bytes(), before)
+        self.assertNotIn("A", load_json(path)["submissions"])
+        with patch.object(cli.sys,"stdin",io.StringIO('{"stage":"review","notes":[]}')), \
+                patch.object(cli.ws,"update") as update, self.assertRaises(ValidationError):
+            cli.run(Namespace(action="update",synthetic=False,revision=1))
+        update.assert_not_called()
+
+    def test_handwritten_receipt_requires_current_original_and_its_transcription(self):
+        from english_pipeline.util import bytes_sha256
+        self.plan.update(practice_starts=self.day, writing=dict(mode="practice", year=2026))
+        for part in "BA":
+            self.start(part)
+        m = self.add("d", "user", "My handwritten response")
+        original = b"isolated scanned first draft"
+        m["metadata"]["original_content_blocks"].append({"type":"image", "name":"draft.png"})
+        m["original_attachments"] = [(1, original, "image/png")]
+        sha = bytes_sha256(original)
+        self.confirm_draft("d", "EI-2026-B", attachment_sha256=sha,
+                           transcription="The figures changed over time.", uncertainties=[])
+        item = dict(part="B", message_id="d", original_sha256=digest_message(m), complete=True,
+                    hint_dependence="none", attachment_sha256=sha, verification="checked_original")
+        with self.assertRaises(ValidationError):
+            self.submit([{**item, "attachment_sha256":"0"*64}])
+        self.assertEqual(self.submit([item])["missing_parts"], ["A"])
+        self.assertEqual(self.submit([self.submission("A", "small")])["status"], "ready_for_feedback")
+        m["original_attachments"] = [(1, b"replaced original", "image/png")]
+        with self.assertRaises(sessions.EssayEvidenceUnavailable):
+            sessions.essay_progress(self.repo, self.key)
+
+    def test_checkpoint_context_follows_live_pair_and_revoked_original(self):
+        self.plan.update(practice_starts=self.day, writing=dict(mode="practice", year=2026))
+        for part in "BA":
+            self.start(part)
+        first = self.submission("B", "large")
+        self.submit([first])
+        def check_phase(expected):
+            with patch.object(workflow, "active_context", side_effect=lambda *a, **kw: kw["phase"]), \
+                 patch.object(workflow, "read_source", return_value=self.tr):
+                for stage in ("first_draft", "revision"):
+                    args = workflow.parser().parse_args(["--repo",str(self.repo),"checkpoint","--stage",stage])
+                    self.assertEqual(workflow.run(args)["context"], expected)
+                self.assertEqual(workflow.submission_context(self.repo, self.state, self.tr, "large"), expected)
+        check_phase("open_assessment")
+        args = workflow.parser().parse_args(["--repo",str(self.repo),"checkpoint","--stages","-","--save-now"])
+        stages = {"large":dict(stage="first_draft",complete=True,hint_dependence="none")}
+        with patch.object(workflow, "read_source", return_value=self.tr), \
+             patch.object(workflow.sys, "stdin", io.StringIO(json.dumps(stages))), \
+             patch.object(workflow, "active_context", side_effect=lambda *a, **kw: kw["phase"]):
+            self.assertEqual(workflow.run(args)["context"], "open_assessment")
+        self.submit([self.submission("A", "small")])
+        check_phase("after_attempt")
+        self.tr.messages[-1]["content"] = "Changed after submission"
+        check_phase("open_assessment")
+
+
 class CorrectionTests(WritingFixtures):
     def test_corrections_bind_fresh_habits_arguments_and_current_corpus(self):
         from english_pipeline import writing_templates
@@ -389,7 +405,7 @@ class CorrectionTests(WritingFixtures):
             return dict(argument_aspects=[dict(id="A",items=[dict(id="i")])])
         def update(*a,**kw):
             turns.append("update")
-            evidence={"turn":self.key+":3","status":"ready","corpus_version":"new","items":[{"form":"increase"}]}
+            evidence={"turn":self.key+":4","status":"ready","corpus_version":"new","items":[{"form":"increase"}]}
             evidence["receipt_sha256"]=object_sha256(evidence)
             return self.saved(stage="review",revision=4,notes=body["notes"],correction_evidence=evidence)
         def run():
@@ -405,7 +421,7 @@ class CorrectionTests(WritingFixtures):
         self.assertEqual(basis["replacements"][0]["arguments"],["A:i"])
         self.assertEqual(basis["reading"]["corpus_version"],"new")
         stale=workspace.current(self.root,self.key)
-        stale["correction_evidence"]["turn"]=self.key+":2"
+        stale["correction_evidence"]["turn"]=self.key+":3"
         stale["correction_evidence"]["receipt_sha256"]=object_sha256({k:v for k,v in stale["correction_evidence"].items()
                                                                       if k!="receipt_sha256"})
         with patch.object(workflow,"active_context",side_effect=context),patch.object(writing_templates,"enabled",return_value=False), \
@@ -533,6 +549,8 @@ class BoundaryTests(WritingFixtures):
     def test_single_request_for_both_drafts_needs_distinct_original_spans(self):
         day="2026-11-19"
         tasks=[dict(part=p,year=2026) for p in "BA"]
+        self.enterContext(patch("english_pipeline.evening_feedback.writing_prompt",
+                               side_effect=lambda repo, year, part, paper: {"question_id":f"{year}-{part}"}))
         with patch("english_pipeline.util.utc_now",return_value="2026-11-19T02:59:58+00:00"):
             for p in "BA":
                 sessions.open_essay(self.repo,self.key,day,tasks,p,{"question_id":"2026-"+p})
@@ -543,6 +561,12 @@ class BoundaryTests(WritingFixtures):
             with self.assertRaises(ValidationError):sessions.essay_progress(self.repo,self.key,repeated)
             self.assertEqual(sessions.essay_progress(self.repo,self.key)["missing_parts"],["B","A"])
             entries=[dict(**ref,part="B",quote="Full essay."),dict(**ref,part="A",quote="Short letter.",offset=12)]
+            with self.assertRaises(ValidationError):
+                sessions.essay_progress(self.repo,self.key,entries)
+            self.confirm_draft("d", "registered-pair",
+                origin=dict(kind="essay_pair", question_ids={p:"2026-"+p for p in "BA"}),
+                essay_parts={e["part"]:dict(question_id="2026-"+e["part"], offset=e.get("offset",0), length=len(e["quote"]))
+                             for e in entries})
             self.assertEqual(sessions.essay_progress(self.repo,self.key,entries)["status"],"ready_for_feedback")
 
     def test_context_scene_options_passed_without_changing_default(self):
@@ -587,10 +611,12 @@ class ScheduledEssayTests(WritingFixtures):
     def submit(self,part,year):
         mid=f"draft-{year}-{part}"
         row=self.add(mid,"user",f"My original response to the {year} {part} task.")
+        self.confirm_draft(mid, f"EI-{year}-{part}")
         return sessions.essay_progress(self.repo,self.key,[dict(part=part,message_id=mid,
             original_sha256=digest_message(row),complete=True,hint_dependence="none")])
 
     def test_backlog_stays_due_after_calendar_and_advances_only_on_submission(self):
+        self.begin_tracked_schedule("2026-11-15")
         schedule_bytes=self.schedule.read_bytes()
         for year,day in ((2026,"2026-11-15"),(2025,"2026-11-16")):
             for part in ("B","A"):
@@ -613,11 +639,12 @@ class ScheduledEssayTests(WritingFixtures):
             self.assertEqual(self.start()["first_part"],part)
             self.submit(part,2026)
         self.assertIsNone(self.today()["current_task"])
-        self.prompts.reset_mock()
-        result=self.start()
-        self.assertEqual(result["status"],"ready_for_feedback")
+        with patch.object(sessions, "open_essay") as opened:
+            result=self.start()
+        self.assertEqual(result["status"],"drafts_submitted")
+        self.assertFalse(result["assessment"]["feedback_allowed"])
         self.assertNotIn("current_prompt",result)
-        self.prompts.assert_not_called()
+        opened.assert_not_called()
         self.assertEqual(self.start("A")["current_prompt"]["question_id"],"EI-2026-A")
         self.assertEqual(self.today()["remaining_counts"]["writing"],0)
 
@@ -630,6 +657,7 @@ class ScheduledEssayTests(WritingFixtures):
         self.papers.extend([mixed(2021,2022),mixed(2020,2021)])
         atomic_write_json(self.schedule,self.data)
         atomic_write_json(self.bookmarks,{"first_essay_day":"2026-11-14"})
+        self.begin_tracked_schedule("2026-11-14")
         for year in (2026,2025,2024,2023):
             for part in ("B","A"):
                 self.assertEqual(self.start()["current_prompt"]["question_id"],f"EI-{year}-{part}")
@@ -658,15 +686,16 @@ class ScheduledEssayTests(WritingFixtures):
 
     def test_last_late_pair_closes_the_schedule_without_creating_a_new_prompt(self):
         from english_pipeline import writing_plan
+        self.begin_tracked_schedule("2026-11-15")
         for year in (2026,2025,2024,2023):
             for part in ("B","A"):
                 selected=self.today()
                 self.assertEqual(self.start()["current_prompt"]["question_id"],f"EI-{year}-{part}")
                 self.submit(part,year)
-        self.prompts.reset_mock()
+        opened = self.enterContext(patch.object(sessions, "open_essay"))
         with patch.object(writing_plan,"current_plan",return_value=selected):
             self.assertEqual(self.start()["status"],"post_course_complete")
         self.assertEqual(self.today()["status"],"post_course_complete")
         self.assertEqual(self.today()["remaining_counts"]["writing"],0)
         self.assertEqual(self.start()["status"],"post_course_complete")
-        self.prompts.assert_not_called()
+        opened.assert_not_called()

@@ -49,13 +49,20 @@ def _article_progress(repo, reference, day, numbers, answers):
     source = article["source_id"]
     for n, stamp in answers.get(source, {}).items():
         times[n] = min(stamp, times.get(n, stamp))
-    if not ws.path_for(ws.RUNTIME, source).is_file():
+    # A prepared fixture must never fall through to the installed article DB.
+    from .constants import REPO_ROOT
+    root = ws.RUNTIME
+    if repo.resolve() == (root / "synthetic" / "repo").resolve():
+        root = root / "synthetic"
+    elif repo.resolve() not in (REPO_ROOT.resolve(), (root / "repo").resolve()):
         return times, grants
-    with ws.database(ws.RUNTIME, source) as db:
+    if not ws.path_for(root, source).is_file():
+        return times, grants
+    with ws.database(root, source) as db:
         state = ws.head(db)
         if not state or state["entity_key"] != source:
             return times, grants
-        binding = ws.verified(repo, ws.RUNTIME, state)["binding"]
+        binding = ws.verified(repo, root, state)["binding"]
         for n in numbers:
             unit = f"Q{n}"
             section = ws.saved_section(db, state, unit)
@@ -138,12 +145,13 @@ class _QuestionText(HTMLParser):
         if ident == self.section:
             self.section_count += 1
             inside = True
-        if inside and data.get("data-paper-id", self.paper_id) != self.paper_id:
+        if data.get("data-paper-id", self.paper_id) != self.paper_id:
             self.valid = False
         marker = " ".join([ident, data.get("class") or "", role])
         underline |= tag == "u" or role == "underlined" or "underline" in (data.get("class") or "").split()
-        hidden |= (tag in self.HIDDEN or "hidden" in data or data.get("aria-hidden") == "true" or
-                   any(k in data for k in ("data-answer","data-analysis","data-solution","data-feedback")) or
+        hidden |= (tag in self.HIDDEN or "hidden" in data or (data.get("aria-hidden") or "").strip().lower() == "true" or
+                   any(k in data for k in ("data-answer","data-analysis","data-solution","data-feedback",
+                                           "data-hint","data-key","data-translation","data-correct")) or
                    bool(re.search(r"(display\s*:\s*none|visibility\s*:\s*hidden)", data.get("style") or "", re.I)) or
                    bool(re.search(r"(?:^|[\s_-])(?:answers?|solutions?|analysis|explanation|hint|key|feedback|translation)(?:$|[\s_-])", marker, re.I)))
         raw = data.get("data-question") or data.get("data-question-id") or ""
@@ -216,7 +224,11 @@ class _QuestionText(HTMLParser):
                     item["underlined"] = " ".join(self.underlined[item["number"]])
                     if not item["underlined"]:
                         return None
-        return None if contains_answer_signal(result) else result
+        if contains_answer_signal(result) or any(
+                re.search(r"(?i)(?:\banswer(?: key)?|答案|解析|参考译文|正确选项)\s*[:：=]", item["text"])
+                for item in result):
+            return None
+        return result
 
 
 def exercise_source(repo, original, scope, *, release):
@@ -225,6 +237,10 @@ def exercise_source(repo, original, scope, *, release):
         return {}
     page = original.get("verified_heading_pages", {}).get(scope["section"])
     result = {**scope, "physical_page": page, "projection_status": "unavailable"}
+    if not release or not scope["questions"]:
+        return {**result, "projection_status":"withheld"}
+    if original.get("paper_id", scope["paper_id"]) != scope["paper_id"]:
+        return result
     files = {}
     for field, digest in (("pdf", "sha256"), ("native_html", "native_html_sha256")):
         if not original.get(field):
@@ -235,8 +251,6 @@ def exercise_source(repo, original, scope, *, release):
         result[digest] = original[digest]
     if scope["paper_id"] == "2026-I" and ("pdf" not in files or type(page) is not int or page < 1):
         return result
-    if not release or not scope["questions"]:
-        return {**result, "projection_status":"withheld"}
     if "native_html" not in files:
         return result
     path = files["native_html"]

@@ -1,4 +1,8 @@
 """Synthetic schedules, versioned chart practice and original course bundles."""
+from argparse import Namespace
+from contextlib import closing
+from uuid import uuid4
+import sqlite3
 from copy import deepcopy
 from datetime import datetime
 from pathlib import Path
@@ -14,6 +18,10 @@ from english_pipeline.errors import ValidationError
 from english_pipeline.learning_state import append_learning_event, learning_events_path, serialize_learning_events
 from english_pipeline.util import atomic_write_json, file_sha256, load_json, text_sha256
 from english_pipeline.writing_themes import FORECASTS
+from english_pipeline import exam_lexicon, writing_sources, writing_sessions as sessions
+from english_pipeline.evening_feedback import writing_prompt
+from english_pipeline.util import object_sha256
+from scripts import english_writing as cli
 
 
 DAY = "2026-12-02"
@@ -35,6 +43,30 @@ class Fixtures(TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(value) if isinstance(value, bytes) else path.write_text(value, encoding="utf-8")
         return file_sha256(path)
+
+
+    def pair(self, day, paper, parts=""):
+        tasks = plan.essay_parts(paper)
+        path = sessions.essay_pair_path(self.repo, day, tasks)
+        opened, submissions = {}, {}
+        for task in tasks:
+            part = task["part"]
+            question = f'EI-{task["year"]}-{part}'
+            opened[part] = dict(question_id=question, at=day + "T09:00:00+08:00",
+                                prompt_sha256=object_sha256(question))
+            if hasattr(self, "messages"):
+                prompt = writing_prompt(self.repo, task["year"], part, "I")
+                if prompt.get("image"):
+                    prompt = {**prompt, "image_sha256":file_sha256(Path(prompt["image"]))}
+                opened[part]["prompt_sha256"] = object_sha256(prompt)
+            if part in parts:
+                row = self.messages[question]
+                ref = dict(**opened[part], session=self.session, message_id=row["message_id"],
+                           original_sha256=writing_sources.digest_message(row), offset=0, length=len(row["content"]),
+                           draft_sha256=text_sha256(row["content"]), complete=True, hint_dependence="none")
+                submissions[part] = {**ref, "receipt_sha256":object_sha256([day, part, ref])}
+        atomic_write_json(path, dict(opened=opened, submissions=submissions))
+        return path
 
 
 class PlanTests(Fixtures):
@@ -165,6 +197,15 @@ class PlanTests(Fixtures):
         atomic_write_json(self.repo / plan.BOOKMARKS, {"observations": [bookmark]})
         self.assertEqual(self.today()["current_task"]["position"], 81)
 
+    def test_terminal_calendar_row_needs_no_paper_year_or_custom_label(self):
+        self.row["writing"] = dict(mode="complete", minutes=[0, 0])
+        state = self.today()
+        self.assertEqual(state["status"], "post_course_complete")
+        self.assertEqual(state["essay_status"], "schedule_exhausted")
+        self.assertEqual(state["practice_parts"], [])
+        self.assertEqual(state["current_task"]["kind"], "reading")
+        self.assertTrue(state["writing_label"])
+
     def test_recent_daily_questions_only(self):
         for year in [2019, 2027, True, "2025"]:
             self.row["writing"] = dict(mode="practice", year=year)
@@ -222,6 +263,7 @@ class PlanTests(Fixtures):
         for first, scheduled_year in [("2026-12-01", 2025), ("2026-11-28", None)]:
             with self.subTest(first=first):
                 self.recent_schedule(first)
+                self.pair(first, self.schedule["post_course_essays"][0])
                 state = self.today()
                 self.assertEqual(state["status"], "planned")
                 self.assertEqual(state["date"], DAY)
@@ -242,6 +284,7 @@ class PlanTests(Fixtures):
         self.recent_schedule("2026-11-28")
         self.schedule["post_course_essays"] = [
             dict(mode="practice",year=y,minutes=[40,50]) for y in (2024, 2023)]
+        self.pair("2026-11-28", self.schedule["post_course_essays"][0])
         state = self.today()
         self.assertEqual(state["writing_date"], "2026-11-28")
         self.assertEqual(state["current_task"]["year"], 2024)
@@ -286,6 +329,7 @@ class PlanTests(Fixtures):
 
     def test_fixed_calendar_preserves_current_date_and_does_not_advance_future_pairs(self):
         self.recent_schedule("2026-12-01")
+        self.pair("2026-12-01", self.schedule["post_course_essays"][0])
         self.schedule["revision_basis"]["essay_start_rule"] = "fixed_date"
         self.schedule["days"] = [{**self.row, "date":f"2026-12-{i+1:02d}", "writing":w}
                                  for i,w in enumerate(self.schedule.pop("post_course_essays"))]
@@ -460,6 +504,73 @@ class PlanTests(Fixtures):
         self.assertEqual(len(load_json(self.repo / plan.BOOKMARKS)["method_observations"]), 1)
 
 
+    def test_before_method_requires_bound_observation_and_preserves_pause(self):
+        self.specialty(sequence="before")
+        watched = dict(unit="method:m", state="watched", session_id="test", message_id="report",
+                       quote="Finished this clip.", observed_at=DAY+"T08:00:00+08:00")
+        for unconfirmed in ([], [{"unit":"method:m","state":"watched"}], [dict(watched, message_id="")],
+                            [dict(watched, unit="method:other")], [dict(watched, observed_at="2026-12-01T08:00:00+08:00")]):
+            atomic_write_json(self.repo / plan.BOOKMARKS, {"method_observations":unconfirmed})
+            current = self.today()
+            self.assertEqual(current["first_task"], "method")
+            self.assertEqual(current["today_method"]["watch_status"], "unconfirmed")
+            self.assertIsNone(current["today_method"]["watched"])
+            self.assertNotIn("question_view", current["exercise_source"])
+        paused = dict(watched, state="paused", position=53, quote="Paused at 53 seconds.")
+        atomic_write_json(self.repo / plan.BOOKMARKS, {"method_observations":[paused]})
+        current = self.today()
+        self.assertEqual(current["current_task"]["position"], 53)
+        self.assertEqual(current["today_method"]["start_seconds"], 7)
+        self.assertEqual(current["today_method"]["url"], "https://example.invalid/clip?t=53")
+        atomic_write_json(self.repo / plan.BOOKMARKS, {"method_observations":[watched]})
+        before = (self.repo / plan.BOOKMARKS).read_bytes()
+        current = self.today()
+        self.assertEqual(current["first_task"], "minor")
+        self.assertEqual(current["exercise_source"]["projection_status"], "ready")
+        self.assertNotIn(watched["quote"], json.dumps(current))
+        self.assertEqual((self.repo / plan.BOOKMARKS).read_bytes(), before)
+
+    def test_prior_clip_only_carries_over_when_explicitly_requested(self):
+        self.specialty(sequence="before")
+        self.row["method_video"]["if_unfinished_since"] = "2026-12-01"
+        report = dict(unit="method:m", state="watched", session_id="fixture", message_id="m1",
+                      quote="I finished yesterday.", observed_at="2026-12-01T08:00:00+08:00")
+        atomic_write_json(self.repo / plan.BOOKMARKS, {"method_observations":[report]})
+        self.assertEqual(self.today()["first_task"], "minor")
+
+    def test_unconfirmed_after_scope_never_gives_a_link_or_completion(self):
+        self.specialty(sequence="after")
+        self.row.update(minor=dict(year=None,label="Pending classification"), writing=dict(mode="complete"))
+        current = self.today()
+        self.assertEqual(current["current_task"]["status"], "awaiting_question_scope")
+        self.assertNotIn("url", current["today_method"])
+        with patch.object(plan, "current_plan", return_value=current):
+            self.assertNotIn("href", plan.screen_plan(self.repo)["cards"][-1])
+
+    def test_inactive_material_does_not_block_the_chosen_reading_or_expose_the_paper(self):
+        self.specialty()
+        self.row.update(first_task="reading", readings=[dict(year=2024, text=1, questions=5)])
+        self.html.write_text("changed source")
+        current = self.today()
+        self.assertEqual(current["current_task"]["kind"], "reading")
+        self.assertEqual(current["exercise_source"]["projection_status"], "withheld")
+        self.assertNotIn("question_view", current["exercise_source"])
+        self.assertNotIn("sheet.html", json.dumps(current))
+
+    def test_wrong_parent_paper_hidden_metadata_and_labelled_answers_are_not_released(self):
+        self.specialty("N", [41])
+        for body in ('<div data-paper-id="2025-I"><section id="section2-part-b"><p data-question="41">Task</p></section></div>',
+                     '<section id="section2-part-b"><p data-question="41">Task. Answer: G</p></section>'):
+            self.original["native_html_sha256"] = self.write(self.html,body)
+            self.assertEqual(self.today()["exercise_source"]["projection_status"],"unavailable")
+        body = ('<section id="section2-part-b"><p data-question="41">Task'
+                '<span data-key="G">PRIVATE</span><span aria-hidden="TRUE">PRIVATE</span></p></section>')
+        self.original["native_html_sha256"] = self.write(self.html,body)
+        self.assertEqual(self.today()["exercise_source"]["question_view"][0]["text"], "Task")
+        self.original["paper_id"]="2024-I"
+        self.assertEqual(self.today()["exercise_source"]["projection_status"],"unavailable")
+
+
 class ChartTests(Fixtures):
     def setUp(self):
         super().setUp()
@@ -489,63 +600,6 @@ class ChartTests(Fixtures):
     def prepare(self):
         return charts.prepare(self.repo, self.root, KEY, self.request, None, reading_target=self.target)
 
-    def test_exam_original_requires_exact_id_paper_page_and_image(self):
-        source = charts.source_figure(self.repo, self.root, self.proto, "essay")
-        self.assertEqual(source["source_pdf_page"], 32)
-        for k, value in [("exam","I"), ("part","A"), ("year",2019), ("source_pdf_page",31),
-                         ("image", "questions/copy.png"), ("id","EII-2021-B")]:
-            original = self.question[k]
-            self.question[k] = value
-            self.catalog()
-            with self.subTest(field=k), self.assertRaises(ValidationError):
-                charts.source_figure(self.repo, self.root, self.proto, "essay")
-            self.question[k] = original
-        self.catalog()
-        self.write(self.course / "questions.json", json.dumps([self.question] * 2))
-        with self.assertRaises(ValidationError):
-            charts.original(self.repo, self.proto)
-
-    def test_named_old_original_is_available_but_not_a_new_daily_imitation(self):
-        self.proto = "EI-2019-B"
-        self.model["form"] = "图画"
-        self.question.update(id=self.proto, exam="I", year=2019)
-        self.catalog()
-        self.assertEqual(charts.source_figure(self.repo, self.root, self.proto, "p1")["prototype"], self.proto)
-        with self.assertRaises(ValidationError):
-            charts._exam_model(self.repo, self.proto, self.model, daily=True)
-
-    def prediction_figure(self, images, number):
-        prediction = dict(id="P1", illustration_crop=[0,0,2,2])
-        if number is not None:
-            prediction.update(image_number=number)
-        atomic_write_json(self.repo / FORECASTS,
-                          dict(exam_models={}, images=images, predictions=[prediction]))
-        return charts.source_figure(self.repo, self.root, "P1", "p1")
-
-    def test_prediction_image_resolves_original_number_or_legacy_position(self):
-        target = dict(image=self.image, sha256=self.sha)
-        other = dict(image="two.png", sha256=self.write(self.course / "two.png", CROP_PNG))
-        for images, number in [([other, target], 2),
-                               ([dict(other, number=7), dict(target, number=1)], 1),
-                               ([dict(target, number=8)], 8)]:
-            with self.subTest(number=number), patch.object(charts, "_illustration_bytes", return_value=b"crop") as cropped:
-                result = self.prediction_figure(images, number)
-                self.assertEqual(result["source_sha256"], self.sha)
-                self.assertEqual(result["source_label"], f"预测资料配图 · 截图 {number}")
-                cropped.assert_called_once_with(self.course / self.image, [0,0,2,2])
-
-    def test_prediction_image_rejects_unresolved_or_ambiguous_identity_before_rendering(self):
-        original = dict(image=self.image, sha256=self.sha)
-        one = dict(original, number=1)
-        two = dict(original, number=2)
-        for images, number in [([one, one],1), ([one, two, two],1), ([one, original],1),
-                               ([dict(original, number=True)],1), ([one],True), ([one],1.0),
-                               ([dict(original,number=1.0)],1), ([two],1), ([one],None), ([one],0),
-                               ([original],2), ([original],False), ([original],-1), ([None],1), (None,1)]:
-            with self.subTest(images=images, number=number), self.assertRaises(ValidationError):
-                self.prediction_figure(images, number)
-        self.assertFalse((self.root / "figures").exists())
-
     def test_raw_figure_reuse_binds_terms_without_exposing_them(self):
         source = dict(source_id=self.proto, purpose="p1")
         chart = charts.prepare(self.repo, self.root, KEY, source, None, reading_target=self.target)
@@ -555,14 +609,6 @@ class ChartTests(Fixtures):
         target["theme_items"][0]["pdf_page"] += 1
         with self.assertRaises(ValidationError):
             charts.prepare(self.repo, self.root, KEY, dict(reuse=chart["id"], purpose="p2"), chart, reading_target=target)
-
-    def test_next_chart_suggests_a_verified_original_without_issuing_it(self):
-        suggested = charts.main(self.repo, self.root, KEY, ["next"])
-        self.assertEqual(suggested, dict(action="next", chart_type="single_static", candidates=[self.proto]))
-        self.assertFalse((self.root / "writing").exists())
-        self.model["source_pdf_page"] += 1
-        self.catalog()
-        self.assertEqual(charts.main(self.repo, self.root, KEY, ["next"])["candidates"], [])
 
     def test_imitation_requires_bound_lesson_and_forecast_on_guided_route(self):
         for key in ["theme_items", "prediction_id"]:
@@ -619,35 +665,6 @@ class ChartTests(Fixtures):
         legacy = dict(id=original["id"], purpose="p1", figure=original["figure"])
         self.assertEqual(again(self.target, legacy), {**legacy, "purpose":"p2"})
 
-    def test_rotation_uses_submitted_work_not_display_revisions(self):
-        def show(revision, prototype, shape, status):
-            stamp = f"2026-12-02T10:{revision:02}:00Z"
-            chart = dict(id=prototype, prototype=prototype, theme=prototype, values_id=prototype, chart_type=shape)
-            draft = dict(id="draft", at=stamp, text="I wrote this.", sha256=text_sha256("I wrote this."),
-                         conditions=dict(production_origin="human_initial"))
-            micro = dict(drafts=[] if status=="seen" else [draft],
-                         guided={"status":"ready_for_next" if status=="done" else "needs_practice"},
-                         reviews=[{"draft_id":"draft","target_result":"met"}] if status=="done" else [])
-            if status=="ai":
-                draft["conditions"]["production_origin"] = "ai_or_mixed"
-            atomic_write_json(self.root/"writing"/KEY/"revisions"/f"{revision}.json",
-                              dict(issued_at=stamp, training_chart=chart, micro=micro))
-        show(1, "a", "single_static", "done")
-        show(2, "b", "double_static_static", "done")
-        show(3, "c", "single_dynamic", "done")
-        show(4, "d", "double_dynamic_static", "seen")
-        show(5, "e", "double_dynamic_dynamic", "ai")
-        rows = charts.history(self.root, KEY)
-        self.assertEqual([r["id"] for r in rows if r["practiced"]], ["c","b","a"])
-        self.assertEqual(charts.next_chart(rows)["chart_type"], "double_dynamic_static")
-        show(6, "d", "double_dynamic_static", "attempt")
-        self.assertEqual(charts.next_chart(charts.history(self.root, KEY))["chart_id"], "d")
-        show(7, "d", "double_dynamic_static", "done")
-        self.assertEqual(charts.next_chart(charts.history(self.root, KEY))["chart_type"], "single_static")
-        show(8, "f", "single_static", "done")
-        self.assertEqual(charts.next_chart(charts.history(self.root, KEY))["chart_type"], "double_dynamic_dynamic")
-        self.assertEqual(len(charts.history(self.root, KEY)), 6)
-
 
 class BundleTests(Fixtures):
     def setUp(self):
@@ -683,7 +700,7 @@ class BundleTests(Fixtures):
         result = materials.import_bundle(self.repo, self.bundle)
         self.assertEqual(result["prompts"], 1)
         self.assertEqual(materials.import_bundle(self.repo, self.bundle, True)["status"], "verified_existing")
-        located = materials.locate(self.repo, self.edition, "PDF01", 1)
+        located = materials.verified_page(self.repo, self.edition, "PDF01", 1)
         self.assertEqual(located["prompt_refs"]["q1"]["crop"]["sha256"], self.prompt["crop_sha256"])
         for field, invalid in [("source_sha256","b"*64), ("source_id","PDF02"), ("pdf_page",2),
                                ("page_image_path","prompts/q1.png"), ("crop_sha256","7"*64),
@@ -702,22 +719,8 @@ class BundleTests(Fixtures):
             with self.subTest(artifact=name), self.assertRaises(ValidationError):
                 materials.import_bundle(self.repo, self.bundle, True)
             with self.subTest(lookup=name), self.assertRaises(ValidationError):
-                materials.locate(self.repo, self.edition, "PDF01", 1)
+                materials.verified_page(self.repo, self.edition, "PDF01", 1)
             path.write_bytes(original)
-
-    def test_old_catalog_checks_live_bundle_without_rewriting_history(self):
-        materials.import_bundle(self.repo, self.bundle)
-        path = materials.edition_path(self.repo, self.edition)
-        old = load_json(path)
-        del old["prompts"], old["prompts_index_sha256"]
-        atomic_write_json(path, old)
-        result = materials.import_bundle(self.repo, self.bundle, True)
-        self.assertEqual(result["prompts"], 1)
-        self.assertFalse(result["prompt_index_registered"])
-        self.assertEqual(load_json(path), old)
-        self.write(self.bundle / "prompts/q1.png", "changed")
-        with self.assertRaises(ValidationError):
-            materials.import_bundle(self.repo, self.bundle, True)
 
     def test_missing_or_duplicate_prompts_never_register_but_source_only_is_valid(self):
         index = self.bundle/"indexes/prompts.jsonl"
@@ -748,12 +751,12 @@ class BundleTests(Fixtures):
         unverified = {k:v for k,v in self.issue.items() if k not in {"correction","basis"}}
         self.write(self.bundle/"quality/known_errata.jsonl", json.dumps(unverified))
         materials.import_bundle(self.repo, self.bundle)
-        correction, = materials.locate(self.repo, self.edition, "PDF01", 1)["corrections"]
+        correction, = materials.verified_page(self.repo, self.edition, "PDF01", 1)["corrections"]
         self.assertEqual(correction["status"], "incomplete")
 
     def test_correction_is_bound_to_physical_page_and_evidence(self):
         materials.import_bundle(self.repo, self.bundle)
-        result = materials.locate(self.repo, self.edition, "PDF01", 1)
+        result = materials.verified_page(self.repo, self.edition, "PDF01", 1)
         self.assertEqual(result["issues"], ["issue-1"])
         correction, = result["corrections"]
         self.assertEqual(correction["pdf_page"], 1)
@@ -762,4 +765,407 @@ class BundleTests(Fixtures):
         self.assertEqual(correction["evidence_pages"], [1])
         self.assertEqual(correction["source_sha256"], self.prompt["source_sha256"])
         with self.assertRaises(ValidationError):
-            materials.locate(self.repo, self.edition, "PDF01", 2)
+            materials.verified_page(self.repo, self.edition, "PDF01", 2)
+
+
+    def register_fixture(self, *, prompts=False):
+        # Use the existing registration path only to prepare legacy synthetic inputs.
+        materials.import_bundle(self.repo, self.bundle)
+        path = materials.edition_path(self.repo, self.edition)
+        if not prompts:
+            catalog = load_json(path)
+            catalog.pop("prompts", None)
+            catalog.pop("prompts_index_sha256", None)
+            atomic_write_json(path, catalog)
+        path.with_suffix(".lock").unlink(missing_ok=True)
+        return path
+
+    def verify(self):
+        return materials.import_bundle(self.repo, self.bundle, verify_only=True)
+
+    def test_preflight_never_creates_catalog_or_locks(self):
+        path = materials.edition_path(self.repo, self.edition)
+        with self.assertRaises(ValidationError):
+            self.verify()
+        self.assertFalse(path.parent.exists())
+        self.register_fixture()
+        before = {p:p.read_bytes() for p in self.repo.rglob("*") if p.is_file()}
+        with patch.object(materials, "exclusive_lock", side_effect=AssertionError("unexpected lock")), \
+             patch.object(materials, "atomic_write_json", side_effect=AssertionError("unexpected registration")), \
+             patch.object(cli, "REPO", self.repo):
+            report = self.verify()
+            self.assertEqual((report["prompts"],report["prompt_index_registered"]),(1,False))
+            result = cli.run(Namespace(action="page",edition=self.edition,source="PDF01",page=1))
+        self.assertNotIn("prompt_refs", result)
+        self.assertEqual(result["formal_write_count"], 0)
+        self.assertEqual(result["corrections"][0]["status"], "documented")
+        self.assertEqual(result["corrections"][0]["source_sha256"], self.prompt["source_sha256"])
+        self.assertEqual({p:p.read_bytes() for p in self.repo.rglob("*") if p.is_file()}, before)
+        self.assertNotIn("corrections", materials.locate(self.repo, self.edition, "PDF01", 1))
+
+    def test_registered_prompt_requires_matching_page_image_crop_and_text(self):
+        self.register_fixture(prompts=True)
+        ref = materials.verified_page(self.repo, self.edition, "PDF01", 1)
+        self.assertEqual(ref["prompt_refs"]["q1"]["crop"]["sha256"], self.prompt["crop_sha256"])
+        for name in ("source.pdf", "pages/p1.png", "prompts/q1.png", "prompts/q1.md", "indexes/prompts.jsonl"):
+            path = self.bundle / name
+            old = path.read_bytes()
+            path.write_bytes(old+b" ")
+            with self.subTest(name=name), self.assertRaises(ValidationError):
+                materials.verified_page(self.repo, self.edition, "PDF01", 1)
+            path.write_bytes(old)
+
+    def test_unregistered_index_is_rechecked_without_rewriting_history(self):
+        path = self.register_fixture()
+        prior = path.read_bytes()
+        for field, invalid in [("source_sha256","b"*64), ("source_id","PDF02"), ("pdf_page",2),
+                               ("page_image_path","prompts/q1.png"), ("crop_sha256","7"*64),
+                               ("prompt_path","pages/p1.md"), ("crop_path","prompts/missing.png")]:
+            original = self.prompt[field]
+            self.prompt[field] = invalid
+            self.save()
+            with self.subTest(field=field), self.assertRaises(ValidationError):
+                self.verify()
+            self.prompt[field] = original
+        self.prompt["crop_sha256"] = self.write(self.bundle/"prompts/q1.png", "not an image")
+        self.save()
+        with self.assertRaises(ValidationError):
+            self.verify()
+        self.assertEqual(prior, path.read_bytes())
+
+    def test_unconfirmed_correction_stays_incomplete(self):
+        del self.issue["correction"]
+        self.write(self.bundle/"quality/known_errata.jsonl", json.dumps(self.issue))
+        self.register_fixture()
+        page = materials.verified_page(self.repo, self.edition, "PDF01", 1)
+        self.assertEqual(page["corrections"][0]["status"], "incomplete")
+
+    def test_wrong_edition_cannot_document_an_erratum(self):
+        path = self.register_fixture()
+        self.issue["source_sha256"] = "3"*64
+        self.write(self.bundle/"quality/known_errata.jsonl", json.dumps(self.issue))
+        saved = load_json(path)
+        saved["sources"]["PDF01"]["issues"] = [self.issue]
+        atomic_write_json(path, saved)
+        with self.assertRaises(ValidationError):
+            self.verify()
+        with self.assertRaises(ValidationError):
+            materials.verified_page(self.repo, self.edition, "PDF01", 1)
+
+    def two_sources(self):
+        """Three questions across two PDFs, including another page of the requested PDF."""
+        pages_path = self.bundle / "indexes/pages.jsonl"
+        pages = materials.lines(pages_path)
+        prompts = [self.prompt]
+        source = self.manifest["sources"][0]
+        source["pages"] = 2
+        other = {**source, "source_id":"PDF02", "pages":1, "original_pdf_path":"other.pdf",
+                 "uploaded_filename":"other.pdf", "sha256":self.write(self.bundle / "other.pdf", "other PDF")}
+        self.manifest.update(sources=[source, other], source_count=2, total_pdf_pages=3, prompt_count=3)
+        for record, number, ident in ((source, 2, "q2"), (other, 1, "q3")):
+            page = dict(source_id=record["source_id"], source_sha256=record["sha256"], pdf_page=number,
+                        page_markdown_path=f"pages/{ident}.md", page_image_path=f"pages/{ident}.png",
+                        page_image_sha256=self.write(self.bundle / f"pages/{ident}.png", PAGE_PNG))
+            self.write(self.bundle / page["page_markdown_path"], "Unrelated lesson text")
+            pages.append(page)
+            prompts.append(dict(**page, prompt_id=ident, crop_path=f"prompts/{ident}.png",
+                                crop_sha256=self.write(self.bundle / f"prompts/{ident}.png", CROP_PNG),
+                                prompt_path=f"prompts/{ident}.md",
+                                prompt_sha256=self.write(self.bundle / f"prompts/{ident}.md", "Unrelated task")))
+        atomic_write_json(self.bundle / "source_manifest.json", self.manifest)
+        self.write(pages_path, "\n".join(map(json.dumps, pages)))
+        index = self.bundle / "indexes/prompts.jsonl"
+        self.write(index, "\n".join(map(json.dumps, prompts)))
+        return self.register_fixture(prompts=True)
+
+    def test_requested_page_survives_unavailable_other_source_and_other_page(self):
+        self.two_sources()
+        self.assertEqual(self.verify()["prompts"], 3)
+        with patch.object(cli, "REPO", self.repo):
+            request = Namespace(action="page", edition=self.edition, source="PDF01", page=1)
+            expected = cli.run(request)
+            self.assertEqual(set(expected["prompt_refs"]), {"q1"})
+            for name in ("other.pdf", "pages/q2.md", "pages/q3.png", "prompts/q2.png", "prompts/q3.md"):
+                with self.subTest(missing=name):
+                    path = self.bundle / name
+                    prior = path.read_bytes()
+                    path.unlink()
+                    with patch.object(materials, "import_bundle", side_effect=AssertionError("full audit")):
+                        self.assertEqual(cli.run(request), expected)
+                    with self.assertRaises((OSError, ValidationError)):
+                        self.verify()
+                    path.write_bytes(prior)
+        self.assertEqual(self.verify()["prompts"], 3)
+
+    def test_requested_page_file_opens_are_limited_to_its_assets_and_shared_indexes(self):
+        from collections import Counter
+        import builtins
+        import io
+        target = self.two_sources()
+        opened = Counter()
+
+        def count_calls(open_file):
+            def recording(file, *args, **kwargs):
+                if isinstance(file, (str, Path)) and Path(file).resolve().is_relative_to(self.repo.resolve()):
+                    opened[Path(file).resolve()] += 1
+                return open_file(file, *args, **kwargs)
+            return recording
+
+        with patch.object(io, "open", count_calls(io.open)), patch.object(builtins, "open", count_calls(builtins.open)):
+            result = materials.verified_page(self.repo, self.edition, "PDF01", 1)
+        self.assertEqual(result["pdf_page"], 1)
+        expected = Counter({target.resolve():2})  # Snapshot and final registration readback.
+        expected.update((self.bundle / name).resolve() for name in (
+            "source_manifest.json", "source.pdf", "indexes/pages.jsonl", "pages/p1.md",
+            "quality/known_errata.jsonl", "indexes/prompts.jsonl", "pages/p1.png", "prompts/q1.png", "prompts/q1.md"))
+        self.assertEqual(opened, expected)
+        self.assertEqual((len(opened), sum(opened.values())), (10, 11))
+
+
+class ReceiptAgendaTests(Fixtures):
+    """Read the exact pair format through both CLI commands, without a submission writer."""
+    def setUp(self):
+        super().setUp()
+        self.papers = [dict(mode="practice", year=year, minutes=[45, 60]) for year in (2026, 2025, 2024, 2023)]
+        self.data = dict(version="legacy", start="2026-11-28", end=DAY, lessons={},
+                         revision_basis=dict(essay_start_rule="after_course"), post_course_essays=self.papers,
+                         days=[dict(day=5, date=DAY, readings=[], reading_minutes=[0, 0], specialty_minutes=[0, 0],
+                                    minor={"year":None, "label":"No specialty"},
+                                    writing=dict(mode="course", lessons=[], minutes=[0, 0]))])
+        self.first = "2026-12-01"
+        atomic_write_json(self.repo / plan.PLAN, self.data)
+        atomic_write_json(self.repo / plan.BOOKMARKS, {"first_essay_day":self.first})
+        self.session = str(uuid4())
+        home = self.repo / "codex"
+        home.mkdir()
+        self.log = home / "original.jsonl"
+        self.enterContext(patch.dict("os.environ", CODEX_THREAD_ID=self.session, CODEX_HOME=str(home)))
+        self.enterContext(patch.object(writing_sources, "T3_DATA", self.repo / "isolated-t3"))
+        with closing(sqlite3.connect(home / "state_5.sqlite")) as db, db:
+            db.execute("CREATE TABLE threads(id text primary key, rollout_path text)")
+            db.execute("INSERT INTO threads VALUES(?,?)", (self.session, str(self.log)))
+        rows = [dict(type="session_meta", payload={"id":self.session})]
+        questions = []
+        (self.course / "questions").mkdir()
+        index = self.repo / exam_lexicon.LEXICON_DB
+        index.parent.mkdir(parents=True)
+        with closing(sqlite3.connect(index)) as db, db:
+            db.execute("CREATE TABLE meta(name text, value text)")
+            db.execute("INSERT INTO meta VALUES('schema',?)", (json.dumps(exam_lexicon.SCHEMA),))
+            db.execute("CREATE TABLE units(id text, paper_id text, kind text, text text)")
+            for paper in self.papers:
+                year = paper["year"]
+                db.execute("INSERT INTO units VALUES(?,?,?,?)",
+                           (f"{year}-part-a-letter", f"{year}-I", "writing_prompt", f"Write a letter for {year}."))
+                image = self.course / f"questions/{year}.png"
+                image.write_bytes(f"synthetic question {year}".encode())
+                questions.append(dict(year=year, exam="I", part="B", id=f"EI-{year}-B",
+                                      image=f"questions/{year}.png", source_pdf_page=1))
+                for part in "BA":
+                    ident = f"EI-{year}-{part}"
+                    text = f"This is the learner’s own response for {year} Part {part}."
+                    rows.append(dict(type="response_item", timestamp=DAY+"T12:00:00+08:00",
+                                     payload=dict(type="message", role="user", id=ident,
+                                                  content=[dict(type="input_text", text=text)])))
+        (self.course / "questions.json").write_text(json.dumps(questions))
+        self.log.write_text("".join(json.dumps(row) + "\n" for row in rows))
+        transcript = writing_sources.read_source(self.session)
+        self.messages = sessions.row_by_id(transcript)
+        folder = sessions.directory(self.repo / "intake", transcript)
+        self.book_path = folder / "session.json"
+        book = sessions.read_book(folder, transcript)
+        for mid in self.messages:
+            unit = sessions.durable_unit(transcript, mid, mid, "Original exam question", {"question_id": mid})
+            unit["stop"] = mid
+            book["units"].append(unit)
+        scope = sessions.scope_rows(book, transcript)
+        book["annotations"] = {mid:sessions.staged(scope, self.messages,
+            {"stage":"first_draft", "hint_dependence":"none", "complete":True}, mid, transcript=transcript, marks={})
+                               for mid in self.messages}
+        sessions.persist(folder, book)
+        self.enterContext(patch.object(cli, "REPO", self.repo))
+        self.enterContext(patch.object(cli, "RUNTIME", self.repo / ".writing-reader"))
+        native = plan.current_plan
+        self.enterContext(patch.object(plan, "current_plan", side_effect=lambda repo, day=None: native(repo, day or DAY)))
+        self.context = self.enterContext(patch("english_pipeline.writing_workflow.active_context", return_value={}))
+        self.prompt = self.enterContext(patch("english_pipeline.evening_feedback.writing_prompt", wraps=writing_prompt))
+
+    def today(self):
+        return cli.run(Namespace(action="today", date=DAY))
+
+    def start(self, part=None):
+        return cli.run(Namespace(action="start-today", synthetic=False, part=part))
+
+    def files(self):
+        return {p.relative_to(self.repo):p.read_bytes() for p in self.repo.rglob("*") if p.is_file()}
+
+    def test_legacy_calendar_does_not_rewind_or_invent_completion_without_receipts(self):
+        before = self.files()
+        self.assertEqual(self.today()["writing_date"], DAY)
+        self.assertEqual(self.files(), before)
+        self.assertFalse((self.repo / ".writing-reader").exists())
+        self.assertEqual(self.start()["current_prompt"]["question_id"], "EI-2025-B")
+        after = self.files()
+        self.assertEqual({k:v for k,v in after.items() if k.parts[0] != ".writing-reader"}, before)
+        path = sessions.essay_pair_path(self.repo, DAY, plan.essay_parts(self.papers[1]))
+        self.assertEqual(load_json(path)["submissions"], {})
+        atomic_write_json(self.repo / plan.BOOKMARKS, {"first_essay_day":"2026-11-28"})
+        self.prompt.reset_mock()
+        self.assertEqual(self.today()["essay_status"], "schedule_exhausted")
+        self.assertEqual(self.start()["status"], "post_course_complete")
+        self.prompt.assert_not_called()
+
+    def test_opening_is_not_submission_and_receipts_never_escape_the_cli(self):
+        self.pair(self.first, self.papers[0])
+        self.assertEqual(self.today()["pending_parts"], ["B", "A"])
+        self.assertEqual(self.start()["current_prompt"]["question_id"], "EI-2026-B")
+        self.pair(self.first, self.papers[0], "B")
+        before = self.files()
+        state, offered = self.today(), self.start()
+        self.assertEqual((state["writing_date"], state["pending_parts"]), (self.first, ["A"]))
+        self.assertEqual(offered["current_prompt"]["question_id"], "EI-2026-A")
+        self.assertEqual(offered["assessment"], dict(date=self.first, missing_parts=["A"], feedback_allowed=False))
+        self.assertEqual(self.context.call_args.kwargs["phase"], "open_assessment")
+        self.assertEqual(self.files(), before)
+        self.assertNotIn("own response", json.dumps([state, offered]))
+        with patch.object(plan, "current_plan", return_value=state):
+            cards = plan.screen_plan(self.repo)["cards"]
+        self.assertEqual(next(c for c in cards if c["id"] == "plan-essays")["title"], "小作文")
+
+    def test_recheck_skips_concurrently_submitted_part_and_keeps_explicit_review(self):
+        self.pair(self.first, self.papers[0], "BA")
+        stale = self.today()
+        self.pair(DAY, self.papers[1], "B")
+        with patch.object(plan, "current_plan", return_value=stale):
+            self.assertEqual(self.start()["current_prompt"]["question_id"], "EI-2025-A")
+        self.pair(DAY, self.papers[1], "BA")
+        self.prompt.reset_mock()
+        before = self.files()
+        with patch.object(plan, "current_plan", return_value=stale):
+            result = self.start()
+        self.assertEqual(result["status"], "drafts_submitted")
+        self.assertFalse(result["assessment"]["feedback_allowed"])
+        self.assertNotIn("current_prompt", result)
+        self.assertEqual(self.start("B")["current_prompt"]["question_id"], "EI-2025-B")
+        self.assertEqual(self.files(), before)
+
+    def test_bad_receipt_stops_before_any_prompt_or_record_change(self):
+        for change in (dict(hint_dependence="guided"), dict(complete=False), dict(message_id=""),
+                       dict(offset=-1), dict(prompt_sha256="0"*64), dict(original_sha256="")):
+            path = self.pair(self.first, self.papers[0], "B")
+            pair = load_json(path)
+            ref = pair["submissions"]["B"]
+            ref.pop("receipt_sha256")
+            ref.update(change)
+            ref["receipt_sha256"] = object_sha256([self.first, "B", ref])
+            atomic_write_json(path, pair)
+            before = self.files()
+            with self.subTest(change=change):
+                self.assert_unverified(self.start())
+            self.assertEqual(self.files(), before)
+
+    def test_two_parts_cannot_reuse_a_draft_or_overlapping_source(self):
+        for field in ("draft_sha256", "original_sha256"):
+            path = self.pair(self.first, self.papers[0], "BA")
+            pair = load_json(path)
+            ref = pair["submissions"]["A"]
+            ref.pop("receipt_sha256")
+            ref[field] = pair["submissions"]["B"][field]
+            ref["receipt_sha256"] = object_sha256([self.first, "A", ref])
+            atomic_write_json(path, pair)
+            with self.subTest(field=field):
+                self.assert_unverified(self.today())
+
+    def test_new_tracker_can_start_in_the_middle_of_a_legacy_calendar(self):
+        self.pair(DAY, self.papers[1], "B")
+        self.assertEqual(self.start()["current_prompt"]["question_id"], "EI-2025-A")
+        self.assertEqual(self.today()["pending_parts"], ["A"])
+        self.assertEqual(self.today()["writing_date"], DAY)
+
+    def assert_unverified(self, result):
+        self.assertEqual(result["status"], "pending")
+        self.assertEqual(result["essay_status"], "unverified")
+        self.assertNotIn("current_prompt", result)
+        self.assertNotIn("lesson_context", result)
+        self.assertNotIn("assessment", result)
+
+    def test_receipt_cannot_attest_to_empty_missing_or_wrong_year_originals(self):
+        for defect in ("length", "question", "session", "message", "changed_text", "beyond_end", "draft_hash", "excerpt"):
+            path = self.pair(DAY, self.papers[1], "BA")
+            pair = load_json(path)
+            for part, ref in pair["submissions"].items():
+                ref.pop("receipt_sha256")
+                if defect == "length":
+                    ref["length"] = 0
+                if defect == "excerpt":
+                    offset = int(part == "B")
+                    ref.update(offset=offset, length=1, draft_sha256=text_sha256(self.messages[ref["message_id"]]["content"][offset]))
+                if defect == "question":
+                    other = writing_prompt(self.repo, 2023, part, "I")
+                    if other.get("image"):
+                        other["image_sha256"] = file_sha256(Path(other["image"]))
+                    for target in (ref, pair["opened"][part]):
+                        target.update(question_id=other["question_id"], prompt_sha256=object_sha256(other))
+                if defect == "session":
+                    ref["session"] = str(uuid4())
+                if defect == "message":
+                    ref["message_id"] = "absent"
+                if defect == "changed_text":
+                    ref["original_sha256"] = text_sha256("invented original")
+                if defect == "beyond_end":
+                    ref["length"] += 1
+                if defect == "draft_hash":
+                    ref["draft_sha256"] = text_sha256("a different draft")
+                ref["receipt_sha256"] = object_sha256([DAY, part, ref])
+            atomic_write_json(path, pair)
+            with self.subTest(defect=defect):
+                self.assert_unverified(self.today())
+                self.assert_unverified(self.start())
+
+    def test_missing_original_or_changed_question_stays_pending_on_recheck(self):
+        self.pair(DAY, self.papers[1], "BA")
+        stale = self.today()
+        self.assertEqual(stale["essay_status"], "complete")
+        image = self.course / "questions/2025.png"
+        before = image.read_bytes()
+        image.write_bytes(b"changed source")
+        self.assert_unverified(self.start())
+        image.write_bytes(before)
+        self.log.unlink()
+        self.assert_unverified(self.today())
+        with patch.object(plan, "current_plan", return_value=stale):
+            self.assert_unverified(self.start())
+
+    def test_legacy_essay_day_never_uses_teaching_context(self):
+        del self.data["revision_basis"]
+        self.data["days"][0]["writing"] = self.papers[0]
+        atomic_write_json(self.repo / plan.PLAN, self.data)
+        self.assertEqual(self.start()["answer_view"], "question_only")
+        self.assertEqual(self.context.call_args.kwargs["phase"], "open_assessment")
+        self.assertFalse(self.context.call_args.kwargs["sentence_practice"])
+
+    def test_independent_writer_must_mark_the_same_message_as_a_first_draft_for_the_question(self):
+        self.pair(DAY, self.papers[1], "BA")
+        original = self.book_path.read_bytes()
+        for defect in ("missing_stage", "different_stage", "other_question", "old_version", "missing_book"):
+            self.book_path.write_bytes(original)
+            book = load_json(self.book_path)
+            mid = "EI-2025-B"
+            if defect == "missing_stage":
+                del book["annotations"][mid]
+            if defect == "different_stage":
+                book["annotations"][mid]["stage"] = "question"
+            if defect == "old_version":
+                book["annotations"][mid]["original_sha256"] = "0"*64
+            if defect == "other_question":
+                unit = next(u for u in book["units"] if u["start"] == mid)
+                unit["task"]["origin"]["question_id"] = "EI-2024-B"
+                unit["sha256"] = object_sha256(unit["task"])
+            atomic_write_json(self.book_path, book)
+            if defect == "missing_book":
+                self.book_path.unlink()
+            before = self.files()
+            with self.subTest(defect=defect):
+                self.assert_unverified(self.start())
+                self.assert_unverified(self.today())
+                self.assertEqual(self.files(), before)

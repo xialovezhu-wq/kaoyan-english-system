@@ -392,7 +392,7 @@ def _vocabulary(repo, assets, notes):
     return {raw: found[form] for raw, form in forms.items()}
 
 
-def _question_uses(state, notes):
+def _question_uses(repo, state, notes):
     """Check each learner draft once and keep excerpt offsets local when no full draft was supplied."""
     from .writing_themes import question_use_review
     target = state.get("assigned_target")
@@ -402,14 +402,14 @@ def _question_uses(state, notes):
     uses = []
     for draft in state.get("review_drafts", []):
         if draft["id"] in {"first", "rewrite"}:
-            items = question_use_review(target, draft["text"])
+            items = question_use_review(target, draft["text"], repo=repo)
             if items:
                 uses.append({"scope": "draft", "draft_id": draft["id"],
                              "source_sha256": text_sha256(draft["text"]), "items": items})
     for index, note in enumerate(notes):
         if (note.get("original_text") and not note.get("draft_id") and not note.get("habit_event_id")
                 and note.get("kind", "sentence") == "sentence"):
-            items = question_use_review(target, note["original_text"])
+            items = question_use_review(target, note["original_text"], repo=repo)
             if items:
                 uses.append({"scope": "excerpt", "note": index,
                              "source_sha256": text_sha256(note["original_text"]), "items": items})
@@ -420,13 +420,15 @@ def _question_uses(state, notes):
 def prepare_evidence(repo, state, spec, notes, turn):
     """One immutable batch per display revision. The same expression must have the same counts."""
     state["material_counts"] = _vocabulary(repo, spec["assets"], notes)
-    _question_uses(state, notes)
+    _question_uses(repo, state, notes)
     corrections = [row for note in notes for row in note.get("corrections", [])]
     if not corrections:
         state.pop("correction_evidence", None)
         return
     result = writing_common.correction_evidence(repo, corrections, turn=turn)
-    require(result["turn"] == turn and len(result["items"]) == len(corrections), "wrong correction evidence")
+    require(result.get("turn") == turn and result.get("scope") == writing_common.READING_SCOPE
+            and result.get("receipt_sha256") == object_sha256({k:v for k,v in result.items() if k != "receipt_sha256"})
+            and len(result["items"]) == len(corrections), "wrong correction evidence")
     by_form = {r["form"]: r for r in state["material_counts"].values()}
     for row, item in zip(corrections, result["items"]):
         require(row["original"] == item["original"] and row["replacement"] == item["replacement"],

@@ -31,7 +31,7 @@ from .sentence_support import (
     query_sentence_support,
     refresh_sentence_support,
 )
-from .util import atomic_write_json, file_sha256, load_json, parse_iso_date
+from .util import file_sha256, load_json
 from .writer import apply_nightly, recover_nightly
 from .teaching_query_cli import add_summary_arguments, run_summary_query
 
@@ -189,6 +189,9 @@ def build_parser() -> argparse.ArgumentParser:
     subparsers.add_parser("export-publication-sources", parents=[common], help="Return complete hash-bound English sources without publishing or changing formal data.")
     validate_package = subparsers.add_parser("validate-package", parents=[common], help="Read and validate one complete immutable package without writing or importing it.")
     validate_package.add_argument("--package-root", type=Path, required=True)
+    validate_package.add_argument("--check-media", action="store_true",
+                                  help="Also read the exact local raw media under --repo-root and check any "
+                                       "bound SRT/VTT cue. Media without timed text gets a bytes-only result.")
     validate_formal = subparsers.add_parser("validate-formal-receipt", parents=[common], help="Read an existing canonical writer closeout and its recorded A decisions without applying or publishing.")
     validate_formal.add_argument("--writer-receipt", type=Path, required=True)
 
@@ -816,10 +819,14 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         from .packages import validate_conversation_package, read_package_receipt
         package = validate_conversation_package(args.package_root)
         receipt = read_package_receipt(args.package_root)
+        media = {}
+        if getattr(args, "check_media", False):
+            from .media_sources import check_package_media
+            media["media_check"] = check_package_media(repo_root, args.package_root, package)
         return {"schema_version": "english_package_validation_v1", "status": "PASS", "subject": "english",
                 "package_id": package["package_id"], "package_sha256": package["package_canonical_sha256"],
                 "manifest_sha256": receipt["manifest_sha256"], "message_count": len(load_json(args.package_root / "conversation.json")["messages"]),
-                "attachment_count": len(package.get("attachments", [])), "formal_write_count": 0}
+                "attachment_count": len(package.get("attachments", [])), "formal_write_count": 0, **media}
     if args.command == "validate-formal-receipt":
         from .packages import validate_canonical_writer_closeout, frozen_package_overrides
         from .learning_state import learning_events_path, load_learning_events

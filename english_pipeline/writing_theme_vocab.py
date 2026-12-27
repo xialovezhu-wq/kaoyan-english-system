@@ -93,6 +93,10 @@ def paragraphs(source, ids):
     """Read only the original paragraphs located by a verified body count."""
     result = {}
     locators = list(dict.fromkeys(ids))
+    # Counts-only legacy indexes cannot attest an original quotation. Callers
+    # can keep verified counts, while mandatory source checks still fail closed.
+    if locators and not any(row[1] == "text" for row in source.execute("PRAGMA table_info(units)")):
+        return result
     for start in range(0, len(locators), 500):
         batch = locators[start:start + 500]
         placeholders = ",".join("?" for _ in batch)
@@ -100,7 +104,7 @@ def paragraphs(source, ids):
             match = READING_PARAGRAPH.fullmatch(uid)
             if not match:
                 raise ValidationError("阅读原段定位无效：" + uid)
-            if text:
+            if isinstance(text, str) and text.strip():
                 result[uid] = {"year": int(match[1]), "text": int(match[2] or 1),
                                "paragraph": int(match[3]), "paragraph_text": text, "unit_id": uid}
     return result

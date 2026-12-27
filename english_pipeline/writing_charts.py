@@ -1,7 +1,7 @@
 """Render coach-authored, original practice data in verified exam chart structures."""
 import argparse
 import base64
-from datetime import date
+from datetime import date, datetime, timezone
 from html import escape
 from io import BytesIO, StringIO
 import json
@@ -89,9 +89,12 @@ DOUBLE = ("double_static_static", "double_dynamic_static", "double_dynamic_dynam
 
 
 def _chart_type(prototype, record):
+    if not isinstance(record, dict):
+        return None
     if record.get("chart_type") in SINGLE + DOUBLE:
         return record["chart_type"]
-    form = re.sub(r"[态与和、，+＋\s]", "", record.get("form", ""))
+    form = record.get("form")
+    form = re.sub(r"[态与和、，+＋\s]", "", form if isinstance(form, str) else "")
     for marker, kind in zip(("静静", "动静", "静动", "动动"), (DOUBLE[0], DOUBLE[1], DOUBLE[1], DOUBLE[2])):
         if marker in form:
             return kind
@@ -102,18 +105,47 @@ def _chart_type(prototype, record):
     return None
 
 
+def _instant(stamp):
+    # Native messages can carry a local offset while workspace submissions use UTC.
+    try:
+        instant = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+    except (ValueError, AttributeError):
+        return None
+    return instant.astimezone(timezone.utc) if instant.tzinfo else None
+
+
 def _practice(state):
     micro = state.get("micro") or {}
-    actual = [d for d in micro.get("drafts", []) if d.get("conditions", {}).get("production_origin") in
-              {"human_initial", "human_revision"} and d.get("text", "").strip() and
-              text_sha256(d["text"]) == d.get("sha256") and
-              (d.get("medium") not in {"ocr", "handwritten", "unknown"} or d.get("verification") == "checked_original")]
-    if not actual:
-        return None, False
-    latest = actual[-1]
-    reviewed = any(r.get("draft_id") == latest["id"] and r.get("target_result") == "met"
-                   for r in micro.get("reviews", []))
-    return latest["at"], reviewed and (micro.get("guided") or {}).get("status") == "ready_for_next"
+    guided = micro.get("guided") or {}
+    for draft in reversed(micro.get("drafts", [])):
+        if draft.get("conditions", {}).get("production_origin") not in {"human_initial", "human_revision"}:
+            continue
+        text = draft.get("text")
+        submitted = _instant(draft.get("at"))
+        if not (isinstance(text, str) and text.strip() and text_sha256(text) == draft.get("sha256")
+                and draft.get("id") and submitted):
+            continue
+        if "questions" in guided:
+            matches = [q for q in guided["questions"] if q.get("id") == draft.get("question_id")]
+            delivered = _instant(matches[0].get("delivered_at")) if len(matches) == 1 else None
+            if not delivered or submitted < delivered:
+                continue
+        medium = draft.get("medium")
+        if medium in {"copied", "mixed"} or (medium in {"ocr", "handwritten", "unknown"}
+                                               and draft.get("verification") != "checked_original"):
+            continue
+        review = next((r for r in reversed(micro.get("reviews", [])) if r.get("draft_id") == draft["id"]), {})
+        ready = guided.get("status") == "ready_for_next" and review.get("target_result") == "met"
+        # Older review records only carry the draft ID. Respect every binding on native decisions.
+        if "lesson_decision" in review:
+            decision = review["lesson_decision"]
+            binding = decision.get("binding") or {}
+            ready = (ready and decision.get("action") == "advance" and decision.get("response_result") == "met"
+                     and binding.get("attempt_id") == state.get("attempt_id")
+                     and binding.get("question_id") == draft.get("question_id")
+                     and binding.get("response_id") == draft["id"] and binding.get("response_sha256") == draft["sha256"])
+        return draft["at"], ready
+    return None, False
 
 
 def history(root,key):
@@ -130,9 +162,9 @@ def history(root,key):
                               practiced_at=None, completed=False))
         row["at"] = min(row["at"], state["issued_at"])
         stamp, complete = _practice(state)
-        if stamp and (not row["practiced_at"] or stamp > row["practiced_at"]):
+        if stamp and (not row["practiced_at"] or _instant(stamp) > _instant(row["practiced_at"])):
             row.update(practiced=True, practiced_at=stamp, completed=complete)
-        elif stamp and stamp == row["practiced_at"] and complete:
+        elif stamp and _instant(stamp) == _instant(row["practiced_at"]) and complete:
             row["completed"] = True
     return sorted(seen.values(),key=lambda r:r["at"],reverse=True)
 
@@ -140,13 +172,18 @@ def history(root,key):
 def next_chart(rows):
     """The recommendation concerns a form, never an automatic switch to another question."""
     practiced = sorted((r for r in rows if r["practiced"] and r["chart_type"] in SINGLE + DOUBLE),
-                       key=lambda r:r["practiced_at"], reverse=True)
+                       key=lambda r:_instant(r["practiced_at"]), reverse=True)
     if practiced and not practiced[0]["completed"]:
         return dict(action="continue", chart_id=practiced[0]["id"], chart_type=practiced[0]["chart_type"])
     cycle = DOUBLE if practiced and practiced[0]["chart_type"] in SINGLE else SINGLE
     last = next((r["chart_type"] for r in practiced if r["chart_type"] in cycle), None)
     kind = cycle[(cycle.index(last)+1) % len(cycle)] if last else cycle[0]
     return dict(action="next", chart_type=kind)
+
+
+def _has_source_fields(record):
+    return isinstance(record, dict) and all(isinstance(record.get(k), str) and record[k].strip()
+                                            for k in ("image", "form", "sha256"))
 
 
 def _recommend(repo, rows):
@@ -157,7 +194,8 @@ def _recommend(repo, rows):
     used = {r["values_id"] for r in rows if r["practiced"]}
     candidates = []
     for ident, record in load_json(repo / FORECASTS)["exam_models"].items():
-        if _chart_type(ident, record) != step["chart_type"] or record.get("sha256") in used:
+        if (not _has_source_fields(record) or _chart_type(ident, record) != step["chart_type"]
+                or record["sha256"] in used):
             continue
         try:
             question = _exam_model(repo, ident, record, daily=True)
@@ -168,20 +206,26 @@ def _recommend(repo, rows):
 
 
 def _exam_model(repo, ident, record, *, daily=False):
-    match = re.fullmatch(r"E(I|II)-(\d{4})-B", ident)
-    require(match and (not daily or 2020 <= int(match[2]) <= 2026), "无效的真题卷别或日常练习年份")
+    require(isinstance(record, dict) and isinstance(ident, str), "真题图源记录无效")
+    match = re.fullmatch(r"E(I|II)-([0-9]{4})-B", ident)
+    require(match and int(match[2]) > 0 and (not daily or 2020 <= int(match[2]) <= 2026), "无效的真题卷别或日常练习年份")
     catalogue = json.loads((repo/COURSE/"questions.json").read_text(encoding="utf-8"))
-    rows = [q for q in catalogue if q["id"] == ident]
+    require(isinstance(catalogue, list), "真题目录格式无效")
+    rows = [q for q in catalogue if isinstance(q, dict) and q.get("id") == ident]
     require(len(rows) == 1, "真题目录须唯一定位本题")
     row = rows[0]
     page = row.get("source_pdf_page")
-    require(row.get("exam") == match[1] and row.get("year") == int(match[2]) and row.get("part") == "B"
+    require(row.get("exam") == match[1] and type(row.get("year")) is int and row["year"] == int(match[2])
+            and row.get("part") == "B" and isinstance(row.get("image"), str) and row["image"].strip()
             and type(page) is int and page > 0, "题目目录的卷别、题号或物理页码有误")
-    require(all(record.get(k, row[k]) == row[k] for k in ("id","exam","year","part","image","source_pdf_page"))
-            and record.get("pdf_page",page) == page, "图源与同题原图、卷别或页码不符")
+    require(all(type(record[k]) is type(row[k]) and record[k] == row[k]
+                for k in ("id", "exam", "year", "part", "image", "source_pdf_page") if k in record)
+            and type(record.get("pdf_page", page)) is int and record.get("pdf_page", page) == page,
+            "图源与同题原图、卷别或页码不符")
     original = (repo / COURSE / row["image"]).resolve()
+    digest = record.get("sha256")
     require(original.is_relative_to((repo / COURSE / "questions").resolve()) and original.is_file()
-            and file_sha256(original) == record["sha256"], "真题图式来源版本已变化")
+            and file_sha256(original) == digest == row.get("image_sha256", digest), "真题图式来源版本已变化")
     return row
 
 
@@ -193,7 +237,7 @@ def original(repo, prototype):
     from .writing_themes import FORECASTS
     catalog = repo / FORECASTS
     record = load_json(catalog)["exam_models"].get(prototype) if catalog.is_file() else {"sha256":expected}
-    require(record and record["sha256"] == expected, "真题原图与已核图式版本不符")
+    require(isinstance(record, dict) and record.get("sha256") == expected, "真题原图与已核图式版本不符")
     _exam_model(repo, prototype, record, daily=True)
     return desc,kinds
 
@@ -265,13 +309,14 @@ def _illustration_bytes(path, crop):
 
 
 def source_figure(repo, root, source_id, purpose):
-    from .writing_themes import FORECASTS, image_by_number
+    from .writing_themes import FORECASTS
     materials = load_json(repo / FORECASTS)
     crop = None
     provenance = {}
     if source_id in materials["exam_models"]:
         record = materials["exam_models"][source_id]
         question = _exam_model(repo, source_id, record)
+        require(_has_source_fields(record), "真题图源缺少原图或图式")
         provenance.update(source_pdf_page=question["source_pdf_page"], chart_type=_chart_type(source_id, record))
         label = "真题原图 · " + source_id + " · " + record["form"]
     elif source_id.startswith("case:"):
@@ -279,8 +324,10 @@ def source_figure(repo, root, source_id, purpose):
         require(record and record.get("image"), "此案例的原件见图源目录所列来源页")
         label = "现场照片 · " + record["credit"]
     else:
-        prediction = next((p for p in materials["predictions"] if p["id"] == source_id), None)
-        require(prediction and prediction.get("illustration_crop"), "该预测截图没有完整可单独出题的配图，请选真实图源")
+        from .writing_themes import image_by_number
+        matches = [p for p in materials["predictions"] if isinstance(p, dict) and p.get("id") == source_id]
+        require(len(matches) == 1 and matches[0].get("illustration_crop"), "该预测截图没有唯一可单独出题的配图")
+        prediction = matches[0]
         crop = prediction["illustration_crop"]
         number = prediction.get("image_number")
         record = image_by_number(materials.get("images"), number)
@@ -301,17 +348,17 @@ def source_figure(repo, root, source_id, purpose):
 
 
 def practice_picture(repo, root, request):
-    from PIL import Image
     from .writing_themes import FORECASTS
 
     require(set(request) == {"prototype", "theme", "purpose", "image_png"}
             and label(request["theme"]) and isinstance(request["prototype"], str), "原创图画须给出原型和主题")
     prototype = request["prototype"]
     record = load_json(repo / FORECASTS)["exam_models"].get(prototype)
-    require(record and "图画" in record["form"], "请选择已核真题图画原型")
+    require(isinstance(record, dict) and isinstance(record.get("form"), str) and "图画" in record["form"], "请选择已核真题图画原型")
     _exam_model(repo, prototype, record, daily=True)
     encoded = request["image_png"]
     require(isinstance(encoded, str) and 0 < len(encoded) <= 8_000_000, "原创图画须为可读取的 PNG")
+    from PIL import Image
     try:
         raw = base64.b64decode(encoded, validate=True)
         with Image.open(BytesIO(raw)) as picture:
@@ -392,7 +439,7 @@ def prepare(repo,root,key,request,current, *, reading_target=None):
     values_id=object_sha256([[[float(v) for v in s["values"]] for s in p["series"]] for p in panels])
     past=history(root,key)
     practiced = [r for r in past if r["practiced"]]
-    last = max(practiced, key=lambda r:r["practiced_at"], default=None)
+    last = max(practiced, key=lambda r:_instant(r["practiced_at"]), default=None)
     require(not last or last["theme"].strip()!=request["theme"].strip(),"新题请更换上次练习的具体主题")
     require(not any(r["values_id"]==values_id for r in past),"新图的数据已经用过；同图续写请用 reuse")
     parts=['<!doctype html><html lang="zh-CN"><meta charset="utf-8"><style>body{margin:8px;font:16px system-ui;color:#182b34}h3{font-size:20px;margin:8px 0}p{margin:6px 0}svg{width:100%;height:auto;display:block}table{border-collapse:collapse;width:100%}th,td{padding:.65em;border:1px solid #aaa;text-align:center}small{color:#52606a}</style><body>']

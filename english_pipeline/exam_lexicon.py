@@ -66,11 +66,14 @@ def _counts(rows) -> dict:
 def _manifest(conn, *, require_complete=False):
     row = conn.execute("SELECT value FROM meta WHERE name='manifest'").fetchone()
     manifest = json.loads(row[0]) if row else None
-    if not isinstance(manifest, dict):
+    if not isinstance(manifest, dict) or not manifest.get("corpus_version"):
         raise ValueError("exam vocabulary manifest is unavailable")
     # Some historical extracts have no declared coverage. Their local counts
     # remain usable, but only a complete inventory can certify the index.
-    if require_complete or manifest.get("coverage"):
+    coverage = manifest.setdefault("coverage", {})
+    if not isinstance(coverage, dict):
+        raise ValueError("exam vocabulary coverage is invalid")
+    if require_complete or coverage:
         papers = list(conn.execute(
             "SELECT series,year,id FROM papers WHERE series IN ('I','II') AND year BETWEEN 2010 AND 2026"))
         expected = {(s, y) for s in ("I", "II") for y in range(2010, 2027)}
@@ -247,6 +250,37 @@ def vocabulary_references(notes: list, *, db=DEFAULT_DB) -> dict[tuple[str, str,
                          "counts": None, "translations": [], "senses": []} for target in targets}
 
 
+def validate_teaching_meaning(meaning: dict) -> None:
+    """Check a fully expanded example, including entries recovered from older diagrams."""
+    if not isinstance(meaning, dict) or set(meaning) - {"pos", "meaning", "example", "translation", "source", "cue"}:
+        raise ValueError("unsupported meaning/example fields")
+    if "cue" in meaning and (not isinstance(meaning["cue"], str) or not meaning["cue"].strip()):
+        raise ValueError("a sense cue must be nonempty")
+    for field in ("pos", "meaning", "example", "translation"):
+        if not isinstance(meaning.get(field), str) or not meaning[field].strip():
+            raise ValueError(f"vocabulary.meanings.{field} must be nonempty")
+    source = meaning.get("source", "teaching_example")
+    if not isinstance(source, str) or (source not in {"teaching_example", "current_sentence"}
+                                      and not source.startswith("oewn-")):
+        raise ValueError("examples must be teaching examples or exact sourced dictionary examples")
+
+
+def validate_example_source(meaning: dict, sentence: str | None, reference: dict) -> None:
+    """Use the same exact source checks for first preparation and subsequent refreshes."""
+    source = meaning.get("source", "teaching_example")
+    if source == "teaching_example":
+        return
+    if source == "current_sentence":
+        if sentence is None or meaning["example"] != sentence:
+            raise ValueError("current-sentence example must quote the authorized sentence exactly")
+        return
+    senses = reference.get("senses") if isinstance(reference, dict) else None
+    matches = [s for s in senses if isinstance(s, dict) and s.get("id") == source] if isinstance(senses, list) else []
+    if (len(matches) != 1 or not isinstance(matches[0].get("examples"), list)
+            or meaning["example"] not in matches[0]["examples"]):
+        raise ValueError("dictionary example does not match its referenced sense")
+
+
 def enrich_vocabulary(notes: list, *, node_text: str, sentence: str | None = None, translation: str | None = None, db=DEFAULT_DB,
                       references: dict[tuple[str, str, str], dict] | None = None) -> list[dict]:
     """Attach computed counts and source dictionaries to teacher-authored meaning.
@@ -293,17 +327,9 @@ def enrich_vocabulary(notes: list, *, node_text: str, sentence: str | None = Non
             raise ValueError("supply a sentence-specific clue or meanings with complete bilingual examples")
         expanded = []
         for meaning in meanings:
-            if not isinstance(meaning, dict) or set(meaning) - {"pos", "meaning", "example", "translation", "source", "cue"}:
-                raise ValueError("unsupported meaning/example fields")
-            if meaning.get("source") == "current_sentence":
+            if isinstance(meaning, dict) and meaning.get("source") == "current_sentence":
                 meaning = {"example": sentence, "translation": translation, **meaning}
-            if "cue" in meaning and (not isinstance(meaning["cue"], str) or not meaning["cue"].strip()):
-                raise ValueError("a sense cue must be nonempty")
-            for field in ("pos", "meaning", "example", "translation"):
-                if not isinstance(meaning.get(field), str) or not meaning[field].strip():
-                    raise ValueError(f"vocabulary.meanings.{field} must be nonempty")
-            if meaning.get("source", "teaching_example") not in {"teaching_example", "current_sentence"} and not str(meaning["source"]).startswith("oewn-"):
-                raise ValueError("examples must be teaching examples or exact sourced dictionary examples")
+            validate_teaching_meaning(meaning)
             expanded.append(meaning)
         checked.append({**note, "evidence_kind": kind, "meanings": expanded})
     if not checked:
@@ -316,12 +342,7 @@ def enrich_vocabulary(notes: list, *, node_text: str, sentence: str | None = Non
         if target not in references:
             raise ValueError("vocabulary selection is outside the prepared diagram context")
         reference = references[target]
-        dictionary_examples = {sense["id"]: sense.get("examples", []) for sense in reference.get("senses", [])}
         for meaning in note["meanings"]:
-            source = meaning.get("source", "teaching_example")
-            if source == "current_sentence" and (sentence is None or meaning["example"] != sentence):
-                raise ValueError("current-sentence example must quote the authorized sentence exactly")
-            if source not in {"teaching_example", "current_sentence"} and meaning["example"] not in dictionary_examples.get(source, []):
-                raise ValueError("dictionary example does not match its referenced sense")
+            validate_example_source(meaning, sentence, reference)
         result.append({**note, "reference": reference})
     return result

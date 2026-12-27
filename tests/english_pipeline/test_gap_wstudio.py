@@ -75,24 +75,6 @@ class WritingStudio(unittest.TestCase):
             self.change(*args, **kwargs)
         self.assertEqual(ws.current(self.root, self.key), before)
 
-    def test_incomplete_open_waits_without_replacing_or_reviving_a_lesson(self):
-        first = ws.enter(self.repo, self.root, self.key, {})
-        self.assertEqual((first["stage"], self.projection()["inventory"]), ("standby", []))
-        self.assertEqual(ws.enter(self.repo, self.root, self.key, dict(self.request, video_material={})), first)
-        opened = self.start()
-        self.assertEqual(opened["revision"], first["revision"] + 1)
-        for status in ("active", "suspended"):
-            self.assertEqual(ws.current(self.root, self.key)["status"], status)
-            before = ws.current(self.root, self.key)
-            with self.assertRaises(ValidationError):
-                ws.enter(self.repo, self.root, self.key, dict(self.request, goal=" "))
-            self.assertEqual(ws.current(self.root, self.key), before)
-            if status == "active":
-                ws.pause(self.root, self.key)
-        with self.assertRaises(ValidationError):
-            ws.enter(self.repo, self.root, self.key, dict(self.request, video_material=dict(
-                self.request["video_material"], sha256="0" * 64)))
-
     def test_queued_action_needs_coach_events_for_this_session_and_version(self):
         self.start()
         def post():
@@ -429,6 +411,29 @@ class WritingStudio(unittest.TestCase):
         self.assertEqual(proof["items"][1]["matched_spans"],[{"offset":3,"quote":"wait"}])
         self.assertNotIn("result",json.dumps(proof))
 
+    def test_layer_free_terms_recheck_current_catalog_for_drafts_and_excerpts(self):
+        from english_pipeline import writing_card_evidence as evidence, writing_forecast
+        term = dict(id="term", span="made progress", printed_form="make progress", pdf_page=3,
+                    source_sha256="a"*64)
+        target = dict(prediction_id="P1", theme_items=[term])
+        catalog = dict(source={"sha256":term["source_sha256"]}, directions={"P1":{"term_ids":["term"]}},
+                       terms={"term":dict(id="term", layer="core", page=3, en="make progress",
+                                          production_forms=["made progress"])})
+        path = self.repo / writing_forecast.CATALOG
+        atomic_write_json(path, catalog)
+        state = dict(assigned_target=target, review_drafts=[dict(id="first", text="We made progress.")])
+        notes = [dict(original_text="They made progress.")]
+        evidence._question_uses(self.repo, state, notes)
+        draft, excerpt = state["question_use_review"]
+        self.assertEqual([d["scope"] for d in (draft, excerpt)], ["draft", "excerpt"])
+        self.assertEqual([d["items"][0]["matched_spans"][0]["offset"] for d in (draft, excerpt)], [3, 5])
+        self.assertNotIn("result", json.dumps(state["question_use_review"]))
+        self.assertNotIn("layer", term)
+        catalog["source"]["sha256"] = "b"*64
+        atomic_write_json(path, catalog)
+        evidence._question_uses(self.repo, state, notes)
+        self.assertNotIn("question_use_review", state)
+
     def test_chart_feedback_requires_current_learner_original_after_offer(self):
         thread = str(uuid4())
         self.enterContext(patch.dict(os.environ, CODEX_THREAD_ID=thread))
@@ -544,59 +549,3 @@ class WritingStudio(unittest.TestCase):
         self.assert_rejected(notes=[dict(note,corrections=[dict(row,offset=0)])])
         self.assert_rejected(notes=[dict(note,corrections=[dict(row,replacement="They make progress.")])])
         self.assert_rejected(notes=[dict(note,corrections=[dict(row,original="They move ahead.")])])
-
-    def test_direction_receipts_deduplicate_only_identical_event_observations(self):
-        identity = {**self.asset, "asset_id":"RW-test", "edition":"test", "source_id":"S1", "source_sha256":"a"*64,
-                    "pdf_page":1, "source_quote":"Word", "lines":[1], "readings":[dict(source_id="S",unit_id="U",sentence="Private")]}
-        atomic_write_json(self.repo / ws.COURSE / "shared-language-assets.json",{"assets":[identity]})
-        row = dict(event_id="E1",outcome="correct",hint_dependence="hint",phase="revision",matched=True,task_profile="p")
-        directions = {"reading_recognition":[row,row],"writing_production":[dict(row,event_id="E2")]}
-        path = self.repo / "intake/writing-view/current.json"
-        atomic_write_json(path,{"directions":{"RW-test":directions}})
-        [asset] = ws.links(self.repo, source="S",unit="U")["assets"]
-        self.assertEqual(len(asset["directions"]["reading_recognition"]),1)
-        receipts = asset["direction_receipts"]
-        self.assertEqual(receipts["writing_production"]["event_ids"],["E2"])
-        self.assertEqual({r["plan_status"] for r in receipts.values()},{"unverified"})
-        self.assertNotEqual(receipts["writing_production"]["review_key"], receipts["reading_recognition"]["review_key"])
-        self.assertEqual(ws.links(self.repo,asset_id="RW-test")["assets"],[asset])
-        self.assertNotIn("Private",json.dumps(asset))
-        self.assertNotIn("scheduled",json.dumps(asset))
-
-        # Plan receipts are owned by the dated course. Two equal slots on
-        # one date are one review, while a later retest remains a separate day.
-        from english_pipeline import writing_plan
-        current = receipts["reading_recognition"]
-        slot = {k:current[k] for k in ("review_key","readback_sha256")}
-        old = dict(slot, readback_sha256="f"*64)
-        schedule = dict(days=[dict(date="2026-12-04",language_reviews=[slot,slot]),
-                              dict(date="2026-12-05",language_reviews=[old]),
-                              dict(date="2026-12-07",language_reviews=[slot])])
-        calendar = self.repo/writing_plan.PLAN
-        atomic_write_json(calendar, schedule)
-        snapshot = calendar.read_bytes()
-        planned = ws.links(self.repo,asset_id="RW-test")["assets"][0]["direction_receipts"]
-        self.assertEqual(planned["reading_recognition"]["planned_dates"], ["2026-12-04","2026-12-07"])
-        self.assertEqual(planned["reading_recognition"]["plan_status"], "scheduled")
-        self.assertEqual(planned["writing_production"]["plan_status"], "unverified")
-        self.assertEqual(calendar.read_bytes(), snapshot)
-        schedule["days"][0]["language_reviews"] = [slot,old]
-        atomic_write_json(calendar, schedule)
-        with self.assertRaises(ValidationError):
-            ws.links(self.repo,asset_id="RW-test")
-        atomic_write_json(calendar, {"days":[dict(date="2026-02-30", language_reviews=[slot])]})
-        with self.assertRaises(ValidationError):
-            ws.links(self.repo,asset_id="RW-test")
-        atomic_write_json(calendar, {"days":[schedule["days"][1]]})
-        changed = ws.links(self.repo,asset_id="RW-test")["assets"][0]["direction_receipts"]
-        self.assertEqual(changed["reading_recognition"]["plan_status"],"unverified")
-        self.assertNotIn("planned_dates", changed["reading_recognition"])
-
-        directions["reading_recognition"][1]=dict(row,outcome="incorrect")
-        atomic_write_json(path,{"directions":{"RW-test":directions}})
-        with self.assertRaises(ValidationError):
-            ws.links(self.repo,asset_id="RW-test")
-        atomic_write_json(path,{"directions":{}})
-        [empty] = ws.links(self.repo,asset_id="RW-test")["assets"]
-        self.assertEqual(empty["direction_receipts"]["reading_recognition"]["event_ids"],[])
-        self.assertEqual(empty["direction_receipts"]["writing_production"]["plan_status"],"unverified")

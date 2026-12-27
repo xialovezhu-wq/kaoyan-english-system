@@ -54,7 +54,8 @@ def _checked_sentence(repo, task, source, foundation):
     check(checked["status"] == "pending_model_review" and not checked["errors"] and
           checked["formal_sources_unchanged"] and checked["formal_write_count"] == 0,
           "post-reading sentence is unavailable: " + ", ".join(checked["errors"]))
-    return {**foundation, "selector_status": checked["status"], "evidence_sha256": object_sha256(checked["evidence"])}
+    return dict(selector_status=checked["status"], example_sha256=review["example_sha256"],
+                evidence_sha256=object_sha256(checked["evidence"]), formal_write_count=0)
 
 
 def continuation_task(prior):
@@ -81,6 +82,7 @@ def start(repo, root, key, request, *, reader=False, continuation=None):
     reader = reader or repo.resolve() == REPO_ROOT.resolve()
     spec = request["task"]
     check("course_point" not in spec and spec.get("teaching_mode")!="guided_course_point","use the verified lesson-point entry")
+    check("continuation" not in request, "only the active guided workspace may resume a task")
     if continuation is not None:
         from .guided_points import enabled, read_scope
         check(not enabled(root) and continuation == workspace.current(root,key)
@@ -97,8 +99,9 @@ def start(repo, root, key, request, *, reader=False, continuation=None):
     check(ref or spec["task_type"] == "genre" or spec["mode"] == "open", "reading or writing task context required")
     task = task_contract(spec)
     if ref and task["mode"] == "training":
-        if continuation is None and (task["task_genre"] == "sentence" or "sentence_foundation" in task):
-            task["sentence_foundation"] = _checked_sentence(repo, task, source, task.get("sentence_foundation"))
+        # Pre-existing reading tasks need no new selector material until an example is proposed.
+        report = (_checked_sentence(repo, task, source, task["sentence_foundation"])
+                  if continuation is None and "sentence_foundation" in task else None)
         claim = root / "writing" / "reading-offers" / (object_sha256([ref["source_id"],ref["completion_id"]])+".json")
         with exclusive_lock(claim.with_suffix(".lock")):
             if claim.exists() and load_json(claim)["key"]!=key:
@@ -106,6 +109,8 @@ def start(repo, root, key, request, *, reader=False, continuation=None):
             result=_start(root,repo,key,request,task,ref,reader=reader)
             if result["status"] in {"offered","already_offered"}:
                 atomic_write_json(claim,dict(key=key,attempt_id=result["attempt_id"]))
+                if report is not None:
+                    result["sentence_check"] = report
             return result
     return _start(root,repo,key,request,task,ref,reader=reader)
 
@@ -377,12 +382,17 @@ def operate(repo, root, key, posted, *, coach=False, native=None):
                       (requested["kind"] != "request_example" or posted.get("example")),
                       "the learner requested an example for the current draft")
                 event["requested_by"] = m.pop("help_request")["id"]
-            if posted.get("example") and task.get("source_ref") and task["task_genre"] not in ("chart", "argument"):
+            if (posted.get("example") and task.get("source_ref") and
+                    (task["task_genre"] not in ("chart", "argument") or "sentence_foundation" in posted
+                     or "sentence_foundation" in task)):
                 foundation = posted.get("sentence_foundation", task.get("sentence_foundation"))
+                completion(repo, task["source_ref"], root)
                 source = source_return(repo, root, task["source_ref"])
                 checked = _checked_sentence(repo, task, source, foundation)
-                check(checked["proposal"]["example"] == posted["example"], "example differs from the checked sentence")
-                event["sentence_foundation"] = checked
+                check(isinstance(posted["example"], str) and text_sha256(posted["example"]) == checked["example_sha256"],
+                      "example differs from the checked sentence")
+                event["sentence_foundation"] = {**foundation, "selector_status":checked["selector_status"],
+                                                "evidence_sha256":checked["evidence_sha256"]}
             m["selected_draft"]=draft["id"]
             m["focus_anchor"]=anchor(draft,posted["anchor"])
             m["feedback"]={"id":eid,"anchor":anchor(draft,posted["anchor"]),"direction":posted["direction"],

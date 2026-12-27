@@ -102,7 +102,7 @@ def reading_counts(source, forms, *, exact=False, all_contexts=False, by_year=Fa
     return _count_matches(runs, lemmas, forms, exact=exact, all_contexts=all_contexts, by_year=by_year)
 
 
-def _evidence_counts(source, forms, all_contexts, witnesses):
+def _evidence_counts(source, forms, all_contexts, witnesses=None):
     # The original exact pass checked every paragraph and run boundary before aligning lemma tokens.
     paragraphs = []
     for row in _reading_paragraphs(source):
@@ -111,9 +111,9 @@ def _evidence_counts(source, forms, all_contexts, witnesses):
         paragraphs.append(row)
     runs, lemmas = _reading_index(paragraphs, exact=False)
     return (_count_matches(runs, lemmas, forms, exact=True, all_contexts=all_contexts,
-                           witnesses=witnesses["exact"]),
+                           witnesses=witnesses["exact"] if witnesses is not None else None),
             _count_matches(runs, lemmas, forms, exact=False, all_contexts=all_contexts,
-                           witnesses=witnesses["with_word_forms"]))
+                           witnesses=witnesses["with_word_forms"] if witnesses is not None else None))
 
 
 def source_version(source):
@@ -132,6 +132,8 @@ def reading_surface_frequency(repo, value):
 
 def _quote(text, matched):
     """Return a short, intact window from the original. Never reconstruct it from lemmas."""
+    if not isinstance(text, str):
+        return None
     spans = list(WORD.finditer(text))
     words = matched.split()
     for i in range(len(spans) - len(words) + 1):

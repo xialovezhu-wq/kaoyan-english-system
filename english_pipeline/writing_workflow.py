@@ -28,12 +28,25 @@ def active_context(repo,state,*,phase="before_attempt",keys=(),shared=(),source=
                    sentence_practice=sentence_practice,episode_id=episode_id,**options)
 
 
+def _submission_phase(repo):
+    """A draft checkpoint cannot release paired feedback before both verified originals."""
+    thread = os.environ.get("CODEX_THREAD_ID")
+    if not thread:
+        return "after_attempt"
+    key = "WRITING-" + object_sha256(thread)[:24]
+    try:
+        pair = ws.essay_progress(repo, key)
+    except (OSError, KeyError, ValueError, TypeError, PipelineError):
+        return "open_assessment"
+    return "open_assessment" if pair and pair["status"] != "ready_for_feedback" else "after_attempt"
+
+
 def submission_context(repo, state, tr, mid):
     """Check this message against the active unit before the checkpoint can write anything."""
     book = ws.read_book(ws.directory(state,tr), tr)
     unit = ws.scope_rows(book,tr).get(mid)
     valid(unit is not None, "原稿或改稿未定位到本课节")
-    return active_context(repo, state, phase="after_attempt", source=ws.SOURCE + unit["sha256"][:32],
+    return active_context(repo, state, phase=_submission_phase(repo), source=ws.SOURCE + unit["sha256"][:32],
                           unit=unit["task"]["task_id"], sentence_practice=False)
 
 
@@ -51,7 +64,7 @@ def correction_context(repo, state, current, revision, notes):
         lookup = writing_templates.lookup(repo,state,query=form) if enabled else {}
         arguments = [a["id"]+":"+i["id"] for a in lookup.get("argument_aspects",[]) for i in a["items"]]
         replacements.append({"replacement":form,"arguments":arguments})
-    return {"turn":current["entity_key"]+":"+str(revision),"attempt_id":current["attempt_id"],
+    return {"turn":current["entity_key"]+":"+str(revision + 1),"attempt_id":current["attempt_id"],
             "lesson_id":current["lesson_id"],"habits_status":habits.get("status","unavailable"),
             "habits_sha256":habits.get("sha256"),"argument_status":"checked" if enabled else "unavailable",
             "replacements":replacements}
@@ -60,7 +73,7 @@ def correction_context(repo, state, current, revision, notes):
 def checked_correction_basis(preflight, saved):
     proof = saved.get("correction_evidence") or {}
     valid(preflight["attempt_id"]==saved["attempt_id"] and preflight["lesson_id"]==saved["lesson_id"]
-          and preflight["turn"]==saved["entity_key"]+":"+str(saved["revision"]-1)==proof.get("turn")
+          and preflight["turn"]==saved["entity_key"]+":"+str(saved["revision"])==proof.get("turn")
           and proof.get("receipt_sha256")==object_sha256({k:v for k,v in proof.items() if k!="receipt_sha256"}),
           "改句的作文习惯、论证词条和阅读原段不属于同一课节修订")
     reading={k:proof[k] for k in ("scope","turn","status","corpus_version","receipt_sha256") if k in proof}
@@ -209,40 +222,50 @@ def verify_reviewed_pages(repo,state,ids):
     return len(expected),len(habit_ids)
 
 def verify_reviewed_events(state, ids, rows, withdrawn):
-    """Walk back from the author and writer too. An empty ledger is not proof of an empty review."""
+    """Check completed writing observations from the review and writer back to the ledger."""
     from .writing_author import reviewed
     from .writing_personal import VERSION
-    by_id = {r["event_id"]:r for r in rows}
-    for day in {p[7:11]+"-"+p[11:13]+"-"+p[13:15] for p in ids}:
-        for path in (state/"receipts/nightly"/day).glob("*.json"):
+    by_id = {row["event_id"]:row for row in rows}
+    days = {f"{pid[7:11]}-{pid[11:13]}-{pid[13:15]}" for pid in ids}
+    for day in days:
+        for path in (state / "receipts/nightly" / day).glob("*.json"):
             receipt = load_json(path)
-            completed = {p for p,v in receipt.get("package_dispositions",{}).items() if v=="completed" and p in ids}
-            if receipt.get("mode") != "apply" or not completed:
+            if receipt.get("mode") != "apply":
                 continue
-            authors = reviewed(state,receipt)
-            expected = {(pid,m["message_id"]):m["original_sha256"] for pid in completed
-                        for m in authors.get(pid,{}).get("review",{}).get("messages",[])
-                        if m["disposition"]=="observed"}
-            for action in receipt.get("action_results",[]):
-                if action.get("writing_contract")!=VERSION or action.get("result") not in {"applied","skipped"}:
+            completed = {pid for pid, disposition in receipt.get("package_dispositions", {}).items()
+                         if pid in ids and disposition == "completed"}
+            if not completed:
+                continue
+            authors = reviewed(state, receipt)
+            expected = {(pid, msg["message_id"]):msg["original_sha256"] for pid in completed
+                        for msg in authors.get(pid, {}).get("review", {}).get("messages", [])
+                        if msg["disposition"] == "observed"}
+            matched = set()
+            for action in receipt.get("action_results", []):
+                if action.get("writing_contract") != VERSION or action.get("result") not in {"applied","skipped"}:
                     continue
-                touched = {r["package_id"] for r in action["evidence_refs"]} & completed
+                touched = {ref["package_id"] for ref in action["evidence_refs"]} & completed
                 if not touched:
                     continue
                 binding = action["writing_binding"]
+                valid({"message_id", "attempt_id", "point_key", "stage"} <= binding.keys(),
+                      "Incomplete writing observation binding")
                 eid = action["assigned_id"]
-                row = by_id.get(eid)
                 if eid not in withdrawn:
-                    valid(row and row["record_sha256"]==action["learning_event_sha256"]
-                          and all(row["event"]["writing_memory"].get(k)==v for k,v in binding.items()),
-                          "已审作文观察未在同版正式账本读回："+eid)
+                    row = by_id.get(eid)
+                    valid(row and row["record_sha256"] == action["learning_event_sha256"]
+                          and touched <= {ref["package_id"] for ref in row["evidence_refs"]},
+                          "Missing or changed writing observation")
+                    memory = row["event"]["writing_memory"]
+                    valid(all(memory.get(k) == v for k,v in binding.items()),
+                          "Writing observation belongs to a different draft or lesson")
                 for pid in touched:
-                    identity = (pid,binding["message_id"])
-                    if identity in expected:
-                        valid(eid in withdrawn or row["event"]["writing_memory"]["original_sha256"]==expected[identity],
-                              "正式作文观察与已审原稿版本不同")
-                        del expected[identity]
-            valid(not expected, "已审作文原稿缺少对应的 writer 观察")
+                    key = pid, binding["message_id"]
+                    if key in expected:
+                        valid(eid in withdrawn or memory["original_sha256"] == expected[key],
+                              "Writing observation and reviewed draft versions differ")
+                        matched.add(key)
+            valid(expected.keys() <= matched, "Reviewed draft has no corresponding writer observation")
 
 
 def fresh_reader(repo,state,ids):
@@ -442,7 +465,7 @@ def run(args):
         if args.op=="begin":
             return {"context":active_context(repo,state),"scope":result}
         if args.stage in {"first_draft","revision"}:
-            result["context"] = active_context(repo,state,phase="after_attempt",sentence_practice=False)
+            result["context"] = active_context(repo,state,phase=_submission_phase(repo),sentence_practice=False)
         return result
     if args.op=="autosave" and args.enabled=="on":
         return {"status":"after_class_import","formal_write_count":0}

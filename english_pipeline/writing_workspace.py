@@ -62,15 +62,18 @@ def commit(directory, state):
     atomic_write_json(directory / "current.json", state)
     return state
 
-def standby(repo, root, key):
+def standby(repo, root, key, *, incomplete_open=False):
     directory = folder(root,key)
     path = edition_path(repo, EDITION)
     catalog = load_json(path) if path.is_file() else None
-    version = catalog["source_manifest_sha256"] if catalog else object_sha256({"edition": EDITION, "available": False})
+    version = catalog["source_manifest_sha256"] if catalog is not None else object_sha256({"edition": EDITION, "available": False})
     from .writing_plan import screen_plan
     schedule=screen_plan(repo)
     with exclusive_lock(directory/"display.lock"):
         old = current(root,key) if (directory/"current.json").exists() else None
+        if incomplete_open and old:
+            require(old["status"] == "standby", "incomplete lesson cannot replace an existing course")
+            return old
         if old and old["status"]=="standby":
             if old.get("schedule")==schedule and old["source_version"]==version:return old
             return commit(directory,{**old,"revision":old["revision"]+1,"schedule":schedule,"source_version":version})
@@ -130,12 +133,8 @@ def enter(repo, root, key, request, *, expected=None):
     def missing(data, names):
         return any(data.get(k) is None or isinstance(data[k], str) and not data[k].strip() for k in names)
     if missing(request, required) or material is None or isinstance(material, dict) and missing(material, fields):
-        directory = folder(root, key)
-        if (directory / "current.json").is_file():
-            prior = current(root, key)
-            require(prior["status"] == "standby", "incomplete lesson cannot replace an existing course")
-            return prior
-        return standby(repo, root, key)
+        # Check the current lesson under the same lock as the first standby write.
+        return standby(repo, root, key, incomplete_open=True)
     require(isinstance(material, dict), "invalid lesson source")
     spec = lesson(repo, request)
     sha = object_sha256(spec)
@@ -233,7 +232,7 @@ def update(repo, root, key, expected, stage, notes, *, page_permission=None, pra
             s["review_drafts"] = drafts
             if question_vocabulary is not None:
                 s["question_vocabulary"] = evidence.question_vocabulary(repo, s.get("assigned_target"), question_vocabulary)
-            evidence.prepare_evidence(repo, s, spec, notes, f"{key}:{expected}")
+            evidence.prepare_evidence(repo, s, spec, notes, f"{key}:{expected + 1}")
         else:
             for field in ("review_drafts", "question_vocabulary", "question_use_review", "material_counts",
                           "correction_evidence"):
