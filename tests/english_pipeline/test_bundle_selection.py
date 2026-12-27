@@ -1,4 +1,6 @@
 """Synthetic checks for package discovery, partition ordering and receipt-only routing."""
+from contextlib import redirect_stdout
+import io
 import json
 import os
 import unittest
@@ -163,6 +165,31 @@ class BundleSelectionTests(unittest.TestCase):
             with self.subTest(changed=changed), patch.object(web, "bundle", side_effect=changed_part):
                 with self.assertRaisesRegex(ValidationError, "part identity, coverage or paired prompt"):
                     bundle_parts(self.repo, self.state, date=DAY, snapshot=self.snapshot, max_attachments=limit)
+
+    def test_secondary_registration_failure_preserves_both_causes_and_zip(self):
+        self.fixture.capture("registry")
+        stream = io.StringIO()
+        with patch.object(web, "local_snapshot", return_value=self.snapshot), \
+             patch.object(web, "checked_zip", side_effect=ValidationError("synthetic readback error")), \
+             patch.object(self.fixture.cold_api, "register_tree", side_effect=OSError("synthetic registry offline")), \
+             redirect_stdout(stream):
+            rc = web.main(["--repo-root", str(self.repo), "bundle"])
+        failure = json.loads(stream.getvalue())
+        self.assertEqual((rc, failure["status"], failure["command"]), (2, "FAILED", "bundle"))
+        self.assertIn("synthetic readback error", failure["error"])
+        self.assertTrue(any("synthetic registry offline" in note for note in failure.get("notes", [])))
+        study, = (self.state / "web-review/bundles").glob("*/study.zip")
+        self.assertEqual(web.checked_zip(study)[0]["formal_write_count"], 0)
+        self.assertFalse((self.state / "web-review/holds").exists())
+
+    def test_single_failure_keeps_the_existing_cli_format(self):
+        stream = io.StringIO()
+        with patch.object(web, "bundle_parts", side_effect=ValidationError("single synthetic problem")), \
+             redirect_stdout(stream):
+            rc = web.main(["--repo-root", str(self.repo), "bundle"])
+        self.assertEqual(rc, 2)
+        self.assertEqual(json.loads(stream.getvalue()),
+                         {"status": "FAILED", "command": "bundle", "error": "single synthetic problem"})
 
     def test_project_url_is_local_receipt_data_and_can_change_on_retry(self):
         self.fixture.capture("routing", date=DAY)
