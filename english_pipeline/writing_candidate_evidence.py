@@ -10,6 +10,20 @@ from .util import object_sha256
 from .writing_common import (MIN_HITS, READING_PARAGRAPH, READING_SCOPE, _core_form, _count_matches,
                              _reading_index, _reading_paragraphs, source_version)
 
+MIN_TEXTS = 2
+
+
+def enough_hits(row):
+    return row["hits"] >= MIN_HITS and row["texts"] >= MIN_TEXTS
+
+
+def usage_label(usage):
+    if not usage or not usage.get("sense") or not usage.get("position"):
+        return "同功能未核实"
+    if enough_hits(usage):
+        return "真题常见"
+    return "真题有原例" if usage["hits"] else "未见同功能用例"
+
 
 def _unique(pairs):
     result = dict(pairs)
@@ -19,16 +33,23 @@ def _unique(pairs):
 
 
 def _requests(raw):
-    rows = json.loads(raw, object_pairs_hook=_unique)
+    return _normalize(json.loads(raw, object_pairs_hook=_unique))
+
+
+def _normalize(rows, *, legacy=False):
     if not isinstance(rows, list) or not rows:
         raise ValidationError("Supply a list of candidate phrases")
-    seen, modes = set(), set()
+    seen, modes, normalized = set(), set(), []
     for row in rows:
         if not isinstance(row, dict) or "form" not in row or set(row) - {
                 "form", "core", "sense", "position", "contexts", "corpus_version", "review_sha256"}:
             raise ValidationError("Unexpected candidate fields")
-        form = key(row["form"])
-        if form in seen or " ".join(WORD.findall(form)) != form:
+        row = dict(row)
+        try:
+            form = key(row["form"])
+        except ValueError as exc:
+            raise ValidationError("Expected an English candidate form") from exc
+        if (form in seen and not legacy) or " ".join(WORD.findall(form)) != form:
             raise ValidationError("Use distinct, contiguous English forms")
         row["form"] = form
         seen.add(form)
@@ -45,12 +66,13 @@ def _requests(raw):
                 row[field] = value.strip()
         if "contexts" in row or "review_sha256" in row:
             if (not isinstance(row.get("contexts"), dict) or not row.get("sense")
-                    or not row.get("review_sha256") or not row.get("corpus_version")):
+                    or (not legacy and (not row.get("review_sha256") or not row.get("corpus_version")))):
                 raise ValidationError("Usage judgments require the complete source-bound review")
         modes.add((row.get("sense"), row.get("position"), "contexts" in row))
+        normalized.append(row)
     if len(modes) != 1:
         raise ValidationError("Compare only candidates reviewed for the same sense and position")
-    return rows
+    return normalized
 
 
 def _originals(source, paragraphs):
@@ -99,7 +121,7 @@ def _stamp(path):
     return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
 
 
-def _read(repo, forms):
+def _read(repo, forms, *, all_count_contexts=True):
     path = repo / LEXICON_DB
     before = _stamp(path)
     with closing(connect(path)) as source:
@@ -110,8 +132,8 @@ def _read(repo, forms):
         originals = _originals(source, paragraphs)
         runs, lemmas = _reading_index(paragraphs, exact=False)
         positions = {form: [] for form in forms}
-        exact = _count_matches(runs, lemmas, forms, exact=True, all_contexts=True)
-        merged = _count_matches(runs, lemmas, forms, exact=False, all_contexts=True, positions=positions)
+        exact = _count_matches(runs, lemmas, forms, exact=True, all_contexts=all_count_contexts)
+        merged = _count_matches(runs, lemmas, forms, exact=False, all_contexts=all_count_contexts, positions=positions)
         edition = object_sha256([(uid, surface, lemma, originals[uid][2])
                                  for _, uid, surface, lemma in paragraphs])
     if _stamp(path) != before:
@@ -155,47 +177,79 @@ def _same_use(request, contexts):
             "exact_hits":exact, "hits":len(accepted), "texts":len(passages), "examples":accepted}
 
 
-def compare(repo, raw, *, all_contexts=False):
-    requests = _requests(raw)
+def _comparison(repo, requests, *, legacy=False, compact=False, corpus_version=None):
+    """Both readers use the same original alignment, review binding and tie breakers."""
     forms = {term for row in requests for term in (row["form"], *row["form"].split(), row.get("core")) if term}
     try:
-        version, edition, originals, exact, merged, positions = _read(repo, forms)
+        version, edition, originals, exact, merged, positions = _read(repo, forms, all_count_contexts=not compact)
     except (OSError, ValueError, TypeError, KeyError, sqlite3.Error, ValidationError):
-        return {"status":"unverified", "scope":READING_SCOPE, "reading_frequency":"未核实", "ranked":False,
-                "items":[{"form":r["form"], "exact":None, "with_word_forms":None, "same_use":None,
-                          "source":None, "basis":"未核实"} for r in requests], "formal_write_count":0}
-
-    def evidence(form):
-        contexts = _occurrences(form, positions[form], originals)
-        first = next((m for group in contexts.values() for m in group if m["exact"]), None)
-        if first is None and contexts:
-            first = next(iter(contexts.values()))[0]
-        return {"form":form, "exact":exact[form], "with_word_forms":merged[form], "source":first}, contexts
-
-    reviewed = "contexts" in requests[0]
+        return None
+    if corpus_version is not None and version != corpus_version:
+        raise ValidationError("The template bank belongs to a different Reading A edition")
     items = []
     for request in requests:
         if request.get("corpus_version", version) != version:
             raise ValidationError("Candidate review belongs to a different corpus version")
         form = request["form"]
-        row, contexts = evidence(form)
-        row["components"] = {word:evidence(word)[0] for word in dict.fromkeys(form.split())}
+        contexts = _occurrences(form, positions[form], originals)
+        row = {"form":form, "same_use":None, "contexts":contexts}
         if "core" in request:
-            row["core"] = evidence(request["core"])[0]
-        row.update(same_use=None, basis="同功能未核实")
-        if all_contexts or "sense" in request:
-            row["contexts"] = contexts
-        if "sense" in request:
+            row["core"] = request["core"]
+        if "sense" in request and not legacy:
             row["review_sha256"] = object_sha256(
                 [version, edition, form, request.get("core"), request["sense"], request["position"]])
-        if reviewed:
-            if request["review_sha256"] != row["review_sha256"]:
+        if "contexts" in request:
+            if not legacy and request["review_sha256"] != row["review_sha256"]:
                 raise ValidationError("The reviewed form, original text or meaning has changed")
-            usage = row["same_use"] = _same_use(request, contexts)
-            row["basis"] = ("真题常见" if usage["hits"] >= MIN_HITS and usage["texts"] >= 2 else
-                            "真题有原例" if usage["hits"] else "未见同功能用例")
+            row["same_use"] = _same_use(request, contexts)
         items.append(row)
-    if reviewed:
+    if "contexts" in requests[0]:
         items.sort(key=lambda row: tuple(-row["same_use"][k] for k in ("exact_hits", "hits", "texts")))
+    return version, originals, exact, merged, positions, items
+
+
+def template_comparison(repo, reviews, *, corpus_version=None):
+    """Preserve the original template input only as an explicitly unpinned coach review."""
+    legacy_fields = {"form", "sense", "position", "contexts", "corpus_version"}
+    legacy = isinstance(reviews, list) and all(isinstance(r, dict) and set(r) <= legacy_fields for r in reviews)
+    requests = _normalize(reviews, legacy=legacy)
+    if "contexts" not in requests[0]:
+        raise ValidationError("Template candidates require individual usage judgments")
+    result = _comparison(repo, requests, legacy=legacy, compact=True, corpus_version=corpus_version)
+    if result is None:
+        raise ValidationError("Reading A originals or their counts could not be verified")
+    version, _, exact, merged, _, items = result
+    for item in items:
+        item["review_binding"] = "legacy_unpinned" if legacy else "source_bound"
+    return version, {"exact_terms":exact, "terms":merged}, items
+
+
+def compare(repo, raw, *, all_contexts=False):
+    requests = _requests(raw)
+    result = _comparison(repo, requests)
+    if result is None:
+        return {"status":"unverified", "scope":READING_SCOPE, "reading_frequency":"未核实", "ranked":False,
+                "items":[{"form":r["form"], "exact":None, "with_word_forms":None, "same_use":None,
+                          "source":None, "basis":"未核实"} for r in requests], "formal_write_count":0}
+    version, originals, exact, merged, positions, items = result
+
+    def evidence(form, contexts=None):
+        if contexts is None:
+            contexts = _occurrences(form, positions[form], originals)
+        first = next((m for group in contexts.values() for m in group if m["exact"]), None)
+        if first is None and contexts:
+            first = next(iter(contexts.values()))[0]
+        return {"form":form, "exact":exact[form], "with_word_forms":merged[form], "source":first}
+
+    reviewed = "contexts" in requests[0]
+    for row in items:
+        form = row["form"]
+        row.update(evidence(form, row["contexts"]))
+        row["components"] = {word:evidence(word) for word in dict.fromkeys(form.split())}
+        if "core" in row:
+            row["core"] = evidence(row["core"])
+        if not all_contexts and "review_sha256" not in row:
+            del row["contexts"]
+        row["basis"] = usage_label(row["same_use"])
     return {"status":"reviewed" if reviewed else "counts_only", "scope":READING_SCOPE, "corpus_version":version,
             "ranked":reviewed, "items":items, "formal_write_count":0}
