@@ -92,6 +92,9 @@ _HINT_ONLY = re.compile(
     r"|\b(?:hints?|clues?)\s+(?:only|first)\b", re.I)
 _INDEPENDENT = re.compile(
     _HINT_ONLY.pattern
+    + r"|\b(?:can|could|may|might) I (?:please )?(?:have|get) (?:just |only )?(?:a |one )?(?:\w+ )?(?:hint|clue)\b"
+    r"|\bI (?:only |just )?(?:want|need|would like) (?:only |just )?(?:a |one )?(?:\w+ )?(?:hint|clue)\b"
+    r"|\bno spoilers?\b|别剧透|不要剧透"
     + r"|(?:我(?:只)?(?:想|要)?先|(?:先)?让我|我(?:只)?(?:想|要)?(?:自己|独立)|自己先|独立)"
     r"(?:先|自己|独立|来|试着|完成){0,4}(?:翻译|译|作答|做|答|试|尝试|来)(?![好了过])"
     r"|(?:只|仅)(?:要|需|给|看|显示|展示)?(?:我)?(?:原文|题目|记录|保存)|测验|自测"
@@ -123,18 +126,73 @@ def request_text(message):
 _EN_LANGUAGE_REQUEST = re.compile(
     r"(?:^|[.!?;:,。！？；：，\n])\s*(?:(?:please|could you|would you|can you|will you|help me|"
     r"I want you to|I'd like you to|just|only|now|directly|briefly)\s+){0,4}(?:translate|explain)\b"
-    r"|\b(?:what|how)\b[^.!?\n]{0,90}\b(?:mean|translate|explain)\b", re.I,
+    r"|\b(?:what|how)\b[^.!?\n]{0,90}\b(?:means?|meaning|translate|explain)\b", re.I,
 )
 
 
+_NEGATED_REQUEST = re.compile(
+    r"\b(?:not|never|haven['’]t|hadn['’]t|didn['’]t|don['’]t|wasn['’]t|isn['’]t)"
+    r"(?:\s+\w+){0,3}\s+(?:ask(?:ed|ing)?|request(?:ed|ing)?|want(?:ed|ing)?)\b"
+    r"|(?:没有|并没|并非|不是|没)(?:想|在|要|让|请|要求|请求|叫|说要){0,4}(?:你|您)?(?:解释|讲解|翻译|改写|润色)", re.I)
+_LANGUAGE_ACTION = re.compile(
+    r"(?:^|[.?!。？！;；\n])\s*(?:"
+    r"(?:(?:please|now|directly|just|only|briefly|can you|could you|would you|will you|help me|"
+    r"I want you to|I['’]d like you to)\s*[,，]?\s+){0,4}"
+    r"(?P<english>explain|translate|rewrite|rephrase|paraphrase|compare|help me understand|"
+    r"what (?:does|do|is)|how (?:would|do|can|should) (?:I|you)|"
+    r"(?:give|show|offer|provide)(?: me)?(?: a| the)?(?: full| complete)? "
+    r"(?:translation|explanation|rewrite|alternatives?)|"
+    r"I (?:want|need|would like)(?: a| the)?(?: full| complete)? (?:translation|explanation|rewrite|alternatives?))\b"
+    r"|(?:请|现在|接下来|帮我|给我|直接|继续|逐句|能否|能不能|可以|麻烦|我想|我需要|我想要|这句话|这句|整句|全句){0,6}"
+    r"(?P<chinese>讲解|讲一下|讲讲|解释|解析|翻译|怎么译|怎么翻|怎么理解|是什么意思|改写|对比|比较|润色))", re.I)
+
+
+def authored_language_request(body, quote):
+    """A citation must identify a positive request in the learner's own instruction."""
+    if _NEGATED_REQUEST.search(body):
+        return False
+    # Keep the verb outside speech, examples and code. Quoting the target
+    # word in an otherwise direct request remains valid.
+    prose = re.sub(r'''\x60{3}.*?\x60{3}|\x60[^\x60]*\x60|“[^”]*”|‘[^’]*’|"[^"]*"|(?<!\w)'[^']*'(?!\w)''',
+                   " ", body, flags=re.S)
+    for match in _LANGUAGE_ACTION.finditer(prose):
+        action = match["english"] or match["chinese"]
+        if action.casefold() in quote.casefold():
+            return True
+    return False
+
+
+def _named_point(request, original):
+    """Return a named source span, excluding the surrounding language of the question."""
+    # A contextual qualifier such as “in this sentence” does not request its translation.
+    patterns = (
+        r"\b(?:what (?:does|do|is)|meaning of|(?:translate|explain|define))\s+"
+        r"(?:(?:just|only|the|word|phrase|meaning|of|term)\s+)*[‘’“\"'`]?([a-z]+(?:[’'-][a-z]+)*"
+        r"(?: [a-z]+(?:[’'-][a-z]+)*){0,7}?)[’”\"'`]?"
+        r"(?=\s+(?:means?|in|here|for|from|on|please|as|but|without)\b|\s*[.,;?!\n]|\s*$)",
+        r"[‘“\"'`]([a-z]+(?:[’'-][a-z]+)*(?: [a-z]+(?:[’'-][a-z]+)*){0,7})[’”\"'`]",
+        r"(?:讲解|只讲|解释|翻译|只问|只看|词义)\s*([a-z]+(?:[’'-][a-z]+)*(?: [a-z]+(?:[’'-][a-z]+)*){0,7})",
+        r"([a-z]+(?:[’'-][a-z]+)*(?: [a-z]+(?:[’'-][a-z]+)*){0,7})\s*(?:这个词|这个短语|是什么意思|什么意思|怎么理解|的词义)",
+    )
+    for pattern in patterns:
+        for match in re.finditer(pattern, request, re.I):
+            phrase = match[1]
+            if (phrase.lower() not in {"it", "this", "that", "sentence", "this sentence", "the sentence"}
+                    and re.search(r"(?<![A-Za-z])" + re.escape(phrase) + r"(?![A-Za-z])", original, re.I)):
+                return phrase
+    return None
+
+
 def _asks_only_point(request, original):
-    if re.search(r"只(?:看|问|讲|解释).{0,16}(?:词|短语|时态)"
-                 r"|\b(?:only|just)\b.{0,24}\b(?:word|phrase|tense|meaning)\b", request, re.I):
+    if _named_point(request, original) or re.search(
+            r"只(?:看|问|讲|解释).{0,16}(?:词|短语|时态)"
+            r"|\b(?:only|just)\b.{0,24}\b(?:word|phrase|tense|meaning)\b"
+            r"|\b(?:the|this|one) (?:word|phrase|term)\b|这个词|这个短语", request, re.I):
+        return True
+    if re.search(r"\bwhat (?:does|do) (?!it\b|this\b|that\b|the sentence\b)[^.!?\n]{1,64} mean\b", request, re.I):
         return True
     if re.search(r"整句|全句|这句话|这句|whole sentence|this sentence", request, re.I):
         return False
-    if re.search(r"\bwhat (?:does|do) (?!it\b|this\b|that\b|the sentence\b)[^.!?\n]{1,64} mean\b", request, re.I):
-        return True
     words = set(_TOKEN.findall(original.lower()))
     named = words.intersection(_TOKEN.findall(request.lower()))
     return bool(named and named != words and re.search(
@@ -319,6 +377,17 @@ _QUESTION_REASON = re.compile(
 )
 
 
+_UNFINISHED = re.compile(
+    r"\b(?:I (?:still )?(?:need (?:more )?time|(?:do not|don['’]t|cannot|can['’]t) (?:know|understand|translate|decide)"
+    r"|(?:have not|haven['’]t) (?:made up my mind|finished)|(?:am |['’]m )?(?:unsure|not (?:sure|ready|done)))"
+    r"|(?:my |the )?(?:translation|answer|attempt) (?:is |remains )?(?:incomplete|unfinished|not ready))\b"
+    r"|(?:我|本人)?(?:还|尚|暂时)?(?:不会翻|不懂|没懂|不明白|没明白|没看懂|没读懂|没想好|没弄懂|没想明白|"
+    r"没写完|没译完|没翻完|翻不出来|不知道怎么|不确定怎么)"
+    r"|(?:这句|这句话|这个词|这个短语|[a-z]+)\s*(?:是?什么意思|怎么翻译|怎么译|怎么理解)"
+    r"|(?:我(?:觉得|认为|猜)|根据|因为)?第.{1,5}[段句](?:提到|说的|出现|讲的|写的)"
+    r"|\b(?:the (?:first|second|third|last) (?:sentence|paragraph)|the passage) (?:mentions?|says?|states?)\b", re.I)
+
+
 def require_translation_attempt(message, quote, original):
     """An instruction, refusal or statement of non-performance supplies no first translation."""
     from .errors import ValidationError
@@ -331,7 +400,9 @@ def require_translation_attempt(message, quote, original):
     lines = [line for line in body.splitlines() if quote in line] or [body]
     for span in (quote, *lines):
         text = normalize("NFKC", span).strip()
-        if (_NOT_ATTEMPTED.search(text) or _INDEPENDENT.search(text)
+        if (_NOT_ATTEMPTED.search(text) or _INDEPENDENT.search(text) or _UNFINISHED.search(text)
+                or _NEGATED_REQUEST.search(text)
+                or _HINT_WORD.search(text) or _asks_only_point(text, original)
                 or feedback_withheld(text, quote) or _EN_LANGUAGE_REQUEST.search(text)
                 or re.search(r"^(?:请|帮我|能否|可以|能不能|麻烦|给我|只)(?:先|直接|帮我|给我|一下)*"
                              r"(?:翻译|解释|讲解|给.{0,5}提示|提示|线索)", text)
