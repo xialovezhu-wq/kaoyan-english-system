@@ -6,14 +6,17 @@ import argparse
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT))
-from english_pipeline.article_present import chat_link, display_home, manifest, present, register
+from english_pipeline.article_present import (
+    CHECKS, chat_link, display_home, fallback_text, manifest, present, register, same_revision,
+)
 from english_pipeline.article_service import context, ensure, origin, serve, stop_worker
 from english_pipeline.article_source import checked_key, read_article
-from english_pipeline.article_workspace import RUNTIME, apply, database, head, metadata, project, sentence_round
+from english_pipeline.article_workspace import RUNTIME, SCOPE, apply, database, head, metadata, project, sentence_round
 from english_pipeline.errors import PipelineError, ValidationError
 from english_pipeline.util import atomic_write_text, exclusive_lock, load_json
 
@@ -51,6 +54,40 @@ def prepare_sentence(args, repo, root):
         )
         return _brief_diagram_result(prepared) if args.context else prepared
     return sentence_round(repo, root, ctx, args.entity, args.unit, prepare=prepare)
+
+
+def feedback_complete(check):
+    if not isinstance(check, dict) or check.get("missing") != []:
+        return False
+    expected, covered = check.get("expected"), check.get("covered")
+    return (type(expected) is int and type(covered) is int and expected == covered and
+            ((expected > 0 and check.get("status") == "pass") or
+             (expected == 0 and check.get("status") == "not_applicable")))
+
+
+def inline_delivery(inline, display, state, mode, operation_id):
+    """A generated fragment can be retained for repair without offering it to chat."""
+    result = dict(inline)
+    reference = result.pop("visualize_reference", None)
+    tabs = result.get("reading_feedback_by_tab", {})
+    if result.get("inline_error") or not isinstance(reference, str) or not reference:
+        result.setdefault("inline_error", "inline_reference_unavailable")
+        return {**result, "delivery_status": "generation_failed"}
+    if (not isinstance(tabs, dict) or not all(feedback_complete(item) for item in tabs.values())
+            or ((result.get("reading_feedback_required") is not False or "reading_feedback_check" in result)
+                and not feedback_complete(result.get("reading_feedback_check")))):
+        return {**result, "delivery_status": "feedback_incomplete", "inline_error": "reading_feedback_incomplete"}
+    if mode == "update_only":
+        return {**result, "delivery_status": "generated_only"}
+    if (type(state.get("revision")) is not int or display.get("errors") != []
+            or display.get("entity_key") != state["entity_key"]
+            or display.get("operation_id") != operation_id
+            or any(type(display.get(key)) is not int or display[key] != state["revision"]
+                   for key in ("requested_revision", "observed_revision"))
+            or not isinstance(display.get("checks"), dict)
+            or any(display["checks"].get(key) != "pass" for key in CHECKS)):
+        return {**result, "delivery_status": "display_pending", "inline_error": "display_not_verified"}
+    return {**result, "delivery_status": "ready", "visualize_reference": reference}
 
 
 def run(args):
@@ -102,8 +139,10 @@ def run(args):
         state = apply(repo,root,ctx,req)
         op = req["operation_id"]
     elif action == "present":
-        state = input_object()
-        op = state["operation_id"]
+        previous = input_object()
+        op = previous.get("operation_id") or previous["display"]["operation_id"]
+        # A retry must not echo an old inline offer or old success fields from stdin.
+        state = {k: previous[k] for k in ("entity_key", "revision", "content_hash", *SCOPE)}
     elif action in ("status","source"):
         key = checked_key(args.entity)
         actual_repo,actual_root = context(repo,root,key)
@@ -125,26 +164,53 @@ def run(args):
         except ValidationError as exc:
             current["source_status"] = str(exc)
         return current
-    display = {}
-    delivery_error = None
+    extra = {}
+    offline = False
     try:
         rec = ensure(repo,root)
-        display = present(rec,root,state,mode=args.mode,operation_id=op,anchor=args.anchor)
-    except (OSError,ValueError,PipelineError) as exc:
-        delivery_error = exc
+        display = present(rec,root,state,mode=args.mode,operation_id=op,anchor=args.anchor,
+                          tab=getattr(args, "tab", None), block_id=getattr(args, "block_id", None))
+    except (OSError, ValueError, PipelineError, subprocess.SubprocessError) as exc:
+        offline = isinstance(exc, (OSError, subprocess.SubprocessError))
+        extra["delivery_error"] = str(exc)
+        display = {"errors": [str(exc)], "checks": {k: "not_checked" for k in CHECKS},
+                   "link_status": "unavailable"}
+    if display.get("errors") and display.get("checks", {}).get("served") != "pass":
+        display["link_status"] = "unavailable"
+    # A verified service response is authoritative, including a refusal.
+    # Only an unavailable transport can use the local, explicitly named unit.
+    if offline and args.mode == "present" and args.anchor:
+        try:
+            actual_repo, actual_root = context(repo, root, state["entity_key"])
+            current = project(actual_repo, actual_root, state["entity_key"], meta_only=True)
+            if not same_revision(state, current) or args.anchor not in current.get("focus_anchors", ()):
+                raise ValidationError("focus_outside_scope")
+            page = project(actual_repo, actual_root, state["entity_key"])
+            text = fallback_text(state, page, args.anchor, getattr(args, "tab", None),
+                                 root=actual_root, block_id=getattr(args, "block_id", None))
+            if text:
+                display["text_fallback"] = text
+                display["checks"]["saved"] = "pass"
+        except (OSError, ValueError, KeyError, PipelineError):
+            pass  # No older projection can stand in for the requested scope.
+    if display.get("errors") and (action == "apply" or display.get("checks", {}).get("saved") == "pass"):
+        extra["display_commit_retained"] = True
     inline = {}
-    if getattr(args, "inline_root", None):
+    if getattr(args, "inline_root", None) and display.get("errors"):
+        inline = {"delivery_status": "display_pending", "inline_error": "display_not_verified"}
+    elif getattr(args, "inline_root", None):
         from english_pipeline.article_figures import article_inline
         try:
-            inline = article_inline(repo, root, state, args.inline_root, unit=args.anchor,
+            actual_repo, actual_root = context(repo, root, state["entity_key"])
+            inline = article_inline(actual_repo, actual_root, state, args.inline_root, unit=args.anchor,
                                     tab=args.tab, block_id=args.block_id, article_url=display.get("chat_link"))
-        except (OSError, ValueError, PipelineError) as exc:
+            if not same_revision(state, project(actual_repo, actual_root, state["entity_key"], meta_only=True)):
+                raise ValidationError("inline_revision_changed")
+        except (OSError, ValueError, PipelineError, subprocess.SubprocessError) as exc:
             inline = {"inline_error": str(exc)}
-    if delivery_error is not None:
-        if action == "present" and not inline:
-            raise delivery_error
-        return {**state, **inline, "delivery_error":str(delivery_error),"display_commit_retained":True}
-    return {**state, **inline, "display":display, "formal_write_count":0,"capture_write_count":0,"model_requests":0}
+        inline = inline_delivery(inline, display, state, args.mode, op)
+    return {**state, **inline, **extra, "operation_id":op, "display":display,
+            "formal_write_count":0,"capture_write_count":0,"model_requests":0}
 
 
 def main():

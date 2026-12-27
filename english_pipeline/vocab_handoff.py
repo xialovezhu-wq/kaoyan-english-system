@@ -13,14 +13,14 @@ from .constants import MASTERED_HEADER, MASTER_HEADER
 from .errors import IdempotencyConflict, SourceHashMismatch, ValidationError
 from .formal import read_csv
 from .learning_state import formal_versions
-from .packages import complete_article_packages, validate_conversation_package
+from .packages import complete_article_packages, validate_conversation_package, validate_evidence_refs
 from .review_status import (effective_mastered_ids, effective_mastered_norms,
                             effective_review_status, load_review_status_ledger)
 from .sources import (package_article_binding as _source_binding, package_article_ids,
                       package_belongs_to_article, validate_binding)
 from .util import (canonical_bytes, atomic_write_json, file_sha256, learner_message_spans,
-                   load_json, object_sha256, text_sha256)
-from .vocab_choices import Observation, Reference, Submission, rank
+                   load_json, normalize_item, object_sha256, sentence_sha256, text_sha256)
+from .vocab_choices import Observation, Reference, Submission, SupportCitation, rank
 
 
 SCHEMA = "english_vocab_formal_handoff_v2"
@@ -285,15 +285,64 @@ def _current_message(versions: dict, obs: Observation) -> tuple[str, int]:
     return key
 
 
+def _support_provenance(state: Path, citation: SupportCitation, obs: Observation,
+                        docs: dict, versions: dict, records: dict) -> dict:
+    from .sentence_support import query_sentence_support
+
+    if not isinstance(citation, dict) or citation.keys() != SupportCitation.__annotations__.keys():
+        raise ValidationError("invalid sentence-support citation")
+    ref = citation["evidence_ref"]
+    fields = ("package_id", "package_sha256", "pointer", "kind")
+    if (not isinstance(ref, dict) or not all(isinstance(ref.get(k), str) for k in fields)
+            or ref["package_id"] not in docs):
+        raise ValidationError("sentence-support evidence is outside this handoff")
+    pid = ref["package_id"]
+    doc = docs[pid]
+    source = load_json(Path(doc["path"]) / "source.json")["identity"]
+    if (source.get("sentence_id") != obs.unit or source.get("source_sentence") != obs.sentence
+            or source.get("answer_exposure") != "answer_free" or source.get("question_id")):
+        raise ValidationError("sentence-support evidence is for a different article sentence")
+    sid = source["source_id"]
+    if (sid, obs.unit) not in records:
+        result = query_sentence_support(state, source_id=sid, sentence_id=obs.unit,
+                                        source_hash=source["source_hash"], sentence_sha256_value=sentence_sha256(obs.sentence))
+        if result.get("status") != "ready" or len(result["records"]) != 1:
+            raise ValidationError("no current answer-free sentence support for this article sentence")
+        records[sid, obs.unit] = result["records"][0]
+    entry = records[sid, obs.unit]
+    record = entry["record"]
+    if (record.get("status") != "ready" or record.get("answer_safe") is not True
+            or record.get("record_kind") != "sentence" or citation["support_key"] != record["support_key"]
+            or not any(normalize_item(row["item"]) == normalize_item(obs.item) and ref in row["evidence_refs"]
+                       for row in record["vocabulary_candidates"])):
+        raise ValidationError("sentence-support evidence is not bound to this vocabulary candidate")
+    resolved, = validate_evidence_refs([{k: ref[k] for k in fields}], [doc])
+    if resolved["binding"] != ref:
+        raise ValidationError("sentence-support evidence no longer resolves to its frozen node")
+
+    key = _current_message(versions, obs)
+    if ref["resolved_role"] == "user":
+        original = (pid, int(ref["pointer"].rsplit("/", 1)[1]))
+        if original != key and (original not in versions or versions[original][0] != versions[key][0]
+                                or versions[original][1] >= versions[key][1]):
+            raise ValidationError("older sentence support can only route to a newer copy of the same learner message")
+    elif pid != obs.package_id or ref["kind"] not in {"source_text", "assistant_message"}:
+        raise ValidationError("contextual support must accompany learner evidence in the same package")
+    return {"support_key": record["support_key"], "record_sha256": entry["record_sha256"],
+            "evidence_ref": resolved["binding"], "role": "verified" if pid == obs.package_id else "routing"}
+
+
 def _separate_provenance(result: dict, provenance: dict) -> None:
     """Keep generated text and free-form reviewer fields separate from private evidence."""
     private = set()
     for audit in provenance.values():
+        if "support_key" in audit:
+            private.update((audit["support_key"], audit["record_sha256"], audit["evidence_ref"]["resolved_node_sha256"]))
         if "example" in audit:
             proof = audit["example"]
             private.update((proof["target_sha256"], proof["example_sha256"], proof["selector_evidence_sha256"],
                             proof["evidence_ref"]["resolved_node_sha256"]))
-    # Match actual identifiers, including fields in the selector receipt.
+    # Match actual identifiers, including control characters in native support keys.
     encoded = [canonical_bytes(value)[1:-1] for value in private]
 
     def exposed(data):
@@ -321,6 +370,7 @@ def rank_handoff(repo: Path, state: Path, handoff_path: Path, submission: Submis
     from .formal_review_evidence import frozen_messages, message_ref
     from .memory_query import _state_identity
     from .reading_preparation import _article_record
+    from .sentence_support import current_index_sha256
 
     saved = load_json(handoff_path)
     key = saved.pop("handoff_id", None)
@@ -351,10 +401,12 @@ def rank_handoff(repo: Path, state: Path, handoff_path: Path, submission: Submis
     refs = submission["observations"]
     if not isinstance(refs, dict) or not refs:
         raise ValidationError("missing vocabulary observations")
-    evidence, observations, provenance = {}, {}, {}
+    evidence, observations, provenance, records = {}, {}, {}, {}
+    versions = None
+    support_index = None
     for name, ref in refs.items():
         if (not isinstance(name, str) or not name.strip() or not isinstance(ref, dict)
-                or ref.keys() != Reference.__annotations__.keys()
+                or not Reference.__required_keys__ <= ref.keys() <= Reference.__annotations__.keys()
                 or not all(isinstance(ref[k], str) and ref[k].strip() for k in ("item", "package_id", "quote"))
                 or ref["package_id"] not in docs):
             raise ValidationError("invalid vocabulary evidence reference")
@@ -380,13 +432,20 @@ def rank_handoff(repo: Path, state: Path, handoff_path: Path, submission: Submis
         obs = Observation(item=ref["item"], package_id=pid, message=index, quote=ref["quote"],
                           unit=unit, sentence=sentence, package_sha256=docs[pid]["package_sha256"])
         observations[name] = obs
+        if "support" in ref:
+            if versions is None:
+                support_index = current_index_sha256(state)
+                initial = _state_identity(state)
+                versions = _episode_versions(state, docs)
+            provenance[name] = _support_provenance(state, ref["support"], obs, docs, versions, records)
     result = rank(observations, submission["choices"], current)
     examples = {name: choice for name, choice in submission["choices"].items() if "example" in choice}
     if examples:
         from .candidates import check_handoff_example
 
-        initial = _state_identity(state)
-        versions = _episode_versions(state, docs)
+        if versions is None:
+            initial = _state_identity(state)
+            versions = _episode_versions(state, docs)
         rows_by_id = {row["id"]: row for item in result["items"] for row in item["occurrences"]}
         checks = {}
         for name, choice in examples.items():
@@ -405,8 +464,12 @@ def rank_handoff(repo: Path, state: Path, handoff_path: Path, submission: Submis
             rows_by_id[name]["generated_example"] = card
             provenance.setdefault(name, {})["example"] = proof
         result["example_checks"] = checks
-        if _state_identity(state) != initial:
-            raise ValidationError("learner evidence changed during example validation")
+    # Direct examples use the frozen message and lifecycle. Only an explicit
+    # support citation also depends on the sentence-support projection.
+    if records and current_index_sha256(state) != support_index:
+        raise ValidationError("sentence support changed during vocabulary validation")
+    if versions is not None and _state_identity(state) != initial:
+        raise ValidationError("learner evidence changed during vocabulary validation")
     if provenance:
         _separate_provenance(result, provenance)
     validate_binding(repo, binding)
