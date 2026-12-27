@@ -46,14 +46,12 @@ def main(argv=None):
                 show_start = args.action == "start" and state["attempt_id"] == result.get("attempt_id")
                 show_feedback = args.action in ("feedback", "assess", "correct_opportunity") and result.get("revision") == state["revision"]
                 if not args.update_only and (show_start or show_feedback):
-                    from scripts.english_writing import call_owner,deliver
+                    from scripts.english_writing import deliver, enter_layout
                     try:
-                        result["layout"]=call_owner("enter",{"entity_key":key})
-                        ready=manifest(display_home())
-                        mirror=subprocess.run(ready["html_argv"],input=json.dumps({"subject":"english","entity_key":key+"-DRAFT"}),
-                                              text=True,capture_output=True,timeout=40)
-                        result["draft_reference"]=json.loads(mirror.stdout)
-                        result["display"]=deliver(root,key,state,True)
+                        result["layout"] = enter_layout(key)
+                        result["display"] = deliver(root, key, state, True)
+                        if "draft_reference" in result["display"]:
+                            result["draft_reference"] = result["display"]["draft_reference"]
                     except (OSError,ValueError,PipelineError,subprocess.SubprocessError) as exc:
                         result["display"]={"status":"pending","reason":str(exc),"saved_revision":state["revision"]}
         proofs = [result[k] for k in ("draft_reference","display") if k in result]
