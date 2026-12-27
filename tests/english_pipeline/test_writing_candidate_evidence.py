@@ -114,6 +114,66 @@ class CandidateEvidenceTests(unittest.TestCase):
         self.assertEqual(first["same_use"]["basis"], "coach_supplied")
         self.assertEqual((ranked[-1]["same_use"]["hits"], ranked[-1]["basis"]), (0,"未见同功能用例"))
 
+    def test_template_and_common_reports_share_ranking_without_changing_legacy_inputs(self):
+        rows = self.review(["bank", "change courses", "change course"])
+        rows[0]["contexts"][uid(2010,2)][1] = [True, False]
+        rows[0]["contexts"][uid(2010,3)][0] = [False, True]
+        original = deepcopy(rows)
+        before = snapshot(self.repo)
+        direct = self.read(rows)["items"]
+        bound = templates.compare_candidates(self.repo, rows, corpus_version="fixture")
+        legacy = [{k:v for k,v in row.items() if k not in {"corpus_version","review_sha256"}} for row in rows]
+        previous = templates.compare_candidates(self.repo, legacy)
+        version_only = templates.compare_candidates(self.repo, [{**r,"corpus_version":"fixture"} for r in legacy])
+        self.assertEqual(version_only, previous)
+        self.assertEqual(rows, original)
+        self.assertEqual(snapshot(self.repo), before)
+        for current, item, old in zip(direct, bound, previous, strict=True):
+            self.assertEqual(item["review_binding"], "source_bound")
+            self.assertEqual(old["review_binding"], "legacy_unpinned")
+            self.assertEqual({**old,"review_binding":"source_bound"}, item)
+            self.assertEqual((item["form"], item["basis"]), (current["form"], current["basis"]))
+            for key in ("hits", "texts"):
+                self.assertEqual(item[key], current["with_word_forms"][key])
+                self.assertEqual(item["exact"][key], current["exact"][key])
+            self.assertEqual(item["same_use"], {k:v for k,v in current["same_use"].items() if k != "basis"})
+        # The template entry's compact examples remain distinct from the complete review.
+        bank = next(r for r in bound if r["form"] == "bank")
+        self.assertEqual(len(bank["exact"]["examples"]), 2)
+        self.assertEqual(len(next(r for r in direct if r["form"] == "bank")["exact"]["examples"]), 3)
+        with self.assertRaises(ValidationError):
+            self.read(legacy)
+
+    def test_missing_pins_cannot_borrow_the_bank_version_or_downgrade_a_mixed_batch(self):
+        rows = self.review(["change course", "bank"])
+        for field in ("corpus_version", "review_sha256"):
+            missing = deepcopy(rows)
+            del missing[0][field]
+            with self.subTest(field=field), self.assertRaises(ValidationError):
+                templates.compare_candidates(self.repo, missing, corpus_version="fixture")
+        for edit in ({"corpus_version":None}, {"corpus_version":""}, {"corpus_version":"other"},
+                     {"review_sha256":None}, {"review_sha256":"different"}, {"sense":"another use"}):
+            with self.subTest(edit=edit), self.assertRaises(ValidationError):
+                templates.compare_candidates(self.repo, [{**rows[0], **edit}], corpus_version="fixture")
+        del rows[0]["corpus_version"]
+        with self.assertRaises(ValidationError):
+            templates.compare_candidates(self.repo, rows[:1], corpus_version="fixture")
+        del rows[0]["review_sha256"]
+        with self.assertRaises(ValidationError):
+            templates.compare_candidates(self.repo, [{**rows[0], "core":"course"}])
+
+    def test_template_review_detects_raw_drift_and_missing_originals_even_with_unchanged_counts(self):
+        rows = self.review(["change course"])
+        self.db.execute("UPDATE units SET text=replace(text, 'Bank.', 'Bank!') WHERE id=?", (uid(2010,3),))
+        with self.assertRaisesRegex(ValidationError, "changed"):
+            templates.compare_candidates(self.repo, rows)
+        self.db.execute("UPDATE units SET text=NULL WHERE id=?", (uid(2010,1),))
+        with self.assertRaises(ValidationError):
+            templates.compare_candidates(self.repo, rows)
+        with self.assertRaises(ValidationError):
+            templates.compare_candidates(self.repo,
+                [{k:v for k,v in rows[0].items() if k not in {"corpus_version","review_sha256"}}])
+
     def test_incomplete_reviews_mismatched_scopes_and_changed_originals_do_not_rank(self):
         rows = self.review(["change course","bank"])
         for edit in ({"position":"noun"}, {"sense":"another sense"}, {"sense":"unknown"},
