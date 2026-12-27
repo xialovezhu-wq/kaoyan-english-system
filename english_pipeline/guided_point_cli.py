@@ -158,9 +158,9 @@ def run(args):
         if result["attempt_id"]==s["attempt_id"]:
             answer={**result,"point":gp.state_view(s)}
             if args.present and repo==REPO_ROOT.resolve():
-                from scripts.english_writing import call_owner,deliver
+                from scripts.english_writing import deliver, enter_layout
                 try:
-                    answer["layout"]=call_owner("enter",{"entity_key":key})
+                    answer["layout"] = enter_layout(key)
                     answer["display"]=deliver(root,key,s,True)
                 except (ValueError,OSError,PipelineError) as exc:
                     answer["display"]={"status":"pending","detail":str(exc)}
