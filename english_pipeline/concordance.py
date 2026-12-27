@@ -182,12 +182,12 @@ def query(repo: Path, state: Path, phrase: str, *, current: tuple[str, str] | No
                         for key in ("reviewed_sense_id", "sense_label", "sense_evidence_refs"):
                             match.pop(key, None)
                     candidates.append(match)
-        if read_guard(state) != start or not watched_inputs(checked):
-            return {**empty, "status": "pending", "freshness": "unresolved", "reason": "source_changed_during_read"}
         rows = select_rows(candidates, current, limit)
         stale = sum(proof["freshness"] == "stale" for proof in screened.values())
         unresolved = sum(proof["freshness"] == "unresolved" for proof in screened.values())
         freshness = "current" if rows or not (stale or unresolved) else "stale" if stale else "unresolved"
+        if not watched_inputs(checked) or read_guard(state) != start:
+            return {**empty, "status": "pending", "freshness": "unresolved", "reason": "source_changed_during_read"}
         return {**empty, "status": "ready" if len(rows) >= 2 else "insufficient",
                 "freshness": freshness, "generation": manifest["generation"], "occurrences": rows,
                 "screened_unavailable": stale + unresolved, "screened_stale": stale,
