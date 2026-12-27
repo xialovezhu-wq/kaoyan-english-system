@@ -53,8 +53,16 @@ def _owner_layout(key, *, opening=False):
         record.get(field) not in (None, key)
         for record in (status, layout)
         for field in ("entity_key", "occupied_by", "owner_entity_key")
-    ) or not opening and layout.get("entity_key") != key:
+    ):
         raise ValidationError("writing_layout_owned_elsewhere")
+    # Only an explicit first entry may acquire an unoccupied layout. A display retry never does.
+    if opening and layout.get("status") == "inactive" and not layout.get("state") and not layout.get("entity_key"):
+        return layout
+    if layout.get("entity_key") != key:
+        raise ValidationError("writing_layout_owned_elsewhere")
+    if (layout.get("status") == "inactive" or "state" in layout and layout["state"] != "active"
+            or "targets" in layout and layout.get("state") != "active"):
+        raise ValidationError("writing_mode_inactive")
     return layout
 
 
@@ -63,10 +71,34 @@ def enter_layout(key, **options):
     return call_owner("enter", {**options, "entity_key": key})
 
 
-def _layout(key, paired):
+def _layout(key, paired, *, shown=None):
     layout = _owner_layout(key)
-    main = layout.get("target_display_id", layout.get("display_id"))
-    draft = layout.get("draft_display_id")
+    if "targets" in layout:
+        # The writing lease owns the portrait reference window. The -DRAFT route uses the
+        # ordinary reading display, recorded as the video target when the layout is bound.
+        bound = layout["targets"]
+        if not isinstance(bound, dict) or any(
+            field in layout and not layout[field] for field in ("page_id", "window_id", "native_id", "url")
+        ):
+            raise ValidationError("writing_target_display_unverified")
+        main, draft = bound.get("reference"), bound.get("video")
+        placements = layout.get("placements", {})
+        if not isinstance(placements, dict):
+            raise ValidationError("writing_target_display_unverified")
+        placement = placements.get("reference")
+        if placement is not None and (not isinstance(placement, dict)
+                or placement.get("status") != "verified" or placement.get("screen") != main):
+            raise ValidationError("writing_target_display_unverified")
+        if shown is not None and shown.get("status") == "presented":
+            # Only the main page belongs to this lease. The ordinary tab has its own window.
+            for field, receipt in (("page_id", "page_id"), ("window_id", "window_id"),
+                                   ("native_id", "native_id"), ("url", "canonical_url")):
+                if field in layout and (type(shown.get(receipt)) is not type(layout[field])
+                                        or shown[receipt] != layout[field]):
+                    raise ValidationError("writing_layout_changed")
+    else:
+        main = layout.get("target_display_id", layout.get("display_id"))
+        draft = layout.get("draft_display_id")
     targets = {key: main}
     if paired:
         targets[key + "-DRAFT"] = draft
@@ -92,7 +124,8 @@ def _page_receipt(ready, rec, expected, target):
     if not isinstance(shown, dict) or not isinstance(shown.get("errors", []), list):
         raise ValidationError("invalid_writing_receipt")
     # An error for a different page or version cannot authorize a retry.
-    binding = {**expected, "subject": "english", "requested_revision": expected["revision"]}
+    binding = {**expected, "subject": "english", "requested_revision": expected["revision"],
+               "browser_revision": expected["revision"]}
     if any(k in shown and (type(shown[k]) is not type(v) or shown[k] != v) for k, v in binding.items()):
         raise ValidationError("writing_page_unverified")
     if shown.get("errors"):
@@ -100,12 +133,14 @@ def _page_receipt(ready, rec, expected, target):
     checks = shown.get("checks")
     window = shown.get("window", shown)
     observed = shown.get("observed_revision", shown.get("revision"))
+    points = window.get("visible_points") if isinstance(window, dict) else None
     if (run.returncode or shown.get("status") != "presented" or shown.get("entity_key") != key
             or type(observed) is not int or observed != expected["revision"]
             or not isinstance(checks, dict)
             or any(checks.get(k) != "pass" and checks.get(k) is not True for k in ("rendered", "placed"))
             or any(checks.get(k) == "fail" for k in ("saved", "served"))
             or not isinstance(window, dict) or window.get("on_screen") is not True
+            or "visible_points" in window and (type(points) is not int or points < 3)
             or type(window.get("display_id")) is not type(target) or window["display_id"] != target):
         return {**shown, "status": "pending", "errors": ["writing_page_unverified"]}
     _bound_page(rec, expected)
@@ -144,8 +179,10 @@ def deliver(root, key, state, explicit):
 
         shown = show_pages()
         errors = set(shown.get("errors", []))
-        if errors and errors <= {"writing_mode_inactive", "tab_gone"}:
-            # Retry only an absent tab, never a failed placement or a different owner's window.
+        # The writing lease cannot restore an ordinary reading tab. A failed draft
+        # receipt must not reopen a main lesson that is still in place.
+        if (errors and errors <= {"writing_mode_inactive", "tab_gone"}
+                and not shown.get("draft_reference", {}).get("errors")):
             if _layout(key, paired) != targets or ws.current(root, key) != state:
                 raise ValidationError("writing_layout_changed")
             _bound_page(rec, saved)
@@ -153,7 +190,7 @@ def deliver(root, key, state, explicit):
             if _layout(key, paired) != targets:
                 raise ValidationError("writing_layout_changed")
             shown = show_pages()
-        if ws.current(root, key) != state or _layout(key, paired) != targets:
+        if ws.current(root, key) != state or _layout(key, paired, shown=shown) != targets:
             raise ValidationError("writing_layout_changed")
         if shown["status"] == "pending":
             shown["saved_revision"] = state["revision"]

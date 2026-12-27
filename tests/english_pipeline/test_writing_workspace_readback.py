@@ -38,6 +38,19 @@ class LessonFixture(TestCase):
     def enter(self, request):
         return ws.enter(self.repo, self.root, self.key, request)
 
+    def revision(self, rec, route):
+        handler = SimpleNamespace(path=route, headers={"Host": "127.0.0.1:1"},
+                                  server=SimpleNamespace(server_port=1, root=cli.RUNTIME, repo=self.repo))
+        def respond(status, data):
+            self.assertEqual(status, 200)
+            return data
+        handler.respond = respond
+        return article_service.Reader.read_route(handler)
+
+    @staticmethod
+    def reply(payload, code=0):
+        return SimpleNamespace(returncode=code, stdout=json.dumps(payload))
+
 
 class LessonTests(LessonFixture):
     def test_incomplete_open_waits_without_replacing_or_reviving_a_lesson(self):
@@ -111,19 +124,6 @@ class DisplayTests(LessonFixture):
         self.owner = self.enterContext(patch.object(cli, "call_owner", return_value=self.layout))
         self.host = self.enterContext(patch.object(cli.subprocess, "run"))
         self.read = self.enterContext(patch.object(cli, "read_http", side_effect=self.revision))
-
-    def revision(self, rec, route):
-        handler = SimpleNamespace(path=route, headers={"Host": "127.0.0.1:1"},
-                                  server=SimpleNamespace(server_port=1, root=cli.RUNTIME, repo=self.repo))
-        def respond(status, data):
-            self.assertEqual(status, 200)
-            return data
-        handler.respond = respond
-        return article_service.Reader.read_route(handler)
-
-    @staticmethod
-    def reply(payload, code=0):
-        return SimpleNamespace(returncode=code, stdout=json.dumps(payload))
 
     def show(self):
         return cli.deliver(self.root, self.key, self.state, True)
@@ -262,6 +262,116 @@ class DisplayTests(LessonFixture):
                          [key + "-DRAFT", key])
         self.assertEqual(self.owner_actions().count("enter"), 1)
         self.assertEqual(ws.current(self.root, key)["micro"]["drafts"], [])
+
+
+class InstalledOwnerContractTests(LessonFixture):
+    """Synthetic study-display/v1 lease and flat HTML receipts, without a viewer or network."""
+
+    def setUp(self):
+        super().setUp()
+        self.state = self.enter(self.request)
+        self.url = "http://127.0.0.1:1/english/a/" + self.key
+        self.active = dict(state="active", entity_key=self.key, url=self.url, pid=17,
+                           page_id=41, window_id=42, native_id=43,
+                           targets=dict(reference="portrait", video="reading", chat="internal"),
+                           placements={"reference": dict(status="verified", screen="portrait", native_id=43)})
+        self.layout = self.active
+        self.calls = []
+        self.overrides = {}
+        self.enterContext(patch.object(cli, "display_home", return_value=self.root))
+        self.enterContext(patch.object(cli, "ensure", return_value={}))
+        self.enterContext(patch.object(cli, "register"))
+        self.enterContext(patch.object(cli, "manifest", return_value={"writing_argv": ["layout-fixture"],
+                                                                    "html_argv": ["html-fixture"]}))
+        self.enterContext(patch.object(cli, "read_http", side_effect=self.revision))
+        self.enterContext(patch.object(cli.subprocess, "run", side_effect=self.host))
+
+    def host(self, argv, **options):
+        request = json.loads(options["input"])
+        if argv[0] == "layout-fixture":
+            self.assertEqual(request["entity_key"], self.key)
+            self.calls.append(argv[1])
+            if argv[1] == "enter":
+                self.layout = self.active
+            return self.reply(self.layout)
+        self.assertEqual(argv, ["html-fixture"])
+        self.assertEqual(request["subject"], "english")
+        key = request["entity_key"]
+        self.assertIn(key, (self.key, self.key + "-DRAFT"))
+        self.calls.append(key)
+        draft = key.endswith("-DRAFT")
+        revision = self.state["revision"]
+        # browser_checks emits proof at the top level and omits its internal active/rendered flags.
+        receipt = dict(protocol="study-display/v1", status="presented", subject="english",
+                       entity_key=key, operation_id="html-synthetic", errors=[],
+                       canonical_url=self.url + ("-DRAFT" if draft else ""),
+                       requested_revision=revision, observed_revision=revision, browser_revision=revision,
+                       checks=dict(saved="pass", served="pass", rendered="pass", placed="pass"),
+                       display_id="reading" if draft else "portrait", on_screen=True, visible_points=4,
+                       page_id=71 if draft else 41, window_id=72 if draft else 42, native_id=73 if draft else 43)
+        receipt.update(self.overrides.get(key, {}))
+        return self.reply(receipt, int(bool(receipt["errors"])))
+
+    def show(self):
+        return cli.deliver(self.root, self.key, self.state, True)
+
+    def pair(self):
+        self.state = ws.commit(ws.folder(self.root, self.key), dict(
+            self.state, revision=2, micro={"drafts": [], "task": {"mode": "training"}}))
+
+    def test_active_lease_routes_lesson_to_reference_and_draft_to_reading(self):
+        self.assertEqual(self.show()["status"], "presented")
+        self.assertEqual(self.calls, ["status", self.key, "status"])
+        self.pair()
+        self.calls.clear()
+        report = self.show()
+        self.assertEqual(report["status"], "presented")
+        self.assertEqual(report["display_id"], "portrait")
+        self.assertEqual(report["draft_reference"]["display_id"], "reading")
+        self.assertEqual(report["draft_reference"]["content_hash"], report["content_hash"])
+        self.assertEqual(self.calls, ["status", self.key + "-DRAFT", "status", self.key, "status"])
+
+    def test_missing_or_inactive_ownership_cannot_present_or_retry(self):
+        for lease in ({"status": "inactive"}, {}, dict(self.active, entity_key=None),
+                      dict(self.active, entity_key="other"), dict(self.active, state="exiting"),
+                      dict(self.active, page_id=None), dict(self.active, window_id=None),
+                      dict(self.active, targets={"video": "reading"}), dict(self.active, placements=["wrong"]),
+                      dict(self.active, placements={"reference": {"status": "manual"}})):
+            with self.subTest(lease=lease):
+                self.calls.clear()
+                self.layout = lease
+                self.assertEqual(self.show()["status"], "pending")
+                self.assertEqual(self.calls, ["status"])
+        self.layout = {"status": "inactive"}
+        self.calls.clear()
+        self.assertEqual(cli.enter_layout(self.key)["entity_key"], self.key)
+        self.assertEqual(self.calls, ["status", "enter"])
+
+    def test_wrong_browser_or_placement_proof_stays_pending_without_reopening(self):
+        for change in (dict(display_id="reading"), dict(browser_revision=999), dict(visible_points=2),
+                       dict(on_screen=False), dict(window_id=1), dict(page_id=2), dict(native_id=3),
+                       dict(canonical_url=self.url + "-DRAFT")):
+            with self.subTest(change=change):
+                self.calls.clear()
+                self.overrides[self.key] = change
+                self.assertEqual(self.show()["status"], "pending")
+                self.assertNotIn("enter", self.calls)
+                self.assertEqual(self.current(), self.state)
+
+    def test_unconfirmed_draft_does_not_reopen_the_lease(self):
+        self.pair()
+        for change in (dict(display_id="portrait"), dict(status="unavailable", errors=["tab_gone"])):
+            with self.subTest(change=change):
+                self.calls.clear()
+                self.overrides[self.key + "-DRAFT"] = change
+                self.assertEqual(self.show()["status"], "pending")
+                self.assertNotIn("enter", self.calls)
+                self.assertEqual(self.calls.count(self.key), 1)
+                self.assertEqual(self.current(), self.state)
+        self.layout = dict(self.active, targets={"reference":"portrait", "video":None, "chat":"internal"})
+        self.calls.clear()
+        self.assertEqual(self.show()["status"], "pending")
+        self.assertEqual(self.calls, ["status"])
 
 
 class DirectionTests(LessonFixture):
