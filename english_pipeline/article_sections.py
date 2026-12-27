@@ -16,7 +16,7 @@ from .question_scope import (
 from .expression_comparison import _excerpt, render_comparison
 from .personal_summary import _validate_followup_text
 from .reading_preparation import DEFAULT_OUTPUT, query_review
-from .util import object_sha256
+from .util import learner_message_spans, object_sha256
 
 USER_ROLES = {"first_attempt", "transcript_note", "revision", "acknowledgment", "direct_request",
               "question_attempt", "question_request"}
@@ -175,12 +175,39 @@ def question_language_request(ctx, change, original, min_line, tab, active_unit,
     return request
 
 
+_TEXT_ONLY = re.compile(
+    r"(?:^|[,.;!?，。；！？\n])\s*(?:"
+    r"(?:请)?(?:只|仅)(?:要|用|需|给我|给)?(?:纯)?文字|纯文字(?:就行|就好|即可|就可以)"
+    r"|(?:不(?:要|用|必|需要)?|别)(?:制|画|出|生成|给我)?(?:句)?图"
+    r"|(?:please\s+)?(?:plain text only|text[- ]only|no (?:diagram|figure)s?)"
+    r"|(?:(?:please|now|can you|could you|would you)\s+){0,3}(?:translate|explain)\s+"
+    r"(?:(?:it|this|that|(?:(?:the|this|that)\s+)?(?:(?:whole|entire|full)\s+)?sentence)\s+)?"
+    r"(?:in (?:plain )?text only|without (?:a )?(?:diagram|figure)s?))"
+    r"(?=\s*(?:[,.;!?，。；！？\n]|$))", re.I)
+
+
+def text_only_lesson(ctx, unit, changes):
+    """Only an explicit instruction accompanied by actual prose waives this diagram."""
+    local = [c for c in changes if c["unit"] == unit]
+    if not any(c["role"] in {"translation", "explanation"} for c in local):
+        return False
+    user = ctx.current_user()
+    body = "\n".join(learner_message_spans({**user, "content": question_language_text(user)}))
+    body = re.sub(r'\x60{3}.*?\x60{3}|“[^”]*”|"[^"]*"|‘[^’]*’', " ", body, flags=re.S)
+    if not _TEXT_ONLY.search(body):
+        return False
+    if any(c["role"] in {"figure", "refresh_figure"} or c.get("diagram") for c in local):
+        raise ValidationError("text_only_lesson_cannot_publish_figure")
+    return True
+
+
 def validate_patch(ctx, state, article, changes, changed):
     """Check one quoted request against all its panels before committing the revision."""
     submitted = {}
     for change in changes:
         unit = change["unit"]
-        if change["role"] == "direct_request" and changed[unit].get("extent") == "sentence":
+        if (change["role"] == "direct_request" and changed[unit].get("extent") == "sentence"
+                and not text_only_lesson(ctx, unit, changes)):
             # A full explanation is published with its current bilingual
             # diagram in the same revision, including an authorized paste.
             _validate_sentence_lesson(ctx, unit, article["sections"][unit]["text"], changes, changed[unit])
@@ -249,8 +276,8 @@ def visible_block(section, block, *, root=None):
         return block.get("tab") in {"STEM", "A", "B", "C", "D"}
     if block["role"] == "question_language":
         local = section.get("local_tabs", {}).get(block["tab"])
-        if local:
-            return block.get("request") == local and block.get("point_request") == local
+        if local or block.get("point_request"):
+            return bool(local and block.get("request") == local and block.get("point_request") == local)
     if section.get("stage") == "direct_explanation" and section.get("extent") == "point":
         witness = (section.get("direct_request") or {}).get("message_id")
         if not witness:
@@ -405,6 +432,8 @@ def _safe_legacy_point(section, block, root):
 def add_figure(ctx, state, section, change, block, *, src, config, reading):
     from .article_figures import compile_figure
     unit = change["unit"] + ("-" + block["tab"] if "tab" in block else "")
+    if "confirmed_mistakes" in change:
+        config = {**config, "confirmed_mistakes": change["confirmed_mistakes"]}
     if "reading_evidence" in change:
         reading = evidence(ctx, {"evidence": change["reading_evidence"]}, src["text"],
                            min_line=max(state["start_line"], section.get("since_line", 0)))
