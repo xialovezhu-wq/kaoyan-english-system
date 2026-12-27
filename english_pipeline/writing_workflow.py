@@ -18,9 +18,10 @@ from .writing_sources import read_source, digest_message, valid
 from .writing_coach import HOME, DAYS, context
 from .writing_personal import SKILLS
 
-def active_context(repo,state,*,phase="before_attempt",keys=(),shared=(),source=None,unit=None,sentence_practice=True,episode_id=None):
+def active_context(repo,state,*,phase="before_attempt",keys=(),shared=(),source=None,unit=None,sentence_practice=True,
+                   episode_id=None,reading_micro=False):
     return context(repo,state,phase=phase,keys=keys,shared=shared,source=source,unit=unit,
-                   sentence_practice=sentence_practice,episode_id=episode_id)
+                   sentence_practice=sentence_practice,episode_id=episode_id,reading_micro=reading_micro)
 
 def classroom_sources(repo,tr):
     """Recover frozen course material at intake without creating records during teaching."""
@@ -157,6 +158,53 @@ def verify_reviewed_pages(repo,state,ids):
         valid(visible(),"正式反馈已提交，日期页的反馈与实际改稿对照尚待完成")
     return len(expected),len(habit_ids)
 
+def verify_reviewed_events(state, ids, rows, withdrawn):
+    """Check completed writing observations from the review and writer back to the ledger."""
+    from .writing_author import reviewed
+    from .writing_personal import VERSION
+    by_id = {row["event_id"]:row for row in rows}
+    days = {f"{pid[7:11]}-{pid[11:13]}-{pid[13:15]}" for pid in ids}
+    for day in days:
+        for path in (state / "receipts/nightly" / day).glob("*.json"):
+            receipt = load_json(path)
+            if receipt.get("mode") != "apply":
+                continue
+            completed = {pid for pid, disposition in receipt.get("package_dispositions", {}).items()
+                         if pid in ids and disposition == "completed"}
+            if not completed:
+                continue
+            authors = reviewed(state, receipt)
+            expected = {(pid, msg["message_id"]):msg["original_sha256"] for pid in completed
+                        for msg in authors.get(pid, {}).get("review", {}).get("messages", [])
+                        if msg["disposition"] == "observed"}
+            matched = set()
+            for action in receipt.get("action_results", []):
+                if action.get("writing_contract") != VERSION or action.get("result") not in {"applied","skipped"}:
+                    continue
+                touched = {ref["package_id"] for ref in action["evidence_refs"]} & completed
+                if not touched:
+                    continue
+                binding = action["writing_binding"]
+                valid({"message_id", "attempt_id", "point_key", "stage"} <= binding.keys(),
+                      "Incomplete writing observation binding")
+                eid = action["assigned_id"]
+                if eid not in withdrawn:
+                    row = by_id.get(eid)
+                    valid(row and row["record_sha256"] == action["learning_event_sha256"]
+                          and touched <= {ref["package_id"] for ref in row["evidence_refs"]},
+                          "Missing or changed writing observation")
+                    memory = row["event"]["writing_memory"]
+                    valid(all(memory.get(k) == v for k,v in binding.items()),
+                          "Writing observation belongs to a different draft or lesson")
+                for pid in touched:
+                    key = pid, binding["message_id"]
+                    if key in expected:
+                        valid(eid in withdrawn or memory["original_sha256"] == expected[key],
+                              "Writing observation and reviewed draft versions differ")
+                        matched.add(key)
+            valid(expected.keys() <= matched, "Reviewed draft has no corresponding writer observation")
+
+
 def fresh_reader(repo,state,ids):
     """Independent interpreter, same lesson entry. No prior chat context or test-only memory."""
     from .learning_state import load_learning_events,learning_events_path
@@ -164,6 +212,7 @@ def fresh_reader(repo,state,ids):
           any(ref["package_id"] in ids for ref in r["evidence_refs"])]
     from .memory_store import read_lifecycle
     withdrawn = set(read_lifecycle(state).get("invalidated_episode_ids", []))
+    verify_reviewed_events(state, ids, rows, withdrawn)
     withheld = [r["event_id"] for r in rows if r["event_id"] in withdrawn]
     rows = [r for r in rows if r["event_id"] not in withdrawn]
     keys=sorted({r["event"]["writing_memory"]["point_key"] for r in rows})
@@ -312,6 +361,7 @@ def parser():
     p.add_argument("--repo",type=Path,default=REPO_ROOT);p.add_argument("--state",type=Path)
     commands=p.add_subparsers(dest="op",required=True)
     c=commands.add_parser("context");c.add_argument("--key",action="append",default=[]);c.add_argument("--shared",action="append",default=[])
+    c.add_argument("--reading-micro",action="store_true",help="Look up at most three selected points for post-reading writing")
     c.add_argument("--source");c.add_argument("--unit");c.add_argument("--episode",help="在本作品内读回指定的一条正式观察")
     c.add_argument("--phase",choices=["before_attempt","after_attempt","open_assessment"],default="before_attempt")
     targets=commands.add_parser("reading-targets",help="Read formally reviewed reading language for sentence practice")
@@ -354,7 +404,8 @@ def run(args):
     if args.op=="autosave" and args.enabled=="on":
         return {"status":"after_class_import","formal_write_count":0}
     if args.op=="context":return active_context(repo,state,phase=args.phase,keys=args.key,shared=args.shared,
-                                               source=args.source,unit=args.unit,episode_id=args.episode)
+                                               source=args.source,unit=args.unit,episode_id=args.episode,
+                                               reading_micro=args.reading_micro)
     if args.op=="reading-targets":
         from .reading_to_writing import reading_targets
         return reading_targets(repo,state,day=args.day,source=args.source,kind=args.kind,include_article_counts=True)

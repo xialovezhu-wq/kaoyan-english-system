@@ -9,12 +9,32 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
+from english_pipeline import events
+from english_pipeline.util import atomic_write_json
 from scripts import select_bbdc_foundation as selector
 
 
 PATTERN = "WRITING-APPROVED-PATTERN-012"
 EXAMPLE = "It has become increasingly clear that culture helps neighbors understand one another."
 PROPOSAL = dict(example=EXAMPLE, writing_pattern_ref=PATTERN, writing_vocab_ref="V1", syllabus_ref="S1")
+
+
+def capture(root, signal, *, item="culture", origin="live_user"):
+    """A synthetic event in the native wire format. No actual learning data."""
+    state = root / "intake"
+    event = events._build_event(dict(
+        idempotency_key="test-" + signal, occurred_at="2031-01-01T09:00:00+08:00",
+        event_type="sentence_captured",
+        article=dict(article_id="SOURCE", source_id="SOURCE", source_hash="a" * 64, source_article="fixture"),
+        source=dict(sentence_id="S01", source_kind="article", source_sentence=f"We learned about local {item}."),
+        learning=dict(first_translation=None, user_evidence_verbatim="This word was hard.",
+                      evidence_origin=origin, user_evidence=[signal], evidence_states=["unknown_observed"],
+                      first_breakpoint=item),
+        candidates=[dict(item=item, candidate_type="单词", meaning="shared practices", decision="bbdc_candidate")]))
+    receipt = events._capture_receipt(state, event, "created")
+    atomic_write_json(Path(receipt["event_path"]), event)
+    atomic_write_json(events._capture_receipt_path(state, event), receipt)
+    return event
 
 
 class ExampleEvidence(unittest.TestCase):
@@ -127,8 +147,11 @@ class ExampleEvidence(unittest.TestCase):
         missing = self.cli(user_wording="", user_evidence="candidate", error=True)
         self.assertEqual(missing["status"], "needs_user_evidence")
         for signal in ("unknown", "mistranslated", "missed"):
-            evidence, = self.cli(user_wording="", user_evidence=signal)["user_evidence"]
+            event = capture(self.root, signal)
+            evidence, = self.cli(user_wording="", user_evidence=signal,
+                                 user_evidence_ref=event["event_id"])["user_evidence"]
             self.assertEqual((evidence["evidence_kind"], evidence["wording"]), (signal, ""))
+            self.assertEqual(evidence["event_id"], event["event_id"])
         self.graph["status"] = "stale_or_invalid"
         self.assertEqual(self.cli(error=True)["status"], "needs_reference_graph")
         self.graph["status"] = "loaded"

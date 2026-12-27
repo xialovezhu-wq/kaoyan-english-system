@@ -10,7 +10,7 @@ from .article_completion import article_pointer, article_pointers, completion_ma
 from .backlog import (_local_package_record, _open_transactions_by_package,
                       _trusted_consumed_pointer)
 from .constants import MASTERED_HEADER, MASTER_HEADER
-from .errors import IdempotencyConflict, ValidationError
+from .errors import IdempotencyConflict, SourceHashMismatch, ValidationError
 from .formal import read_csv
 from .learning_state import formal_versions
 from .packages import complete_article_packages, validate_conversation_package
@@ -19,7 +19,7 @@ from .review_status import (effective_mastered_ids, effective_mastered_norms,
 from .sources import (package_article_binding as _source_binding, package_article_ids,
                       package_belongs_to_article, validate_binding)
 from .util import (canonical_bytes, atomic_write_json, file_sha256, learner_message_spans,
-                   load_json, object_sha256)
+                   load_json, object_sha256, text_sha256)
 from .vocab_choices import Observation, Reference, Submission, rank
 
 
@@ -33,8 +33,12 @@ TASK_ENTRY = {
 }
 
 
-def _closed_source(repo: Path, state: Path, source_id: str, archive_contract: VolumeContract | None):
+def _closed_source(repo: Path, state: Path, source_id: str, archive_contract: VolumeContract | None,
+                   *, expected_source_hash: str | None = None):
     binding = _source_binding(repo, source_id)
+    # An article change can also invalidate display-asset closure. Report the source drift first.
+    if expected_source_hash is not None and binding["source_hash"] != expected_source_hash:
+        raise SourceHashMismatch("English source changed after the vocabulary handoff")
     names = package_article_ids(binding)
     rows: list[dict[str, Any]] = []
     roots: dict[str, Path] = {}
@@ -235,10 +239,87 @@ def _frozen_documents(state: Path, receipt: dict, binding: dict, rows: list[dict
     return result
 
 
+def _episode_versions(state: Path, docs: dict) -> dict:
+    """A recapture of the same learner message can replace its earlier copy. Another attempt cannot."""
+    from .formal_review_evidence import frozen_messages
+    from .memory_store import read_lifecycle
+    from .personal_summary import observation_time
+    from .sentence_evidence import withdrawn_packages
+
+    lifecycle = read_lifecycle(state)
+    if lifecycle.get("global_pending"):
+        raise ValidationError("learner evidence is pending review")
+    withdrawn = withdrawn_packages(lifecycle)
+    versions, latest = {}, {}
+    for pid, doc in docs.items():
+        if pid in withdrawn:
+            continue
+        manifest = load_json(Path(doc["path"]) / "manifest.json")
+        source = manifest["source_identity"]
+        unit = source.get("sentence_id") or source.get("unit_id")
+        if (not isinstance(unit, str) or source.get("question_id") or source.get("answer_exposure") != "answer_free"
+                or source.get("source_kind") in ("question", "option", "explanation")):
+            continue
+        thread = manifest.get("thread_ref_sha256")
+        captured = observation_time(manifest.get("created_at"))
+        for index, message in enumerate(frozen_messages(doc)):
+            if message.get("role") != "user":
+                continue
+            # Without an exact origin, neither the same sentence nor a matching quote identifies a turn.
+            origin = (pid, index)
+            mid = message.get("message_id")
+            line = (message.get("metadata") or {}).get("rollout_line")
+            if thread and isinstance(mid, str) and mid.strip():
+                origin = (thread, unit, "id", mid)
+            elif thread and type(line) is int and line > 0:
+                origin = (thread, unit, "line", line)
+            versions[pid, index] = (origin, captured)
+            latest[origin] = max(latest.get(origin, captured), captured)
+    return {key: (origin, stamp, latest[origin]) for key, (origin, stamp) in versions.items()}
+
+
+def _current_message(versions: dict, obs: Observation) -> tuple[str, int]:
+    key = (obs.package_id, obs.message)
+    if key not in versions or versions[key][1] != versions[key][2]:
+        raise ValidationError("cite the current frozen learner message for this episode")
+    return key
+
+
+def _separate_provenance(result: dict, provenance: dict) -> None:
+    """Keep generated text and free-form reviewer fields separate from private evidence."""
+    private = set()
+    for audit in provenance.values():
+        if "example" in audit:
+            proof = audit["example"]
+            private.update((proof["target_sha256"], proof["example_sha256"], proof["selector_evidence_sha256"],
+                            proof["evidence_ref"]["resolved_node_sha256"]))
+    # Match actual identifiers, including fields in the selector receipt.
+    encoded = [canonical_bytes(value)[1:-1] for value in private]
+
+    def exposed(data):
+        visible = canonical_bytes(data)
+        return any(value in visible for value in encoded)
+
+    for item in result["items"]:
+        for row in item["occurrences"]:
+            if "generated_example" in row and exposed(row["generated_example"]):
+                name = row["id"]
+                del row["generated_example"], provenance[name]["example"]
+                if not provenance[name]:
+                    del provenance[name]
+                result["example_checks"][name] = {"status": "reference_gap", "errors": ["private_example_metadata"]}
+    if exposed(result["items"]):
+        raise ValidationError("keep internal provenance separate from learner-facing vocabulary")
+    if provenance:
+        result["internal_provenance"] = provenance
+
+
 def rank_handoff(repo: Path, state: Path, handoff_path: Path, submission: Submission,
                  *, archive_contract: VolumeContract | None = None) -> dict:
     """Recheck a reviewer-supplied selection against the current source and closed packages."""
-    from .formal_review_evidence import frozen_messages
+    from .archive import _protected_message_content, _protected_message_sequences
+    from .formal_review_evidence import frozen_messages, message_ref
+    from .memory_query import _state_identity
     from .reading_preparation import _article_record
 
     saved = load_json(handoff_path)
@@ -247,11 +328,13 @@ def rank_handoff(repo: Path, state: Path, handoff_path: Path, submission: Submis
             or submission["handoff_id"] != key or key != _handoff_id(saved)
             or saved.get("schema_version") not in (SCHEMA, LEGACY_SCHEMA)
             or not isinstance(saved.get("source_id"), str)
+            or not isinstance(saved.get("source_hash"), str)
             or not isinstance(saved.get("formal_context"), dict)
             or not isinstance(saved.get("article_completion_receipt"), dict)):
         raise ValidationError("invalid vocabulary handoff or submission")
     repo, state = repo.resolve(strict=True), state.resolve(strict=True)
-    binding, rows, roots = _closed_source(repo, state, saved["source_id"], archive_contract)
+    binding, rows, roots = _closed_source(repo, state, saved["source_id"], archive_contract,
+                                         expected_source_hash=saved["source_hash"])
     current = _formal_context(repo)
     expected = _handoff_core(binding, rows, saved["article_completion_receipt"], current)
     if saved["schema_version"] == LEGACY_SCHEMA:
@@ -268,7 +351,7 @@ def rank_handoff(repo: Path, state: Path, handoff_path: Path, submission: Submis
     refs = submission["observations"]
     if not isinstance(refs, dict) or not refs:
         raise ValidationError("missing vocabulary observations")
-    evidence, observations = {}, {}
+    evidence, observations, provenance = {}, {}, {}
     for name, ref in refs.items():
         if (not isinstance(name, str) or not name.strip() or not isinstance(ref, dict)
                 or ref.keys() != Reference.__annotations__.keys()
@@ -277,8 +360,11 @@ def rank_handoff(repo: Path, state: Path, handoff_path: Path, submission: Submis
             raise ValidationError("invalid vocabulary evidence reference")
         pid, index = ref["package_id"], ref["message"]
         if pid not in evidence:
-            evidence[pid] = load_json(roots[pid] / "source.json")["identity"], frozen_messages(docs[pid])
-        source, messages = evidence[pid]
+            messages = frozen_messages(docs[pid])
+            attachments = load_json(roots[pid] / "manifest.json").get("attachments", [])
+            evidence[pid] = (load_json(roots[pid] / "source.json")["identity"], messages,
+                             _protected_message_sequences(messages, attachments))
+        source, messages, protected = evidence[pid]
         unit = source.get("sentence_id") or source.get("unit_id")
         sentence = sentences.get(unit) if isinstance(unit, str) else None
         if (not sentence or source.get("source_sentence") != sentence or source.get("question_id")
@@ -286,10 +372,43 @@ def rank_handoff(repo: Path, state: Path, handoff_path: Path, submission: Submis
                 or source.get("source_kind") in ("question", "option", "explanation")
                 or source.get("answer_exposure") != "answer_free" or not package_belongs_to_article(source, binding)
                 or type(index) is not int or not 0 <= index < len(messages)
+                or messages[index]["sequence"] in protected or _protected_message_content(messages[index])
+                or (messages[index].get("metadata") or {}).get("example_only") is True
+                or (messages[index].get("metadata") or {}).get("learning_evidence") is False
                 or not any(ref["quote"] in text for text in learner_message_spans(messages[index], sentence))):
             raise ValidationError("vocabulary evidence must match the learner and article sentence")
-        observations[name] = Observation(**ref, unit=unit, sentence=sentence, package_sha256=docs[pid]["package_sha256"])
+        obs = Observation(item=ref["item"], package_id=pid, message=index, quote=ref["quote"],
+                          unit=unit, sentence=sentence, package_sha256=docs[pid]["package_sha256"])
+        observations[name] = obs
     result = rank(observations, submission["choices"], current)
+    examples = {name: choice for name, choice in submission["choices"].items() if "example" in choice}
+    if examples:
+        from .candidates import check_handoff_example
+
+        initial = _state_identity(state)
+        versions = _episode_versions(state, docs)
+        rows_by_id = {row["id"]: row for item in result["items"] for row in item["occurrences"]}
+        checks = {}
+        for name, choice in examples.items():
+            obs = observations[name]
+            pid, index = _current_message(versions, obs)
+            checked = check_handoff_example(repo, state, docs[pid], obs, choice, source_article=binding["source_article"])
+            checks[name] = {field: checked[field] for field in ("status", "errors", "degradation_path") if field in checked}
+            if checked["status"] != "passed":
+                continue
+            card, proof = checked["card"], checked["provenance"]
+            if (checked["errors"] or card["example"] != choice["example"]["example"]
+                    or proof["example_sha256"] != text_sha256(card["example"])
+                    or proof["evidence_ref"] != message_ref(docs[pid], index, evidence[pid][1][index])["binding"]):
+                checks[name] = {"status": "reference_gap", "errors": ["unbound_example_evidence"]}
+                continue
+            rows_by_id[name]["generated_example"] = card
+            provenance.setdefault(name, {})["example"] = proof
+        result["example_checks"] = checks
+        if _state_identity(state) != initial:
+            raise ValidationError("learner evidence changed during example validation")
+    if provenance:
+        _separate_provenance(result, provenance)
     validate_binding(repo, binding)
     if formal_versions(repo) != current["formal_source_hashes"]:
         raise ValidationError("formal sources changed during vocabulary validation")

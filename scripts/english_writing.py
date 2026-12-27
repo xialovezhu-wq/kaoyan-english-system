@@ -30,7 +30,7 @@ from english_pipeline.article_workspace import RUNTIME, metadata
 from english_pipeline.errors import PipelineError, ValidationError
 from english_pipeline.util import load_json, object_sha256, atomic_write_json, exclusive_lock
 from english_pipeline.writing_contract import source_id
-from english_pipeline.writing_materials import locate, EDITION
+from english_pipeline.writing_materials import verified_page, EDITION
 
 def call_owner(action, payload):
     ready = manifest(display_home()) or {}
@@ -252,7 +252,7 @@ def run(args):
     if args.action == "links":
         return ws.links(REPO,asset_id=args.asset_id,source=args.source_id,unit=args.unit)
     if args.action == "page":
-        return locate(REPO,args.edition,args.source,args.page)
+        return verified_page(REPO,args.edition,args.source,args.page)
     thread = os.getenv("CODEX_THREAD_ID")
     if not thread:raise ValidationError("missing actual Codex session")
     key = ("SYN-" if args.synthetic else "")+"WRITING-"+object_sha256(thread)[:24]

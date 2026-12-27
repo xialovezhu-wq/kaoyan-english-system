@@ -34,25 +34,23 @@ def prepare_sentence(args, repo, root):
     session = live_session(None)
     ctx = Conversation(session)
     ctx.session = session
-    result = sentence_round(repo, root, ctx, args.entity, args.unit)
+    reuse = getattr(args, "reuse_context", False)
+    if reuse and args.context is None:
+        raise ValidationError("--reuse-context requires an existing --context file")
     if args.context is None and not (args.key or args.diagram_vocab):
-        return result
+        return sentence_round(repo, root, ctx, args.entity, args.unit)
     from english_pipeline.diagram_context import parse_vocabulary_terms, prepare_diagram_context
     from english_pipeline.memory_cli import _brief_diagram_result
 
-    citation = result["binding"]
-    if citation["source_id"].startswith("TEMP-"):
-        raise ValidationError("diagram context requires an indexed article")
-    prepared = prepare_diagram_context(
-        repo, repo / "intake", args.context, source_id=citation["source_id"], unit_id=args.unit,
-        text=result["text"], keys=args.key, vocabulary=parse_vocabulary_terms(args.diagram_vocab),
-        source_hash=citation["source_hash"], record_sha256=citation["record_sha256"],
-    )
-    if args.context:
-        prepared = _brief_diagram_result(prepared)
-    result.update({name: prepared[name] for name in ("memory", "vocabulary", "context_path", "sense_fields")
-                   if name in prepared})
-    return result
+    def prepare(citation, receipt):
+        prepared = prepare_diagram_context(
+            repo, repo / "intake", args.context, source_id=citation["source_id"], unit_id=args.unit,
+            keys=args.key, vocabulary=parse_vocabulary_terms(args.diagram_vocab),
+            source_hash=citation["source_hash"], record_sha256=citation["record_sha256"],
+            article_receipt=receipt, reuse=reuse, article_root=root,
+        )
+        return _brief_diagram_result(prepared) if args.context else prepared
+    return sentence_round(repo, root, ctx, args.entity, args.unit, prepare=prepare)
 
 
 def run(args):
@@ -160,6 +158,8 @@ def main():
     prepare.add_argument("--key", action="append", default=[], help="An exact personal-summary key")
     prepare.add_argument("--diagram-vocab", action="append", default=[], metavar="ITEM|SOURCE_FORM[|MODE]")
     prepare.add_argument("--context", type=Path, help="Optional absolute .context.json for figure reuse")
+    prepare.add_argument("--reuse-context", action="store_true",
+                         help="Reuse this revision's verified --context, fetching only missing or changed requested keys and vocabulary.")
     for action in ("serve","service","link","witness","enable","disable","stop","source","status","apply","demo","present"):
         command = sub.add_parser(action)
         if action in ("source","status","link"):
