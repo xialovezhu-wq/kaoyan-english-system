@@ -137,7 +137,9 @@ def compile_figure(ctx, binding, uid, src, change, *, reading=None, reading_poin
                 config, context = prepare_focus(ctx.repo, ctx.repo / "intake", config)
             elif change.get("context"):
                 from .diagram_context import load_diagram_context
-                context = load_diagram_context(ctx.repo, ctx.repo / "intake", Path(change["context"]))
+                context = load_diagram_context(ctx.repo, ctx.repo / "intake", Path(change["context"]),
+                                               article_receipt=getattr(ctx, "article_receipt", None),
+                                               article_root=ctx.root)
                 if context["scope"]["source_id"] != binding["source_id"] or context["scope"]["unit_id"] != uid:
                     raise ValidationError("diagram_context_mismatch")
             if config.get("sentence") != original or contains_answer_signal(config):
