@@ -8,6 +8,7 @@ import re
 import sqlite3
 
 from .errors import PipelineError, ValidationError
+from .answer_safety import contains_answer_signal
 from .util import LOCAL_ZONE, load_json
 from .writing_materials import COURSE
 from . import writing_theme_vocab as vocabulary
@@ -82,7 +83,7 @@ def validate_uses(repo, event, authored, checked_image=False):
     if not isinstance(uses, list) or not uses or w["stage"] not in {"first_draft","revision","transfer"}:
         raise ValidationError("讲义和预测练写只从本人的实际作答取证")
     catalog = items_by_id(vocabulary.apply_book(load_json(repo / BOOK), vocabulary.load_review(repo)))
-    forecasts = {p["id"] for p in load_json(repo / FORECASTS)["predictions"]}
+    forecasts = {p["id"] for p in load_json(repo / FORECASTS)["predictions"]} if (repo / FORECASTS).is_file() else set()
     forecast = writing_forecast.load(repo)
     if forecast:
         catalog.update(writing_forecast.vocabulary(forecast))
@@ -107,8 +108,10 @@ def validate_uses(repo, event, authored, checked_image=False):
             written = tokens(quote)
             if written in forms:
                 raise ValidationError("只写出目标词块时请记 fragment，并保留原题串句")
-            windows = [(form, written[i:i + len(form)]) for form in forms
+            windows = [(form, written[i:i + len(form)]) for form in forms if form
                        for i in range(len(written) - len(form) + 1)]
+            if not windows:
+                raise ValidationError("这句中尚未找到指定讲义词或搭配的实际使用：" + ident)
             if not any(form == window for form, window in windows):
                 with table(repo) as db:
                     if not any(all(same_form(db, a, b) for a, b in zip(form, window)) for form, window in windows):
@@ -202,20 +205,73 @@ def progress(identifiers, rows, day):
     return result
 
 
+def image_by_number(images, number):
+    """Modern image IDs are independent of order. Only an entirely unnumbered edition is positional."""
+    if (type(number) is not int or number < 1 or not isinstance(images, list)
+            or not all(isinstance(row, dict) for row in images)):
+        return None
+    if not any("number" in row for row in images):
+        return images[number - 1] if number <= len(images) else None
+    indexed = {}
+    for row in images:
+        ident = row.get("number")
+        if type(ident) is not int or ident < 1 or ident in indexed:
+            return None
+        indexed[ident] = row
+    return indexed.get(number)
+
+
+def _materials(angle, materials):
+    """Resolve only links explicitly assigned to this angle, never a neighboring topic's image."""
+    def locator_only(row):
+        if isinstance(row, str):
+            return row if row.strip() and not contains_answer_signal(row) else None
+        if (not isinstance(row, dict) or row.get("answer_exposure") not in (None, "answer_free")
+                or row.get("visibility") in ("protected", "hidden_until_review", "protected_reference_only")):
+            return None
+        # This projection identifies a source. It never carries a model answer,
+        # a permission record, or an embedded lesson from the source catalog.
+        fields = ("source_id", "image", "url", "source_url", "sha256", "pdf_page",
+                  "source_pdf_page", "year", "title", "form", "credit")
+        link = {k:row[k] for k in fields if type(row.get(k)) in (str, int) and not contains_answer_signal(row[k])}
+        return link if any(isinstance(link.get(k), str) and link[k].strip()
+                           for k in ("source_id", "image", "url", "source_url")) else None
+
+    def assigned(field, locator, catalog):
+        if locator not in angle:
+            return locator_only(angle.get(field))
+        rows, ident = materials.get(catalog), angle[locator]
+        if isinstance(rows, dict) and isinstance(ident, str) and ident.strip():
+            return locator_only(rows.get(ident))
+        return None
+
+    image = angle.get("screenshot")
+    if "image_number" in angle:
+        record = image_by_number(materials.get("images"), angle["image_number"])
+        image = (locator_only(record) or {}).get("image")
+    linked = {"screenshot": locator_only(image) if isinstance(image, str) else None,
+              "recent_exam": assigned("recent_exam", "model_question", "exam_models"),
+              "real_example": assigned("real_example", "case", "cases")}
+    return {**linked, "material_status": {k:"linked" if v else "unavailable" for k, v in linked.items()}}
+
+
 def coach_day(repo, state, day, *, detailed=False, group_id=None):
     review = vocabulary.load_review(repo)
     book = vocabulary.apply_book(load_json(repo / BOOK), review)
-    materials = load_json(repo / FORECASTS)
-    plan = load_json(repo / COURSE / "考前逐日计划.json")
     forecast = writing_forecast.load(repo)
     latest = writing_forecast.assigned(forecast, day)
+    # A current edition may be installed without the former screenshot book
+    # or its practice calendar. Never synthesize missing legacy assignments.
+    legacy, calendar = repo / FORECASTS, repo / COURSE / "考前逐日计划.json"
+    materials = load_json(legacy) if legacy.is_file() or not latest else {"predictions": []}
+    plan = load_json(calendar) if calendar.is_file() or not latest else {}
+    syllabus = plan.get("large_essay_themes") or {}
     rotation = scheduled(plan, day, forecast)
     groups = {g["id"]: g for g in book["groups"]}
     targets = items_by_id(book)
-    predictions = {r["id"]: r for r in materials["predictions"]}
+    predictions = forecast["directions"] if latest else {r["id"]: r for r in materials["predictions"]}
     forecast_words = {}
     if latest:
-        predictions = forecast["directions"]
         forecast_words = writing_forecast.vocabulary(forecast)
     status, rows = verified_uses(state, day)
     observed = progress([*targets, *predictions, *forecast_words], rows, day) if status == "ready" else {}
@@ -249,7 +305,7 @@ def coach_day(repo, state, day, *, detailed=False, group_id=None):
                  for k, t in (targets | forecast_words).items()}
     used_forms = {f for k in form_keys if observed.get(k, {}).get("used_today") for f in form_keys[k]}
     from . import writing_templates as templates
-    if templates.enabled(repo, state):
+    if templates.enabled(repo, state) and legacy.is_file() and syllabus:
         bank = templates.prepare(repo, state)
         selections = templates.selected_angles(repo, state, bank, angles, day.isoformat(), forecast=forecast, observed=observed)
         for a in selections:
@@ -259,7 +315,7 @@ def coach_day(repo, state, day, *, detailed=False, group_id=None):
         out["template_bank"] = {**templates.overview(repo, state, bank), "selections": selections}
         if latest:
             out["template_bank"].update(angles=len(predictions), coach_entry="themes bank --prediction " + latest)
-    example = plan["large_essay_themes"].get("guided_examples", {}).get(day.isoformat())
+    example = syllabus.get("guided_examples", {}).get(day.isoformat())
     if not latest and example and all(form_keys[t["id"]].isdisjoint(used_forms) for t in example["reading_variant"]["theme_items"]):
         out["prepared_exercise"] = example
     if latest:
@@ -272,13 +328,12 @@ def coach_day(repo, state, day, *, detailed=False, group_id=None):
         for item in out["prediction_materials"]:
             item["theme_words"] = [t for t in item["theme_words"] if form_keys[t["id"]].isdisjoint(used_forms)]
             item["practice"] = observed.get(item["id"])
+            item.update(_materials(item, materials))
     else:
         out["prediction_materials"] = [{**predictions[k], "practice": observed.get(k),
-            "screenshot": materials["images"][predictions[k]["image_number"] - 1]["image"],
-            "recent_exam": materials["exam_models"][predictions[k]["model_question"]],
-            "real_example": materials["cases"][predictions[k]["case"]]} for k in angles]
-    start = date.fromisoformat(plan["large_essay_themes"]["from"])
-    scheduled_before = plan["large_essay_themes"]["first_pass"][:(day - start).days]
+            **_materials(predictions[k], materials)} for k in angles]
+    start = date.fromisoformat(syllabus["from"]) if syllabus else day
+    scheduled_before = syllabus.get("first_pass", [])[:max(0, (day - start).days)]
     earlier = {s for slot in scheduled_before for s in slot["groups"] + slot["predictions"]}
     if latest:
         elapsed = (day - date.fromisoformat(forecast["effective_from"])).days
