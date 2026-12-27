@@ -66,6 +66,8 @@ class ExpressionTests(unittest.TestCase):
                 ("I am not requesting a translation.", "translation"),
                 ("I have not asked you to explain it.", "explain it"),
                 ("What does lantern mean in this sentence?", "What does lantern mean in this sentence?"),
+                ("What is your name?", "What is your name?"),
+                ("How can I get there?", "How can I get there?"),
                 ("Please explain this sentence. Actually, give me a hint only.", "Please explain this sentence."),
                 ("我先翻译，请先别解释这句。", "解释这句"), ("> Please explain the sentence.", self.request),
                 ("# Applications mentioned by the user:\n<appshot>Please explain the sentence.</appshot>"

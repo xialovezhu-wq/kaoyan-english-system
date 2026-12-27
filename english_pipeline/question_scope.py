@@ -157,6 +157,11 @@ def authored_language_request(body, quote):
                    " ", body, flags=re.S)
     for match in _LANGUAGE_ACTION.finditer(prose):
         action = match["english"] or match["chinese"]
+        if action.lower().startswith(("what ", "how ")):
+            clause = re.split(r"[.!?。！？;；\n]", prose[match.end():], maxsplit=1)[0]
+            if not re.search(r"\b(?:means?|meaning|translation|translate|explain|rewrite|rephrase|"
+                             r"paraphrase|say|express|wording)\b", clause, re.I):
+                continue
         if action.casefold() in quote.casefold():
             return True
     return False
