@@ -53,26 +53,31 @@ def recent_capture_context(state):
     return list(found.values())
 
 def context(repo,state,*,keys=(),shared=(),source=None,unit=None,phase="before_attempt",budget=6144,
-            sentence_practice=True, episode_id=None):
+            sentence_practice=True, episode_id=None, reading_micro=False):
     if phase=="open_assessment":
         return dict(status="current_prompt_only", phase=phase, preferences=[], writing_points=[], shared_points=[], formal_write_count=0)
     valid(phase in {"before_attempt","after_attempt"} and 2048<=budget<=16384,"作文课前读取参数无效")
-    from .personal_summary import key_hash
-    path=state/"personal-summary/current.json"
-    routes=load_json(path)["routes"] if path.is_file() else {}
-    available=["writing_skill:"+k for k in SKILLS if key_hash("writing_skill:"+k) in routes]
-    requested=list(dict.fromkeys(keys or available))[:8]
+    from .personal_summary import key_hash, normalize_key
+    if reading_micro:
+        # A post-reading exercise is scoped by explicit selections only.
+        requested = list(dict.fromkeys(map(normalize_key, keys)))[:3]
+        shared = list(dict.fromkeys(map(normalize_key, shared)))[:3-len(requested)]
+    else:
+        path=state/"personal-summary/current.json"
+        routes=load_json(path)["routes"] if path.is_file() else {}
+        available=["writing_skill:"+k for k in SKILLS if key_hash("writing_skill:"+k) in routes]
+        requested=list(dict.fromkeys(keys or available))[:8]
     valid(not episode_id or (len(keys)==1 and source and unit), "读回一条作文观察需要对应的技能点、来源和课节")
     valid(all(k.startswith("writing_skill:") and k.split(":",1)[1] in SKILLS for k in requested),"未知作文点")
     focused = bool(keys and source and unit and phase=="after_attempt")
-    pref=({"matched":[]} if focused else
+    pref=({"matched":[]} if focused or reading_micro else
           query_memory_context(repo,state,ids=["teaching-preferences"],query="作文 写作 讲解 偏好",max_bytes=3072))
     prefs=[{k:p[k] for k in ("content","source") if k in p} for p in pref["matched"] if p.get("role")=="explicit_preference"]
     out=dict(status="ready",phase=phase,preferences=prefs,writing_points=[],shared_points=[],pending=[],unavailable=[],
              omitted=0,formal_write_count=0)
     from .writing_habits import read_summary
     independent = not sentence_practice and phase=="before_attempt"
-    if not focused:
+    if not focused and not reading_micro:
         out["writing_habits"]=read_summary(repo,state,include_templates=not independent)
         if independent:
             out["writing_habits"]["items"]=[]  # Independent essay: expose only source identity before submission.
@@ -90,12 +95,14 @@ def context(repo,state,*,keys=(),shared=(),source=None,unit=None,phase="before_a
     identity=_state_identity(state)
     linked=list(shared)
     formal_events = None
-    def add(result,target):
+    def add(result,target,selected):
         nonlocal formal_events
         if result.get("pending"):out["pending"].append("相关摘要或索引待完成")
         if result.get("unavailable") or result.get("conflicts"):out["unavailable"].append("部分来源或权限尚未核实")
         for p in result["matched"]:
             if p.get("role")=="explicit_preference" or p.get("audit",{}).get("status")!="verified":continue
+            if reading_micro and (p["key"] not in selected or any(r["key"] == p["key"] for r in out[target])):
+                continue
             if target=="shared_points" and phase=="before_attempt":
                 # No article prose, reference expression, correction or solved answer before the draft.
                 projection={"key":p["key"],"summary_sha256":p["summary_sha256"],"status":"valid_reading_reference"}
@@ -120,7 +127,7 @@ def context(repo,state,*,keys=(),shared=(),source=None,unit=None,phase="before_a
                             out["unavailable"].append("本次作答的原件或版本待复核")
                             continue
                         projection.update(detail)
-                    if not focused:
+                    if not focused and not reading_micro:
                         linked.extend(e.get("linked_keys",[]))
             out[target].append(projection)
         if result.get("generation"):out["generation"]=result["generation"]
@@ -128,11 +135,11 @@ def context(repo,state,*,keys=(),shared=(),source=None,unit=None,phase="before_a
     for k in requested:
         result=query_memory_context(repo,state,keys=[k],source_id=source,unit_id=unit,
                                     ids=[episode_id] if episode_id else None,max_bytes=min(budget,6144))
-        add(result,"writing_points")
+        add(result,"writing_points",[k])
     valid(all(re.fullmatch(r"(?:word|phrase|syntax):.{1,150}",k) for k in shared),"读写关联必须绑定具体词句")
     if linked:
-        add(query_memory_context(repo,state,keys=list(dict.fromkeys(linked))[:8],source_id=source,unit_id=unit,max_bytes=4096),"shared_points")
-    if sentence_practice and not focused:
+        add(query_memory_context(repo,state,keys=list(dict.fromkeys(linked))[:8],source_id=source,unit_id=unit,max_bytes=4096),"shared_points",shared)
+    if sentence_practice and not focused and not reading_micro:
         from .reading_to_writing import reading_targets
         out["reading_practice"] = reading_targets(repo, state, limit=6, include_article_counts=True, common_only=True)
         from .writing_themes import BOOK, coach_day
@@ -149,12 +156,17 @@ def context(repo,state,*,keys=(),shared=(),source=None,unit=None,phase="before_a
     out["pending"]=list(dict.fromkeys(out["pending"]));out["unavailable"]=list(dict.fromkeys(out["unavailable"]))
     from .memory_lifecycle import read_lifecycle
     if read_lifecycle(state).get("global_pending") and not out["pending"]:out["pending"].append("正式摘要正在收尾")
-    if out["pending"]:out["status"]="pending"
+    if out["pending"]:
+        out["status"]="pending"
+        if reading_micro:
+            out.update(writing_points=[], shared_points=[])
+    elif reading_micro and out["shared_points"] and not requested:
+        out["status"]="partial" if out["unavailable"] else "ready"
     elif (keys or source or unit) and not out["writing_points"]:
         out["status"]="no_verified_writing_points" if not out["unavailable"] else "partial"
     elif not out["writing_points"] and not out.get("reading_practice", {}).get("targets") and not out.get("writing_habits",{}).get("count"):
         out["status"]="no_verified_writing_points" if not out["unavailable"] else "partial"
-    if not (keys or source or unit) and (out["pending"] or not out["writing_points"]):
+    if not reading_micro and not (keys or source or unit) and (out["pending"] or not out["writing_points"]):
         out["recent_captures"]=recent_capture_context(state)
     while len(canonical_bytes(out))>budget:
         reading = out.get("reading_practice", {}).get("targets", [])
