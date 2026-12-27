@@ -78,7 +78,27 @@
       "type": "object"
     },
     "authorization": {
-      "type": "object"
+      "type": "object",
+      "properties": {
+        "scope": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/$defs/destination"}},
+        "targets": {
+          "type": "object",
+          "propertyNames": {"$ref": "#/$defs/destination"},
+          "additionalProperties": {
+            "type": "array", "uniqueItems": true, "items": {"type": "string", "pattern": "\\S"}
+          }
+        },
+        "fields": {
+          "type": "object", "additionalProperties": false,
+          "properties": {
+            "master_bank": {
+              "type": "array", "uniqueItems": true,
+              "items": {"enum": ["date", "type", "item", "source_article", "source_sentence", "meaning",
+                                 "usage", "writing_value", "tags", "review_note", "appear_count", "last_seen"]}
+            }
+          }
+        }
+      }
     },
     "required_postformal_closures": {
       "type": "array",
@@ -159,6 +179,9 @@
       "type": "string",
       "pattern": "^[a-f0-9]{64}$"
     },
+    "destination": {
+      "enum": ["master_bank", "mastered_items", "sentence_patterns", "review_exclusion_ledger", "learning_events"]
+    },
     "packageDocument": {
       "type": "object",
       "additionalProperties": false,
@@ -189,6 +212,16 @@
         },
         "source_sha256": {
           "$ref": "#/$defs/sha256"
+        },
+        "learning_event_scope": {
+          "type": "object", "additionalProperties": false,
+          "required": ["package_id", "event_key", "user_message_pointer", "user_response_sha256"],
+          "properties": {
+            "package_id": {"type": "string", "pattern": "^EN-PKG-[0-9]{8}-[A-F0-9]{16}$"},
+            "event_key": {"type": "string", "pattern": "\\S"},
+            "user_message_pointer": {"type": "string", "pattern": "^conversation\\.json#/messages/(0|[1-9][0-9]*)$"},
+            "user_response_sha256": {"$ref": "#/$defs/sha256"}
+          }
         },
         "missing_fields": {
           "type": "array",

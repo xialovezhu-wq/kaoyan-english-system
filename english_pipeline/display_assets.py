@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import mimetypes
 import re
+from html import unescape
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote
 
 from .errors import IdempotencyConflict, ValidationError
 from .packages import _write_immutable, validate_conversation_package
@@ -130,12 +132,12 @@ def _host_for_visibility(
     raise ValidationError("display asset visibility is invalid")
 
 
-def build_display_asset_plan(
+def _expected_plan(
     state_dir: Path,
     repo_root: Path,
     package_root: Path,
 ) -> tuple[Path, dict[str, Any]]:
-    """Create a package-external deterministic display plan without changing the package."""
+    """Derive the same immutable plan from staged or verified archived bytes."""
     state_root = state_dir.resolve()
     repo = repo_root.resolve(strict=True)
     package = package_root.resolve(strict=True)
@@ -217,7 +219,7 @@ def build_display_asset_plan(
         "article_id": str(source.get("article_id") or source.get("source_id") or ""),
         "question_id": str(source.get("question_id") or ""),
         "target_article_relative_path": article_relative,
-        "temporary_package_path": str(package),
+        "temporary_package_path": str(state_root / "packages" / manifest["study_date"] / manifest["package_id"]),
         "assets": rows,
         "stable_asset_count": len(promoted),
         "no_display": not promoted,
@@ -226,6 +228,16 @@ def build_display_asset_plan(
     plan_id = "EN-DISPLAY-PLAN-" + object_sha256(core)[:16].upper()
     document = {**core, "plan_id": plan_id}
     path = state_root / "display-assets" / "plans" / manifest["study_date"] / f"{manifest['package_id']}.json"
+    return path, document
+
+
+def build_display_asset_plan(
+    state_dir: Path,
+    repo_root: Path,
+    package_root: Path,
+) -> tuple[Path, dict[str, Any]]:
+    """Create a package-external deterministic display plan without changing the package."""
+    path, document = _expected_plan(state_dir, repo_root, package_root)
     if path.exists():
         existing = load_json(path)
         if existing != document:
@@ -288,12 +300,36 @@ def _render_protected_page(plan: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+_LOCAL_REFERENCE = re.compile(
+    r"""(?ix)
+    (?<![\w/])(?:
+        file:/+ | [a-z]:/ | ~/ | //[^/\s]+/ |
+        /(?:[^/\s<>"'\[\]()]+/[\w.~%-]|[^/\s<>"'\[\]()]+\.[a-z0-9]+)
+    )
+    | (?<=[\[(<"'])/(?!/)[^\s<>"'\[\]()/]+
+    | (?<![\w.-])(?:attachments?|packages)/[^\s<>"'\[\]()]
+    | \bEN-PKG-[0-9]{8}-[A-F0-9]{16}/(?:conversation|source|manifest|receipt)\.json
+    """
+)
+
+
+def _local_references(text: str) -> set[str]:
+    # Scan link destinations and plain path citations. A remote URL's path
+    # may also contain "attachments/" and is not a vault-local dependency.
+    normalized = unquote(unescape(text)).replace("\\", "/")
+    normalized = re.sub(r"""(?i)\b(?:https?|ftp)://[^\s<>"'\[\]()]+""", "", normalized)
+    return {match.group() for match in _LOCAL_REFERENCE.finditer(normalized)}
+
+
 def _scan_package_references(
     repo_root: Path,
     package_root: Path,
     plan: dict[str, Any],
     host_paths: list[Path],
 ) -> dict[str, Any]:
+    from .archive import T9_ARCHIVE_ROOT
+
+    archive_root = str(T9_ARCHIVE_ROOT)
     temporary_path = str(plan.get("temporary_package_path") or package_root)
     # Temporary references to this package are invalid anywhere.  The absolute
     # archive-path rule is scoped to this package's display hosts: unrelated
@@ -319,16 +355,17 @@ def _scan_package_references(
             text = host.read_text(encoding="utf-8")
         except UnicodeDecodeError:
             continue
-        host_needles = set(needles)
-        if host in host_paths or re.search(
-            r"/Volumes/T9-Data[^\s<>\"']*" + re.escape(plan["package_id"]), text
-        ):
-            host_needles.add("/Volumes/T9-Data")
-        for needle in sorted(host_needles):
-            if needle and needle in text:
-                violations.append(
-                    {"host_markdown_relative_path": host.relative_to(repo_root).as_posix(), "reference": needle}
-                )
+        references = {needle for needle in needles if needle and needle in text}
+        if host in host_paths:
+            references.update(_local_references(text))
+        if archive_root in text and (host in host_paths or re.search(
+            re.escape(archive_root) + r"[^\s<>\"']*" + re.escape(plan["package_id"]), text
+        )):
+            references.add(archive_root)
+        for needle in sorted(references):
+            violations.append(
+                {"host_markdown_relative_path": host.relative_to(repo_root).as_posix(), "reference": needle}
+            )
     core = {
         "package_id": plan["package_id"],
         "host_markdown_relative_paths": sorted(
@@ -358,12 +395,14 @@ def publish_display_assets(
         / f"{plan['package_id']}.json"
     )
     if receipt_path.is_file():
-        validate_display_asset_closure(state_dir, repo, package, receipt_path)
+        validate_display_asset_closure(state_dir, repo, package, receipt_path, repair_missing=True)
         return receipt_path, load_json(receipt_path)
     article = _repo_relative_file(repo, plan.get("target_article_relative_path"), required=False)
     if article is not None:
         original = article.read_bytes().decode("utf-8")
         updated = _replace_managed_block(original, plan["package_id"], _render_article_block(plan))
+        if _local_references(updated):
+            raise ValidationError("formal display surface still references temporary or T9 paths or local files")
     promoted = [row for row in plan["assets"] if row["disposition"] == "promoted"]
     for row in promoted:
         source = package / row["package_relative_path"]
@@ -470,40 +509,79 @@ def validate_display_asset_closure(
     repo_root: Path,
     package_root: Path,
     receipt_path: Path,
+    *,
+    repair_missing: bool = False,
 ) -> dict[str, Any]:
-    del state_dir
     repo = repo_root.resolve(strict=True)
     package = package_root.resolve(strict=True)
-    manifest = validate_conversation_package(package)
+    plan_path, plan = _expected_plan(state_dir, repo, package)
+    if receipt_path.is_symlink() or receipt_path.resolve() != (
+        state_dir.resolve() / "receipts/display-assets" / plan["study_date"] / f"{plan['package_id']}.json"
+    ):
+        raise ValidationError("display closure receipt path mismatch")
     receipt = load_json(receipt_path.resolve(strict=True))
     if (
-        receipt.get("schema_version") != DISPLAY_RECEIPT_SCHEMA_VERSION
+        not isinstance(receipt, dict)
+        or receipt.get("schema_version") != DISPLAY_RECEIPT_SCHEMA_VERSION
         or receipt.get("status") != "PASS"
-        or receipt.get("package_id") != manifest["package_id"]
-        or receipt.get("package_sha256") != manifest["package_canonical_sha256"]
-        or receipt.get("manifest_sha256") != file_sha256(package / "manifest.json")
+        or any(receipt.get(key) != plan[key] for key in (
+            "plan_id", "package_id", "package_sha256", "manifest_sha256", "source_id", "article_id",
+            "question_id", "stable_asset_count", "no_display", "formal_write_count",
+        ))
         or receipt.get("obsidian_reread") != "PASS"
+        or receipt.get("receipt_id") != "EN-DISPLAY-CLOSURE-" + object_sha256(
+            {k: v for k, v in receipt.items() if k not in {"receipt_id", "verified_at"}}
+        )[:16].upper()
     ):
         raise ValidationError("display closure receipt package binding mismatch")
-    plan_path = Path(str(receipt.get("plan_path", ""))).resolve(strict=True)
-    if file_sha256(plan_path) != receipt.get("plan_sha256"):
+    if repair_missing and not plan_path.exists() and not plan_path.is_symlink():
+        build_display_asset_plan(state_dir, repo, package)
+    if (receipt.get("plan_path") != str(plan_path) or plan_path.is_symlink()
+            or file_sha256(plan_path) != receipt.get("plan_sha256") or load_json(plan_path) != plan):
         raise ValidationError("display closure plan hash mismatch")
-    plan = load_json(plan_path)
-    if plan.get("plan_id") != receipt.get("plan_id"):
-        raise ValidationError("display closure plan identity mismatch")
+    expected_hosts = {row["host_markdown_relative_path"] for row in plan["assets"] if row["host_markdown_relative_path"]}
+    if plan["target_article_relative_path"]:
+        expected_hosts.add(plan["target_article_relative_path"])
+    if (not isinstance(receipt.get("assets"), list) or len(receipt["assets"]) != len(plan["assets"])
+            or not isinstance(receipt.get("host_markdown"), list)
+            or [host.get("markdown_relative_path") if isinstance(host, dict) else None
+                for host in receipt["host_markdown"]] != sorted(expected_hosts)):
+        raise ValidationError("display closure membership mismatch")
     stable_count = 0
     hosts: list[Path] = []
     for host in receipt.get("host_markdown", []):
         path = repo / str(host.get("markdown_relative_path", ""))
-        path.resolve(strict=True).relative_to(repo)
+        _check_destination(path)
+        article = host["markdown_relative_path"] == plan["target_article_relative_path"]
+        if repair_missing and not article and not path.exists():
+            _write_immutable(path, _render_protected_page(plan).encode("utf-8"))
         if not path.is_file():
             raise ValidationError("display closure host Markdown is missing")
+        text = path.read_bytes().decode("utf-8")
+        if article:
+            # The same article can receive later lessons and other managed
+            # blocks. Only this package's block is immutable.
+            updated = _replace_managed_block(text, plan["package_id"], _render_article_block(plan))
+            if updated != text:
+                if not repair_missing or _local_references(updated):
+                    raise ValidationError("display closure article block is missing")
+                if path.read_bytes() != text.encode("utf-8"):
+                    raise IdempotencyConflict("display asset article changed during repair")
+                atomic_write_text(path, updated)
+        elif text != _render_protected_page(plan):
+            raise ValidationError("display closure protected page drift")
         hosts.append(path)
-    for row in receipt.get("assets", []):
+    for row, expected in zip(receipt["assets"], plan["assets"], strict=True):
+        allowed = {"promoted", "already_stable"} if expected["disposition"] == "promoted" else {"archive_only"}
+        if (not isinstance(row, dict) or row.get("disposition") not in allowed or row.get("embed_resolved") is not True
+                or any(row.get(key) != value for key, value in expected.items() if key != "disposition")):
+            raise ValidationError("display closure asset binding mismatch")
         if row.get("disposition") == "archive_only":
             continue
         stable = repo / str(row.get("stable_vault_relative_path", ""))
         host = repo / str(row.get("host_markdown_relative_path", ""))
+        if repair_missing and not stable.exists():
+            _write_immutable(stable, (package / expected["package_relative_path"]).read_bytes())
         if (
             not stable.is_file()
             or file_sha256(stable) != row.get("source_sha256")
@@ -519,7 +597,7 @@ def validate_display_asset_closure(
     if bool(stable_count == 0) != bool(receipt.get("no_display")):
         raise ValidationError("display closure no_display proof mismatch")
     scan = _scan_package_references(repo, package, plan, hosts)
-    if scan.get("status") != "PASS":
+    if scan.get("status") != "PASS" or receipt.get("formal_reference_scan") != scan:
         raise ValidationError("display closure formal reference scan failed")
     return {
         "receipt_id": receipt["receipt_id"],

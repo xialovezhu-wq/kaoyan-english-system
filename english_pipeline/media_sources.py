@@ -1,4 +1,4 @@
-"""Capture and writer checks use metadata only. Explicit package inspection can verify local media."""
+"""Immutable media metadata, read-only package checks and writer admission."""
 from __future__ import annotations
 
 import json
@@ -14,8 +14,8 @@ from .util import bytes_sha256, file_sha256, load_json, normalize_sentence, sent
 
 _ORIGINALS = {"video": {"video"}, "audio": {"audio"}, "podcast": {"audio"},
               "subtitle": {"video", "audio"}, "subtitles": {"video", "audio"}}
-_DERIVED = {"notebooklm", "notebooklm_summary", "nblm", "video_summary", "audio_summary",
-            "video_notes", "audio_notes"}
+_NOTEBOOK = {"notebooklm", "notebooklm_summary", "nblm"}
+_DERIVED = _NOTEBOOK | {"video_summary", "audio_summary", "video_notes", "audio_notes"}
 _SOURCE_ID = re.compile(r"RAW-(VIDEO|AUDIO|NBLM)-([0-9]{8})-[0-9]{3}")
 _POINT = re.compile(r"([0-9]+)(?::([0-5][0-9]))?(?::([0-5][0-9]))?([.,][0-9]+)?")
 _INLINE = re.compile(r"^\[(-?[0-9][^\]\n]*|VISUAL_PENDING|待补充)\]\s*(.*)$", re.DOTALL)
@@ -77,7 +77,8 @@ def media_gaps(source: dict[str, Any]) -> set[str] | None:
         gaps.add("source.original_media")
     match = _SOURCE_ID.fullmatch(sid)
     medium = match[1].lower() if match else ""
-    if not match or (kind in _ORIGINALS and medium not in _ORIGINALS[kind]) or source["source_id"] != sid:
+    if (not match or (kind in _ORIGINALS and medium not in _ORIGINALS[kind])
+            or (kind in _NOTEBOOK and medium != "nblm") or source["source_id"] != sid):
         gaps.add("source.source_id")
     else:
         try:
@@ -86,9 +87,10 @@ def media_gaps(source: dict[str, Any]) -> set[str] | None:
             gaps.add("source.source_id")
     if not isinstance(source.get("source_hash"), str) or not re.fullmatch("[0-9a-f]{64}", source["source_hash"]):
         gaps.add("source.source_hash")
-    folders = _ORIGINALS.get(kind, {"video", "audio", "notebooklm"})
-    if medium in folders:
-        folders = {medium}
+    folders = {"notebooklm"} if kind in _NOTEBOOK else _ORIGINALS.get(kind, {"video", "audio", "notebooklm"})
+    medium_folder = "notebooklm" if medium == "nblm" else medium
+    if medium_folder in folders:
+        folders = {medium_folder}
     if not any(_path(source.get("raw_path"), "raw/" + folder) for folder in folders):
         gaps.add("source.raw_path")
     if not _path(source.get("wiki_path"), "wiki/video") or not source["wiki_path"].endswith(".md"):
@@ -163,13 +165,25 @@ def check_package_media(repo_root: Path, package_root: Path, manifest: dict) -> 
     if gaps is None:
         raise ValidationError("package does not contain a media source")
     kind = _text(source.get("source_kind")).casefold()
-    if kind in {"notebooklm", "notebooklm_summary", "nblm"} and (
+    if kind in _NOTEBOOK and (
             not _text(source.get("source_id")).startswith("RAW-NBLM-")
             or not _path(source.get("raw_path"), "raw/notebooklm")):
         raise ValidationError("NotebookLM notes need their own source ID and raw collection")
     if gaps - {"source.title", "source.platform"}:
         raise ValidationError("media check needs the original source, quoted text, hash and consistent timestamps")
 
+    result = _check_local_media(source, repo_root, require_assets=True)
+    if result is None:
+        raise ValidationError("media file is missing or unreadable")
+    return result
+
+
+def _check_local_media(source: dict, repo_root: Path | None, require_assets: bool) -> dict | None:
+    """Both readers verify the same bytes. Only portable proposals can omit the raw collection."""
+    if repo_root is None:
+        if require_assets:
+            raise ValidationError("media check needs a local repository root")
+        return None
     raw = source["raw_path"]
     folder = "/".join(raw.split("/")[:2])
     assets = [(raw, source["source_hash"])]
@@ -184,14 +198,18 @@ def check_package_media(repo_root: Path, package_root: Path, manifest: dict) -> 
     inline = _INLINE.fullmatch(text)
     quote = inline[2] if inline else text
     stamp = max(_times(source, inline), key=len)  # media_gaps checked each clock and their agreement.
-    repo = repo_root.resolve(strict=True)
+    repo = repo_root.resolve()
     cue = None
     for name, expected in assets:
         try:
-            path = (repo / name).resolve(strict=True)
-            if not path.is_relative_to(repo / folder) or not path.is_file():
-                raise ValidationError("media file is outside its raw collection or not a regular file")
-            if Path(name).suffix.lower() in {".srt", ".vtt"}:
+            path = (repo / name).resolve()
+            if not path.is_relative_to(repo / folder):
+                raise ValidationError("media file is outside its raw collection")
+            if not path.exists() and not require_assets and len(assets) == 1:
+                return None
+            if not path.is_file():
+                raise ValidationError("media file is missing or unreadable")
+            if {Path(name).suffix.lower(), path.suffix.lower()} & {".srt", ".vtt"}:
                 # Hash and inspect the same bytes, even if the path changes during the check.
                 payload = path.read_bytes()
                 if bytes_sha256(payload) != expected:
@@ -203,7 +221,7 @@ def check_package_media(repo_root: Path, package_root: Path, manifest: dict) -> 
             raise ValidationError("media timed text is not UTF-8") from exc
         except (OSError, RuntimeError) as exc:
             raise ValidationError("media file is missing or unreadable") from exc
-    if cue is None and kind in {"subtitle", "subtitles"}:
+    if cue is None and _text(source.get("source_kind")).casefold() in {"subtitle", "subtitles"}:
         raise ValidationError("subtitle source needs a timed text file")
     return {"status": "CUE_MATCHED" if cue else "RAW_BYTES_ONLY",
             "raw_bytes_verified": True, "quote_matched": bool(cue),
@@ -211,41 +229,57 @@ def check_package_media(repo_root: Path, package_root: Path, manifest: dict) -> 
             "cue_seconds": [str(t) for t in cue] if cue else None}
 
 
-def validate_media_sentences(actions: list[dict[str, Any]], roots: dict[str, Path]) -> None:
-    """Only new bank sentences need a verbatim original from one cited package."""
+def validate_media_sentences(
+    actions: list[dict[str, Any]], roots: dict[str, Path], *, repo_root: Path | None = None,
+    require_assets: bool = False,
+) -> None:
+    """All formal media actions need timed evidence. An unrelated summary cannot supply it."""
     cache = {}
+    checked = set()
     for action in actions:
-        if action["action_type"] not in {"master_bank_insert", "master_bank_update"}:
-            continue
-        row = action.get("row", action.get("updates"))
-        if "source_sentence" not in row:
+        if action["action_type"] == "skip_duplicate":
             continue
         refs = action["_resolved_evidence"]
         cited = {ref["binding"]["package_id"] for ref in refs}
         for key in cited - cache.keys():
             source = load_json(roots[key] / "source.json")["identity"]
             cache[key] = source, media_gaps(source)
-        if all(cache[key][1] is None for key in cited):
+        media = {key for key in cited if cache[key][1] is not None}
+        if not media:
             continue
-        for ref in refs:
-            source, gaps = cache[ref["binding"]["package_id"]]
-            original = ref["binding"]["pointer"] == "source.json#/identity/source_sentence"
-            sentence = row["source_sentence"]
-            if gaps is None:
-                # An article may cite a media note as additional context.
+        row = action.get("row", action.get("updates", {}))
+        sentence = row.get("source_sentence")
+        if sentence is not None:
+            # Prefer a matching article: another citation may simply discuss a video.
+            article_match = False
+            for ref in refs:
+                key = ref["binding"]["package_id"]
+                if key in media:
+                    continue
+                source, _ = cache[key]
                 value = ref["value"]
                 if "source_article" not in row:
-                    if original and isinstance(value, str) and normalize_sentence(value) == normalize_sentence(sentence):
-                        break
-                elif row["source_article"] and row["source_article"] in (
-                    source.get("source_article"), source.get("source_id"), source.get("reference_id")
-                ):
+                    article_match = (ref["binding"]["pointer"] == "source.json#/identity/source_sentence"
+                                     and value == sentence)
+                elif row["source_article"] in (source.get("source_article"), source.get("source_id"),
+                                               source.get("reference_id")):
                     text = value.get("content") if isinstance(value, dict) else value
-                    if isinstance(text, str) and sentence in text:
-                        break
-            elif (original and ref["value"] == sentence and not gaps - {"source.title", "source.platform"}
-                  and ("source_article" not in row or row["source_article"] == Path(source["wiki_path"]).name)):
-                break
-        else:
-            raise ValidationError("media source_sentence requires a cited original, raw path, "
-                                  "matching wiki filename and valid timestamp in the same package")
+                    article_match = isinstance(text, str) and sentence in text
+                if article_match:
+                    break
+            if article_match:
+                continue
+            media = {ref["binding"]["package_id"] for ref in refs
+                     if ref["binding"]["package_id"] in media
+                     and ref["binding"]["pointer"] == "source.json#/identity/source_sentence"
+                     and ref["value"] == sentence
+                     and ("source_article" not in row or row["source_article"] ==
+                          Path(_text(cache[ref["binding"]["package_id"]][0].get("wiki_path"))).name)}
+            if not media:
+                raise ValidationError("media source_sentence needs an original and matching wiki filename")
+        for key in media - checked:
+            source, gaps = cache[key]
+            if gaps - {"source.title", "source.platform"}:
+                raise ValidationError("media action needs original evidence, a raw path and a valid timestamp")
+            _check_local_media(source, repo_root, require_assets)
+            checked.add(key)

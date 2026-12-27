@@ -10,10 +10,15 @@ from zoneinfo import ZoneInfo
 
 from .archive import (
     VolumeContract,
+    _cleanup_evidence,
+    _verified_archive_intent,
+    _verify_archived_files,
+    _verify_result_locator,
     archive_committed_batch,
+    retry_archived_publication,
     validate_archive_locator_binding,
 )
-from .errors import AuthorizationError, IdempotencyConflict, ValidationError
+from .errors import AuthorizationError, IdempotencyConflict, PipelineError, ValidationError
 from .display_assets import validate_display_asset_closure
 from .nightly import freeze_nightly
 from .packages import (
@@ -61,6 +66,7 @@ _PACKAGE_ID_RE = re.compile(r"^EN-PKG-([0-9]{8})-[A-F0-9]{16}$")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _LEGACY_EVENT_ID_RE = re.compile(r"^EVT-([0-9]{8})-[A-F0-9]{16}$")
 _LEGACY_RETIREMENT_PREFIX = "EN-LEGACY-RETIRE-"
+_EVIDENCE_ERRORS = (OSError, ValueError, TypeError, KeyError, AttributeError, PipelineError)
 
 
 def shanghai_current_date(now: datetime | None = None) -> str:
@@ -679,6 +685,7 @@ def _trusted_closeouts_for_package(
         index = ids.index(package_id)
         if index >= len(shas) or shas[index] != package_sha256:
             continue
+        debt_only = False
         try:
             receipt, manifest = validate_canonical_writer_closeout(state_dir, path)
         except (OSError, ValueError, json.JSONDecodeError, ValidationError):
@@ -688,8 +695,13 @@ def _trusted_closeouts_for_package(
                     path,
                     package_id,
                 )
-            except (OSError, ValueError, json.JSONDecodeError, ValidationError):
-                continue
+            except _EVIDENCE_ERRORS:
+                try:
+                    receipt, manifest = _validate_target_closeout_after_partial_cleanup(
+                        state_dir, path, package_id, debt_only=True)
+                    debt_only = True
+                except _EVIDENCE_ERRORS:
+                    continue
         rows.append(
             {
                 "receipt_path": str(path),
@@ -701,6 +713,9 @@ def _trusted_closeouts_for_package(
                 ),
                 "status": receipt.get("status"),
                 "disposition": receipt.get("package_dispositions", {}).get(package_id),
+                **({"event_only": True} if ((receipt.get("authorization") or {}).get("learning_event_scope")
+                                              or {}).get("package_id") == package_id else {}),
+                **({"debt_only": True} if debt_only else {}),
             }
         )
     return rows
@@ -710,6 +725,8 @@ def _validate_target_closeout_after_partial_cleanup(
     state_dir: Path,
     receipt_path: Path,
     package_id: str,
+    *,
+    debt_only: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     receipt_path = receipt_path.resolve(strict=True)
     receipt = load_json(receipt_path)
@@ -771,6 +788,23 @@ def _validate_target_closeout_after_partial_cleanup(
     ]
     if not filtered_results:
         raise ValidationError("target closeout has no package evidence")
+    if debt_only:
+        # A sealed commit still forbids reapply when its archived bytes are
+        # temporarily unreadable. This limited proof can only report debt.
+        archived_path = state_dir / "receipts/archive" / study_date / f"{batch_id}.json"
+        archived = load_json(archived_path)
+        _verified_archive_intent(archived_path, archived, receipt_path)
+        record, = [r for r in manifest["package_documents"] if r["package_id"] == package_id]
+        result, = [r for r in archived["package_results"] if r["package_id"] == package_id]
+        if (Path(record["path"]).exists() or result["local_path"] != record["path"]
+                or receipt["package_dispositions"].get(package_id) != "completed"
+                or result["package_sha256"] != record["package_sha256"]
+                or result["archive_manifest_sha256"] != record["manifest_sha256"]
+                or not any(r.get("result") in {"applied", "skipped"} and any(
+                    ref.get("package_id") == package_id and ref.get("package_sha256") == record["package_sha256"]
+                    for ref in r.get("resolved_evidence", [])) for r in filtered_results)):
+            raise ValidationError("missing archive has no bound formal commit")
+        return receipt, manifest
     package_root_overrides: dict[str, Path] = {}
     # One reviewed action may bind both the original learning and its web supplement.
     # Reopen only those exact dependencies when either package has been archived.
@@ -934,10 +968,11 @@ def _trusted_consumed_pointer(
         writer_receipt_path = Path(
             str(archive_receipt.get("writer_receipt_path", ""))
         ).resolve(strict=True)
+        _verified_archive_intent(archive_receipt_path, archive_receipt, writer_receipt_path)
         archive_root = Path(
             str(archive_receipt.get("archive_root", ""))
         ).resolve(strict=True)
-    except (OSError, ValueError, json.JSONDecodeError):
+    except _EVIDENCE_ERRORS:
         return None
     digest = str(pointer.get("package_sha256", ""))
     package_results = archive_receipt.get("package_results", [])
@@ -949,6 +984,16 @@ def _trusted_consumed_pointer(
             and row.get("package_sha256") == digest
     ] if isinstance(package_results, list) else []
     package_result = matches[0] if len(matches) == 1 else None
+    if package_result is None:
+        return None
+    try:
+        if any(document.get(key) != value
+               for key, value in _cleanup_evidence(package_result, archive_receipt_path).items()
+               for document in (pointer, cleanup_intent, cleanup)):
+            return None
+        _verify_archived_files(archive_receipt, package_result, study_date)
+    except _EVIDENCE_ERRORS:
+        return None
     display_closure = (
         package_result.get("display_asset_closure")
         if isinstance(package_result, dict)
@@ -1031,6 +1076,7 @@ def _trusted_consumed_pointer(
         row
         for row in _trusted_closeouts_for_package(state_root, package_id, digest)
         if row.get("disposition") == "completed"
+        and not row.get("debt_only")
         and Path(str(row.get("receipt_path", ""))).resolve()
         == writer_receipt_path
         and row.get("batch_id") == batch_id
@@ -1197,7 +1243,7 @@ def _trusted_consumed_pointer(
                 != support_binding["support_refresh_receipt_sha256"]
             ):
                 return None
-    except (OSError, ValueError, json.JSONDecodeError, ValidationError):
+    except _EVIDENCE_ERRORS:
         return None
     from .memory_lifecycle import memory_closeout_status
     from .publication import local_quality_pending
@@ -1270,6 +1316,8 @@ def _local_package_record(
         }
     if any(row["disposition"] == "needs_user" for row in closeouts):
         return {**base, "status": "needs_user", "reason": "trusted_partial_closeout_needs_user"}
+    if any(row["disposition"] in {"failed", "incomplete"} and not row.get("event_only") for row in closeouts):
+        return {**base, "status": "needs_user", "reason": "retained_closeout_requires_new_evidence"}
     from .web_review_gate import managed_package
     if managed_package(state_dir, manifest):
         return {**base, "status": "waiting_web_review", "reason": "web_review_route"}
@@ -1282,6 +1330,8 @@ def _pending_component_for_closeout(
     package_id: str,
     closeout: dict[str, Any],
 ) -> str:
+    if closeout.get("debt_only"):
+        return "archive"
     from .memory_lifecycle import memory_closeout_status
     memory = memory_closeout_status(state_dir, closeout.get("receipt_id"))
     if memory.get("status") == "pending":
@@ -1315,26 +1365,51 @@ def _pending_component_for_closeout(
     display_receipt = (
         state_root / "receipts" / "display-assets" / study_date / f"{package_id}.json"
     )
+    local = state_root / "packages" / study_date / package_id
     if not display_receipt.is_file():
         return "display_assets"
+    if local.is_dir():
+        try:
+            validate_display_asset_closure(state_root, state_root.parent, local, display_receipt)
+        except _EVIDENCE_ERRORS:
+            return "display_assets"
     archive_receipt_path = state_root / "receipts" / "archive" / study_date / f"{batch_id}.json"
     if not archive_receipt_path.is_file():
+        intent_path = state_root / "archive-intents" / study_date / f"{batch_id}.json"
+        if intent_path.is_file():
+            try:
+                intent = load_json(intent_path)
+                expected = intent["package_bindings"][package_id]
+                relative = Path(expected["archive_relative_path"])
+                if (intent["writer_receipt_sha256"] != file_sha256(writer_receipt_path)
+                        or relative.is_absolute() or ".." in relative.parts):
+                    return "archive"
+                final = Path(intent["archive_root"]) / relative
+                if not final.is_dir() or file_sha256(final / "manifest.json") != expected["archive_manifest_sha256"]:
+                    return "archive"
+            except _EVIDENCE_ERRORS:
+                return "archive"
+            try:
+                _verify_result_locator(state_root.parent, intent, expected)
+            except _EVIDENCE_ERRORS:
+                return "locator"
         return "archive"
     try:
         archive_receipt = load_json(archive_receipt_path)
-    except (OSError, ValueError, json.JSONDecodeError):
+        _verified_archive_intent(archive_receipt_path, archive_receipt, writer_receipt_path)
+        package_result, = [row for row in archive_receipt["package_results"] if row["package_id"] == package_id]
+        archived = _verify_archived_files(archive_receipt, package_result, study_date)
+    except _EVIDENCE_ERRORS:
         return "archive"
-    package_result = next(
-        (
-            row for row in archive_receipt.get("package_results", [])
-            if isinstance(row, dict) and row.get("package_id") == package_id
-        ),
-        None,
-    )
-    if package_result is None:
-        return "archive"
-    locator = Path(str(package_result.get("locator_path") or ""))
-    if not locator.is_file():
+    try:
+        display = validate_display_asset_closure(state_root, state_root.parent, archived, display_receipt)
+        if display != package_result["display_asset_closure"]:
+            return "display_assets"
+    except _EVIDENCE_ERRORS:
+        return "display_assets"
+    try:
+        _verify_result_locator(state_root.parent, archive_receipt, package_result)
+    except _EVIDENCE_ERRORS:
         return "locator"
     return "cleanup"
 
@@ -1351,27 +1426,20 @@ def _all_local_package_rows(state_dir: Path, wanted: set[str] | None = None) -> 
     return rows
 
 
-def _postformal_support_debt_rows(
+def _postformal_debt_rows(
     state_dir: Path,
     *,
     existing_ids: set[str],
     wanted: set[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Discover committed support debt even when no local package is enumerable.
-
-    New manifests make sentence-support an explicit postformal closure.  This
-    bounded scan covers immutable nightly manifests and canonical closeouts,
-    not Obsidian or the archive volume.  A valid support receipt removes the
-    debt; a missing or drifted receipt keeps the package visible to planning.
-    """
+    """Recover missing post-apply links by exact committed package, including after cleanup."""
 
     state_root = state_dir.resolve()
     rows: list[dict[str, Any]] = []
     for manifest_path in sorted((state_root / "nightly").glob("*/*.manifest.json")):
         try:
             manifest = load_json(manifest_path)
-            if not sentence_support_required(manifest):
-                continue
+            sentence_support_required(manifest)
         except (OSError, ValueError, json.JSONDecodeError, ValidationError):
             continue
         study_date = str(manifest.get("study_date", ""))
@@ -1403,26 +1471,17 @@ def _postformal_support_debt_rows(
                 != manifest_path.resolve()
             ):
                 continue
-            receipt_path = support_receipt_path(state_root, study_date, batch_id)
-            try:
-                validate_sentence_support_refresh(
-                    state_root,
-                    manifest_path=manifest_path,
-                    writer_receipt_path=Path(closeout["receipt_path"]),
-                    receipt_path=receipt_path,
-                    package_id=package_id,
-                )
+            if _trusted_consumed_pointer(state_root, study_date, package_id, package_sha):
                 continue
-            except (OSError, ValueError, json.JSONDecodeError, ValidationError):
-                pass
+            component = _pending_component_for_closeout(state_root, study_date, package_id, closeout)
             rows.append(
                 {
                     "package_id": package_id,
                     "study_date": study_date,
                     "path": None,
                     "status": "archive_pending",
-                    "reason": "trusted_formal_closeout_sentence_support_incomplete",
-                    "pending_component": "support_refresh",
+                    "reason": "trusted_formal_closeout_archive_evidence_incomplete",
+                    "pending_component": component,
                     "package_sha256": package_sha,
                     "manifest_sha256": package_record.get("manifest_sha256"),
                     "trusted_closeouts": completed,
@@ -1511,6 +1570,60 @@ def _backlog_plan_id(cutoff: str, digest: str) -> str:
     return f"EN-BACKLOG-{cutoff.replace('-', '')}-{digest[:16].upper()}"
 
 
+def _new_supplement(parent: dict[str, Any], candidate: dict[str, Any]) -> bool:
+    """Check an explicit supplement link, never infer a decision from shared subject matter."""
+    if (parent["study_date"] != candidate["study_date"] or not candidate.get("path")
+            or candidate["package_id"] == parent["package_id"]):
+        return False
+    root = Path(candidate["path"])
+    manifest = validate_conversation_package(root)
+    if (candidate["package_sha256"] != manifest["package_canonical_sha256"]
+            or candidate["manifest_sha256"] != file_sha256(root / "manifest.json")
+            or candidate["package_id"] != manifest["package_id"]):
+        return False
+    source = load_json(root / "source.json")["identity"]
+    pid, digest = parent["package_id"], parent["package_sha256"]
+    prior, hashes = source.get("prior_package_ids"), source.get("prior_package_sha256s")
+    explicit = isinstance(prior, list) and pid in prior and isinstance(hashes, dict) and hashes.get(pid) == digest
+    supplements = source.get("supplement_of")
+    linked = isinstance(supplements, list) and {"package_id": pid, "package_sha256": digest} in supplements
+    if not (explicit or linked):
+        return False
+    for closeout in parent["trusted_closeouts"]:
+        frozen = load_json(Path(closeout["manifest_path"]))
+        scope = frozen.get("sentence_support_history_scope", {})
+        if candidate["package_id"] in scope.get("all_local_package_ids", frozen["package_ids"]):
+            return False
+    # Repackaging an earlier answer under a new ID is not new evidence.
+    def facts(path: Path) -> set[tuple[str, str]]:
+        messages = load_json(path / "conversation.json")["messages"]
+        return {("user", m["content"].strip()) for m in messages if m["role"] == "user" and m["content"].strip()} | {
+            (a["role"], a["sha256"]) for a in load_json(path / "manifest.json").get("attachments", [])}
+
+    return bool(facts(root) - facts(Path(parent["path"])))
+
+
+def _reconsider_linked_packages(rows: list[dict[str, Any]], *, local: bool) -> None:
+    """Only a new, scoped plan can elect to reconsider a retained package."""
+    eligible = [r for r in rows if r["status"] == "pending" or local and r["status"] == "waiting_web_review"]
+    for row in rows:
+        if row["status"] != "needs_user":
+            continue
+        candidates = [{k: item[k] for k in ("package_id", "package_sha256", "manifest_sha256", "study_date", "path")}
+                      for item in eligible if _new_supplement(row, item)]
+        if candidates:
+            row.update(status="pending", reason="new_bound_supplement_requires_review", reconsideration=candidates)
+
+
+def _check_reconsidered_actions(rows: dict[str, dict[str, Any]], actions_doc: dict[str, Any]) -> None:
+    for action in actions_doc.get("actions", []):
+        refs = {ref["package_id"] for ref in action["evidence_refs"]}
+        for pid in refs:
+            if supplements := rows.get(pid, {}).get("reconsideration"):
+                if not refs.intersection(s["package_id"] for s in supplements):
+                    raise ValidationError("reconsidered action must cite its new bound evidence")
+
+
 def build_backlog_plan(
     state_dir: Path,
     repo_root: Path,
@@ -1539,7 +1652,7 @@ def build_backlog_plan(
         raise ValidationError("package subset contains an invalid English package id")
     all_rows = _all_local_package_rows(state_root, subset)
     all_rows.extend(
-        _postformal_support_debt_rows(
+        _postformal_debt_rows(
             state_root,
             existing_ids={row["package_id"] for row in all_rows},
             wanted=subset,
@@ -1594,6 +1707,7 @@ def build_backlog_plan(
     if only_today:
         rows = [row for row in rows if row["study_date"] == cutoff]
     rows.sort(key=lambda row: (row["study_date"], row["package_id"]))
+    _reconsider_linked_packages(rows, local=local_authoring or bool(local_review_id))
     if local_authoring and any(row["status"] in {"pending", "waiting_web_review"} for row in rows):
         from .local_review import local_worklist
         worklist = local_worklist(state_root, rows, cutoff, persist=persist)
@@ -1821,8 +1935,6 @@ def _ensure_support_refresh(
             writer_receipt_path=writer_receipt_path,
             receipt_path=receipt_path,
         )
-        from .sentence_visuals import refresh_after_support
-        refresh_after_support(repo, state_root, writer_receipt)
         return receipt_path, receipt
     preflight_path = Path(str(writer_receipt.get("support_preflight_receipt_path") or ""))
     if (preflight_path.is_symlink() or not preflight_path.is_file()
@@ -1871,20 +1983,6 @@ def _check_batch_scope(
             raise ValidationError("batch package binding differs from the backlog plan")
 
 
-def _support_refresh_status(day_results: list[dict[str, Any]]) -> str:
-    if not day_results:
-        return "NOOP_NO_PACKAGES"
-    errors = [error for day in day_results for error in day["errors"]]
-    if any(error.startswith("support_refresh_failed:") for error in errors):
-        return "PENDING"
-    if not any(day["support_status"] == "PASS" and day["support_refresh_receipt_path"]
-               for day in day_results):
-        return "NOT_RUN"
-    if any(not error.startswith("archive_failed:") for error in errors):
-        return "PENDING"
-    return "PASS"
-
-
 def _legacy_plan_hint(state: Path, manifest: dict[str, Any]) -> str:
     """Find a matching historical plan for inspection only. No guess authorizes a retry."""
     candidates = []
@@ -1907,6 +2005,66 @@ def _legacy_plan_hint(state: Path, manifest: dict[str, Any]) -> str:
     if len(candidates) == 1:
         return f"inspect matching plan (origin unconfirmed): {candidates[0]}"
     return f"verify the original plan for {manifest['batch_id']} under {state / 'backlog/plans'}"
+
+
+def _archive_resume_scope(
+    state: Path, plan: dict[str, Any], binding: tuple[Path, Path], rows: dict[str, dict[str, Any]],
+) -> set[str]:
+    """A rebuilt plan may omit fully consumed siblings, never outstanding work."""
+    manifest_path, writer_path = binding
+    manifest, receipt = load_json(manifest_path), load_json(writer_path)
+    completed = {pid for pid, status in receipt["package_dispositions"].items() if status == "completed"}
+    omitted = completed - rows.keys()
+    if not omitted or plan["selection"]["package_ids"]:
+        _check_batch_scope(manifest, rows, completed_ids=completed)
+        return completed
+
+    remaining = completed - omitted
+    _check_batch_scope(manifest, rows, completed_ids=remaining)
+    authorization = receipt.get("authorization")
+    origin = authorization.get("origin") if isinstance(authorization, dict) else None
+    if not isinstance(origin, dict) or origin.get("command") != "run-backlog":
+        raise ValidationError("unproven backlog origin; " + _legacy_plan_hint(state, manifest))
+    from .writer import _validated_origin
+    try:
+        day = manifest["study_date"]
+        archive_path = state / "receipts/archive" / day / f"{manifest['batch_id']}.json"
+        archived = load_json(archive_path)
+        if (archived["writer_receipt_path"] != str(writer_path)
+                or archived["writer_receipt_sha256"] != file_sha256(writer_path)
+                or archived["manifest_sha256"] != file_sha256(manifest_path)):
+            raise ValidationError("archive belongs to another writer closeout")
+        documents = {doc["package_id"]: doc for doc in manifest["package_documents"]}
+        overrides = {}
+        for pid in omitted:
+            proof = _trusted_consumed_pointer(state, day, pid, documents[pid]["package_sha256"])
+            if not proof or proof["archive_receipt_path"] != str(archive_path):
+                raise ValidationError("omitted package lacks matching verified cleanup")
+            # The consumed-pointer check verifies this exact canonical archive location.
+            overrides[pid] = Path(archived["archive_root"]) / archived["subject_relative_root"] / day / pid
+        verified = validate_canonical_writer_closeout(
+            state, writer_path, expected_manifest_path=manifest_path, package_root_overrides=overrides)
+        if verified != (receipt, manifest):
+            raise ValidationError("writer closeout changed during verification")
+        if _validated_origin(manifest, origin) != origin:
+            raise ValidationError("original plan bytes differ")
+    except (OSError, ValueError, KeyError, TypeError, AuthorizationError, ValidationError) as exc:
+        raise ValidationError(f"{exc}; inspect original plan: {origin.get('plan_path')}") from exc
+    return remaining
+
+
+def _support_refresh_status(day_results: list[dict[str, Any]]) -> str:
+    if not day_results:
+        return "NOOP_NO_PACKAGES"
+    errors = [error for day in day_results for error in day["errors"]]
+    if any(error.startswith("support_refresh_failed:") for error in errors):
+        return "PENDING"
+    if not any(day["support_status"] == "PASS" and day["support_refresh_receipt_path"]
+               for day in day_results):
+        return "NOT_RUN"
+    if any(not error.startswith("archive_failed:") for error in errors):
+        return "PENDING"
+    return "PASS"
 
 
 def execute_backlog_plan(
@@ -2018,37 +2176,51 @@ def execute_backlog_plan(
                 continue
             resumed.add(binding)
             try:
-                dispositions = load_json(binding[1])["package_dispositions"]
-                completed_ids = {pid for pid, disposition in dispositions.items() if disposition == "completed"}
-                scoped_manifest = load_json(binding[0])
-                if completed_ids - current_rows.keys() and not plan["selection"]["package_ids"]:
-                    raise ValidationError("unproven backlog origin; " + _legacy_plan_hint(state_root, scoped_manifest))
-                _check_batch_scope(scoped_manifest, current_rows, completed_ids=completed_ids)
+                completed_ids = _archive_resume_scope(state_root, plan, binding, current_rows)
             except (OSError, ValueError, KeyError, TypeError, ValidationError) as exc:
                 result["errors"].append(f"resume_scope_failed:{type(exc).__name__}:{exc}")
                 continue
             result["would_resume"].extend(pid for pid in completed_ids if current_rows[pid]["status"] == "archive_pending")
             if not apply:
                 continue
-            try:
-                support_path, support_receipt = _ensure_support_refresh(
-                    state_root,
-                    repo,
-                    study_date=study_date,
-                    manifest_path=binding[0],
-                    writer_receipt_path=binding[1],
-                    support_provider=support_provider,
-                    support_dir=support_dir,
-                )
-                result["support_refresh_receipt_path"] = (
-                    str(support_path) if support_path is not None else None
-                )
-                result["support_status"] = support_receipt["status"]
-            except Exception as exc:
-                result["errors"].append(
-                    f"support_refresh_failed:{type(exc).__name__}:{exc}"
-                )
-                continue
+            components = {current_rows[pid].get("pending_component") for pid in completed_ids
+                          if current_rows[pid]["status"] == "archive_pending"}
+            archive_steps = {"display_assets", "archive", "locator", "cleanup"}
+            if components - archive_steps - {"support_refresh"}:
+                # Resume a local teaching or seal failure without re-entering
+                # support, copy, locator, cleanup or optional delivery.
+                from .publication import complete_formal_closeout
+                try:
+                    closed = load_json(binding[1])
+                    archived = retry_archived_publication(
+                        state_root, repo, closed, writer_receipt_path=binding[1])
+                    quality = (archived["publication"] if archived is not None
+                               else complete_formal_closeout(repo, state_root, closed))
+                    result["local_quality"] = quality["local_quality"]
+                    result["evening_feedback"] = quality.get("evening_feedback")
+                    if quality["local_quality"]["status"] != "VERIFIED_CURRENT":
+                        continue
+                    remaining = [_current_state_for_planned_row(state_root, rows_by_id[pid]) for pid in completed_ids]
+                    components = {r["pending_component"] for r in remaining if r["status"] == "archive_pending"}
+                    if not components:
+                        continue
+                except Exception as exc:
+                    result["errors"].append(f"local_closeout_failed:{type(exc).__name__}:{exc}")
+                    continue
+            if "support_refresh" in components:
+                try:
+                    support_path, support_receipt = _ensure_support_refresh(
+                        state_root, repo, study_date=study_date, manifest_path=binding[0],
+                        writer_receipt_path=binding[1], support_provider=support_provider, support_dir=support_dir,
+                    )
+                    result["support_refresh_receipt_path"] = str(support_path) if support_path else None
+                    result["support_status"] = support_receipt["status"]
+                    remaining = [_current_state_for_planned_row(state_root, rows_by_id[pid]) for pid in completed_ids]
+                    if not any(r.get("pending_component") in archive_steps for r in remaining):
+                        continue
+                except Exception as exc:
+                    result["errors"].append(f"support_refresh_failed:{type(exc).__name__}:{exc}")
+                    continue
             if archive:
                 try:
                     archive_receipt = archive_committed_batch(
@@ -2122,6 +2294,7 @@ def execute_backlog_plan(
             continue
         try:
             actions_doc = load_json(actions_path)
+            _check_reconsidered_actions(current_rows, actions_doc)
             existing = _existing_closeout_for_batch(
                 state_root,
                 manifest,
@@ -2214,6 +2387,8 @@ def execute_backlog_plan(
                     actions_path=actions_path,
                     apply=True,
                     authorization=manifest["batch_id"],
+                    authorization_origin={"command": "run-backlog", "id": plan["plan_id"],
+                                          "plan_path": str(plan_path.resolve())},
                     support_preflight_path=preflight_path,
                 )
                 apply_invocations.append(writer_receipt["receipt_id"])
@@ -2321,6 +2496,17 @@ def _current_state_for_planned_row(state_dir: Path, planned: dict[str, Any]) -> 
         )
         if row["status"] == "failed":
             return row
+        if (row["status"] == "needs_user" and planned["status"] == "pending" and planned.get("reconsideration")
+                and row["trusted_closeouts"] == planned.get("trusted_closeouts")):
+            try:
+                if not all(
+                    Path(item["path"]) == state_dir.resolve() / "packages" / study_date / item["package_id"]
+                    and _new_supplement(row, item) for item in planned["reconsideration"]
+                ):
+                    raise ValidationError("supplement binding mismatch")
+            except _EVIDENCE_ERRORS:
+                return {**planned, "status": "failed", "reason": "planned_supplement_binding_changed"}
+            row.update(status="pending", reason=planned["reason"], reconsideration=planned["reconsideration"])
         if (row["package_sha256"] != planned["package_sha256"]
                 or (planned.get("path") and row["path"] != planned["path"])
                 or (planned.get("manifest_sha256") and row["manifest_sha256"] != planned["manifest_sha256"])

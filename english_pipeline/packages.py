@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import mimetypes
 import os
@@ -81,6 +82,10 @@ def _coordinated_lock(path: Path, *, deadline: float | None = None) -> Iterable[
     try:
         with exclusive_lock(path, deadline=deadline):
             yield path
+    except TimeoutError as exc:
+        if deadline is None:
+            raise
+        raise SegmentCapturePending("local capture budget expired while waiting for the file lock") from exc
     finally:
         mutex.release()
 
@@ -88,6 +93,20 @@ def _coordinated_lock(path: Path, *, deadline: float | None = None) -> Iterable[
 def _check_deadline(deadline: float | None, package_id: str | None = None) -> None:
     if deadline is not None and time.monotonic() >= deadline:
         raise SegmentCapturePending("local capture budget expired; preserve the exact segment for recovery", package_id=package_id)
+
+
+def _checked_file_sha256(path: Path, deadline: float | None) -> str:
+    if deadline is None:
+        return file_sha256(path)
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        while True:
+            _check_deadline(deadline)
+            chunk = handle.read(1024 * 1024)
+            _check_deadline(deadline)
+            if not chunk:
+                return digest.hexdigest()
+            digest.update(chunk)
 
 
 def _write_immutable(path: Path, payload: bytes) -> None:
@@ -187,6 +206,24 @@ def _validate_attachment_links(messages: list[dict[str, Any]], attachments: Any)
         sequence = by_id[attachment_id].get("message_sequence")
         if sequence is not None and sequence not in sequences:
             raise ValidationError(f"attachment {attachment_id} message_sequence conflicts with attachment_refs")
+    originals = {row["sha256"] for row in attachments
+                 if "derivation" not in row and isinstance(row.get("sha256"), str)}
+    for row in attachments:
+        if "derivation" not in row:
+            continue
+        data = row["derivation"]
+        if (row.get("role") != "other_attachment" or not isinstance(data, dict)
+                or not isinstance(row.get("sha256"), str) or row["sha256"] in originals
+                or set(data) - {"kind", "source_sha256", "page", "purpose"}
+                or data.get("kind") not in ("machine_transcript", "uncertainty_note")
+                or ("page" in data and (type(data["page"]) is not int or data["page"] < 1))
+                or ("purpose" in data and (not isinstance(data["purpose"], str) or not data["purpose"].strip()))):
+            raise ValidationError("invalid derived attachment provenance")
+        if "source_sha256" in data:
+            digest = data["source_sha256"]
+            if (not isinstance(digest, str) or not _SHA256_RE.fullmatch(digest)
+                    or digest == row.get("sha256") or digest not in originals):
+                raise ValidationError("derived attachment must reference the sealed original bytes")
 
 
 def _attachment_inputs(value: Any) -> list[dict[str, Any]]:
@@ -321,18 +358,25 @@ def _normalize_previous_token(value: Any) -> tuple[dict[str, Any] | None, str | 
     return json.loads(json.dumps(value)), object_sha256(value)
 
 
-def _frontier_log_paths(state_dir: Path, thread_ref_sha256: str) -> list[Path]:
-    return sorted(
-        (state_dir / "segment-frontier").glob(
-            f"[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]/{thread_ref_sha256}.jsonl"
-        )
-    )
+def _frontier_log_paths(state_dir: Path, thread_ref_sha256: str, *, deadline: float | None = None) -> list[Path]:
+    paths = []
+    for day in (state_dir / "segment-frontier").glob("[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]"):
+        _check_deadline(deadline)
+        path = day / f"{thread_ref_sha256}.jsonl"
+        if path.is_file():
+            paths.append(path)
+    return sorted(paths)
 
 
 def _validate_frontier_package_binding(
     state_dir: Path,
     event: dict[str, Any],
+    *, deadline: float | None = None,
 ) -> None:
+    _check_deadline(deadline)
+    if (not _PACKAGE_ID_RE.fullmatch(str(event.get("package_id", "")))
+            or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(event.get("study_date", "")))):
+        raise SegmentCapturePending("segment frontier package or day identity is invalid")
     package_root = (
         state_dir / "packages" / str(event.get("study_date", ""))
         / str(event.get("package_id", ""))
@@ -350,17 +394,24 @@ def _validate_frontier_package_binding(
                 expected_package_sha256=str(event.get("package_sha256", "")),
                 expected_manifest_sha256=str(event.get("manifest_sha256", "")),
             )
-        manifest = validate_conversation_package(effective_root)
-        receipt = read_package_receipt(effective_root)
-    except (OSError, ValueError, json.JSONDecodeError, ValidationError) as exc:
+        manifest = validate_conversation_package(effective_root, deadline=deadline)
+        _check_deadline(deadline)
+        receipt = load_json(effective_root / "receipt.json")
+        _check_deadline(deadline)
+        if receipt.get("schema_version") != PACKAGE_RECEIPT_SCHEMA_VERSION:
+            raise ValidationError("the linked receipt is not a v2 segment")
+    except SegmentCapturePending:
+        raise
+    except (OSError, ValueError, KeyError, TypeError, ValidationError) as exc:
         raise SegmentCapturePending(
             f"segment frontier package cannot be revalidated: {package_root}",
             package_id=str(event.get("package_id") or "") or None,
         ) from exc
     expected = {
         "package_id": manifest["package_id"],
+        "study_date": manifest["study_date"],
         "package_sha256": manifest["package_canonical_sha256"],
-        "manifest_sha256": file_sha256(effective_root / "manifest.json"),
+        "manifest_sha256": receipt["manifest_sha256"],
         "segment_key": manifest.get("segment_key"),
         "request_sha256": manifest.get("request_sha256"),
         "thread_ref_sha256": manifest.get("thread_ref_sha256"),
@@ -376,26 +427,30 @@ def _validate_frontier_package_binding(
         )
 
 
-def _load_frontier_events(state_dir: Path, thread_ref_sha256: str) -> list[dict[str, Any]]:
+def _load_frontier_events(state_dir: Path, thread_ref_sha256: str, *, deadline: float | None = None) -> list[dict[str, Any]]:
     events: list[dict[str, Any]] = []
     prior_sha: str | None = None
     seen_keys: dict[str, str] = {}
-    for path in _frontier_log_paths(state_dir, thread_ref_sha256):
-        with path.open(encoding="utf-8") as handle:
+    for path in _frontier_log_paths(state_dir, thread_ref_sha256, deadline=deadline):
+        _check_deadline(deadline)
+        with path.open("rb") as handle:
             for line_number, line in enumerate(handle, start=1):
-                if not line.endswith("\n"):
+                _check_deadline(deadline)
+                if not line.endswith(b"\n"):
                     raise SegmentCapturePending(
                         f"segment frontier has an incomplete final record: {path}:{line_number}"
                     )
                 try:
                     event = json.loads(line)
-                except json.JSONDecodeError as exc:
+                except ValueError as exc:
                     raise SegmentCapturePending(
                         f"segment frontier record is invalid JSON: {path}:{line_number}"
                     ) from exc
-                if not isinstance(event, dict) or event.get("schema_version") != SEGMENT_FRONTIER_SCHEMA_VERSION:
+                if (not isinstance(event, dict) or event.get("schema_version") != SEGMENT_FRONTIER_SCHEMA_VERSION
+                        or event.get("event_type") != "segment_committed" or event.get("formal_write_count") != 0
+                        or event.get("background_processing") != "none"):
                     raise SegmentCapturePending("segment frontier schema_version mismatch")
-                if event.get("thread_ref_sha256") != thread_ref_sha256:
+                if event.get("thread_ref_sha256") != thread_ref_sha256 or event.get("study_date") != path.parent.name:
                     raise SegmentCapturePending("segment frontier thread binding mismatch")
                 token = event.get("continuation_token")
                 if not isinstance(token, dict) or object_sha256(token) != event.get("token_sha256"):
@@ -408,10 +463,12 @@ def _load_frontier_events(state_dir: Path, thread_ref_sha256: str) -> list[dict[
                     raise SegmentCapturePending("segment frontier segment binding is invalid")
                 if key in seen_keys:
                     raise SegmentCapturePending("segment frontier repeats a segment_key")
-                _validate_frontier_package_binding(state_dir, event)
+                _validate_frontier_package_binding(state_dir, event, deadline=deadline)
+                _check_deadline(deadline)
                 seen_keys[key] = request_sha
                 prior_sha = event["token_sha256"]
                 events.append(event)
+    _check_deadline(deadline)
     return events
 
 
@@ -462,13 +519,19 @@ def _require_projection_matches(
     state_dir: Path,
     thread_ref_sha256: str,
     events: list[dict[str, Any]],
+    *, deadline: float | None = None,
 ) -> None:
+    _check_deadline(deadline)
     path = _current_projection_path(state_dir)
     if not events:
         if path.is_file():
-            _load_current_projection(state_dir)
+            current = _load_current_projection(state_dir)
+            _check_deadline(deadline)
+            if thread_ref_sha256 in current["threads"]:
+                raise SegmentCapturePending("segment frontier history is unavailable for the projected thread")
         return
     current = _load_current_projection(state_dir)
+    _check_deadline(deadline)
     if current["threads"].get(thread_ref_sha256) != _projection_entry(events[-1]):
         raise SegmentCapturePending(
             "segment frontier current projection is missing or stale; run recover-segment-gate"
@@ -480,26 +543,20 @@ def _write_current_projection(
     thread_ref_sha256: str,
     event: dict[str, Any],
     *,
-    allow_reset: bool = False,
+    deadline: float | None = None,
 ) -> None:
-    try:
+    # Multiple independent thread locks still share this one projection file.
+    with _coordinated_lock(state_dir / "locks" / "segment-frontier" / "current.lock", deadline=deadline):
+        _check_deadline(deadline)
         current = _load_current_projection(state_dir)
-    except SegmentCapturePending:
-        if not allow_reset:
-            raise
-        current = {
-            "schema_version": SEGMENT_FRONTIER_CURRENT_SCHEMA_VERSION,
-            "updated_at": None,
-            "threads": {},
-            "formal_write_count": 0,
-            "background_processing": "none",
-        }
-    current["threads"][thread_ref_sha256] = _projection_entry(event)
-    current["updated_at"] = utc_now()
-    atomic_write_json(_current_projection_path(state_dir), current)
-    reread = _load_current_projection(state_dir)
-    if reread["threads"].get(thread_ref_sha256) != _projection_entry(event):
-        raise SegmentCapturePending("segment frontier current projection verification failed")
+        _check_deadline(deadline)
+        if current["threads"].get(thread_ref_sha256) != _projection_entry(event):
+            current["threads"][thread_ref_sha256] = _projection_entry(event)
+            current["updated_at"] = utc_now()
+            atomic_write_json(_current_projection_path(state_dir), current)
+            _check_deadline(deadline)
+        _require_projection_matches(state_dir, thread_ref_sha256, [event], deadline=deadline)
+        _check_deadline(deadline)
 
 
 def _append_frontier_event(state_dir: Path, event: dict[str, Any]) -> Path:
@@ -585,22 +642,41 @@ def create_conversation_package(
                 dates.append(stamp.astimezone(ZoneInfo("Asia/Shanghai")).date().isoformat())
         if study_date != capture_date and (not dates or min(dates) != study_date):
             raise ValidationError("original unit study_date must match its actual message timestamps")
-    elif study_date != capture_date:
-        identity_source = source["identity"]
-        supplements = identity_source.get("supplement_of")
-        web = identity_source.get("web_result", {})
+    identity_source = source["identity"]
+    supplements = identity_source.get("supplement_of")
+    web = identity_source.get("web_result", {})
+    dated_return = study_date != capture_date and (not independent or supplements is not None
+                   or isinstance(web, dict) and web.get("origin") in ("project-A", "project-E"))
+    if dated_return:
         if (not isinstance(supplements, list) or not supplements or len(supplements) > 128
-                or not isinstance(web, dict) or web.get("origin") not in {"project-A", "project-E"}):
+                or not isinstance(web, dict) or set(web) != {"origin", "task_id", "source_commit"}
+                or web["origin"] not in ("project-A", "project-E")
+                or not isinstance(web["task_id"], str) or not web["task_id"].strip()
+                or not isinstance(web["source_commit"], str)
+                or not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", web["source_commit"])):
             raise ValidationError("a different original study date requires an exact A-return supplement binding")
         for original in supplements:
             if not isinstance(original, dict) or set(original) != {"package_id", "package_sha256"} or not _PACKAGE_ID_RE.fullmatch(str(original.get("package_id", ""))):
                 raise ValidationError("original supplement package identity is invalid")
             original_root = resolved_state / "packages" / study_date / original["package_id"]
-            original_manifest = validate_conversation_package(original_root)
+            original_manifest = validate_conversation_package(original_root, deadline=deadline)
+            original_source = original_manifest.get("source_identity", {})
             if (original_manifest["package_canonical_sha256"] != original["package_sha256"]
                     or original_manifest["study_date"] != study_date
-                    or original_manifest.get("source_identity", {}).get("source_id") != identity_source.get("source_id")):
+                    or original_source.get("source_id") != identity_source.get("source_id")):
                 raise ValidationError("A-return supplement differs from the original local package")
+            # Older sources can lack a path or version. Compare every shared
+            # pin without filling gaps or rewriting the source as it was sealed.
+            for field in ("source_hash", "source_article"):
+                prior, supplied = original_source.get(field), identity_source.get(field)
+                if prior in (None, "") or supplied in (None, ""):
+                    continue
+                if not isinstance(prior, str) or not isinstance(supplied, str):
+                    raise ValidationError(f"invalid supplement {field}")
+                if field == "source_hash":
+                    prior, supplied = prior.removeprefix("sha256:"), supplied.removeprefix("sha256:")
+                if prior != supplied:
+                    raise ValidationError(f"supplement {field} differs from the original local package")
             if original_manifest.get("thread_ref_sha256") == thread_ref_sha256:
                 raise ValidationError("A-return supplement uses its own stable processing thread, not the original learning thread")
     expected_attachments = request.get("expected_attachment_roles", [])
@@ -637,10 +713,30 @@ def create_conversation_package(
         }
         if item.get("message_sequence") is not None:
             descriptor["message_sequence"] = item["message_sequence"]
+        if "derivation" in item:
+            descriptor["derivation"] = item["derivation"]
         attachment_descriptors.append(descriptor)
         attachment_payloads.append((relative, data))
 
     _validate_attachment_links(messages, attachment_descriptors)
+    for row in attachment_descriptors:
+        if "derivation" in row:
+            missing_fields.extend(f"attachments.{row['attachment_id']}.derivation.{field}"
+                                  for field in ("source_sha256", "page", "purpose")
+                                  if field not in row["derivation"])
+    missing_fields = sorted(set(missing_fields))
+    if dated_return:
+        artifacts = [row for row in attachment_descriptors
+                     if row["role"] == "other_attachment" and row["bytes"] and "derivation" not in row]
+        if web["origin"] == "project-E":
+            # The native return ID is derived from the exact downloaded ZIP.
+            artifacts = [row for row in artifacts if "EN-RETURN-" + row["sha256"][:24].upper() == web["task_id"]]
+        elif "downloaded_result_sha256" in identity_source:
+            artifacts = [row for row in artifacts if row["sha256"] == identity_source["downloaded_result_sha256"]]
+        elif len(artifacts) > 1:
+            raise ValidationError("multiple attachments require the downloaded_result_sha256 of the original result")
+        if not artifacts:
+            raise ValidationError("a dated supplement requires the original downloaded result attachment bytes")
     conversation = {
         "schema_version": CONVERSATION_SCHEMA_VERSION,
         "messages": messages,
@@ -785,8 +881,8 @@ def create_conversation_package(
                                   "replayed": replayed, "segment_gate_status": "ready"}
     thread_lock = resolved_state / "locks" / "segment-frontier" / f"{thread_ref_sha256}.lock"
     with _coordinated_lock(thread_lock, deadline=deadline):
-        events = _load_frontier_events(resolved_state, thread_ref_sha256)
-        _require_projection_matches(resolved_state, thread_ref_sha256, events)
+        events = _load_frontier_events(resolved_state, thread_ref_sha256, deadline=deadline)
+        _require_projection_matches(resolved_state, thread_ref_sha256, events, deadline=deadline)
         _check_deadline(deadline, package_id)
         by_segment = {event["segment_key"]: event for event in events}
         existing_event = by_segment.get(segment_key)
@@ -807,8 +903,7 @@ def create_conversation_package(
                     package_id=existing_event["package_id"], expected_package_sha256=existing_event["package_sha256"],
                     expected_manifest_sha256=existing_event["manifest_sha256"],
                 )
-            validate_conversation_package(existing_root)
-            replay = read_package_receipt(existing_root)
+            replay = read_package_receipt(existing_root, deadline=deadline)
             replay.update(
                 {
                     "status": "idempotent_noop",
@@ -853,7 +948,7 @@ def create_conversation_package(
                 "segment frontier appended but current projection was not updated",
                 package_id=package_id,
             )
-        _write_current_projection(resolved_state, thread_ref_sha256, event)
+        _write_current_projection(resolved_state, thread_ref_sha256, event, deadline=deadline)
         ready = dict(stored_receipt)
         ready["segment_gate_status"] = "ready"
         ready["frontier_path"] = str(
@@ -880,7 +975,7 @@ def _seal_package(
                 _write_immutable(staging / relative, data)
             _write_immutable(staging / "manifest.json", manifest_bytes)
             _write_immutable(staging / "receipt.json", _json_bytes(receipt))
-            validate_conversation_package(staging)
+            validate_conversation_package(staging, deadline=deadline)
             _check_deadline(deadline, package_id)
             os.rename(staging, package_root)
             parent_fd = os.open(package_root.parent, os.O_RDONLY)
@@ -892,13 +987,14 @@ def _seal_package(
             if staging.exists():
                 shutil.rmtree(staging)
             raise
-    stored = read_package_receipt(package_root)
+    stored = read_package_receipt(package_root, deadline=deadline)
     if stored["package_sha256"] != receipt["package_sha256"] or stored["request_sha256"] != receipt["request_sha256"]:
         raise IdempotencyConflict(f"package request binding collision for {package_id}")
     return stored
 
 
-def validate_conversation_package(package_root: Path) -> dict[str, Any]:
+def validate_conversation_package(package_root: Path, *, deadline: float | None = None) -> dict[str, Any]:
+    _check_deadline(deadline)
     package_root = package_root.resolve(strict=True)
     if not package_root.is_dir():
         raise ValidationError(f"conversation package root is not a directory: {package_root}")
@@ -910,6 +1006,7 @@ def validate_conversation_package(package_root: Path) -> dict[str, Any]:
         if not path.is_file():
             raise ValidationError(f"conversation package file missing: {path.name}")
     manifest = load_json(manifest_path)
+    _check_deadline(deadline)
     if manifest.get("schema_version") != PACKAGE_SCHEMA_VERSION:
         raise ValidationError("conversation package schema_version mismatch")
     if manifest.get("subject") != "english" or not _PACKAGE_ID_RE.fullmatch(
@@ -922,21 +1019,31 @@ def validate_conversation_package(package_root: Path) -> dict[str, Any]:
     if not isinstance(files, dict) or "conversation.json" not in files or "source.json" not in files:
         raise ValidationError("conversation package files map is incomplete")
     for relative, descriptor in files.items():
-        if not isinstance(relative, str) or Path(relative).is_absolute() or ".." in Path(relative).parts:
+        _check_deadline(deadline)
+        if (not isinstance(descriptor, dict) or not isinstance(relative, str)
+                or Path(relative).is_absolute() or ".." in Path(relative).parts):
             raise ValidationError("conversation package contains unsafe file locator")
         path = (package_root / relative).resolve(strict=True)
         try:
             path.relative_to(package_root)
         except ValueError as exc:
             raise ValidationError("conversation package file escapes package root") from exc
-        if not path.is_file() or file_sha256(path) != descriptor.get("sha256"):
+        if not path.is_file() or _checked_file_sha256(path, deadline) != descriptor.get("sha256"):
             raise ValidationError(f"conversation package file drift: {relative}")
         if path.stat().st_size != descriptor.get("bytes"):
             raise ValidationError(f"conversation package byte count drift: {relative}")
     conversation = load_json(conversation_path)
+    _check_deadline(deadline)
     messages = _normalize_messages(conversation)
     _validate_attachment_links(messages, manifest.get("attachments", []))
+    if any("derivation" in row for row in manifest.get("attachments", [])):
+        for attachment in manifest["attachments"]:
+            component = files.get(attachment.get("path"), {})
+            if any(attachment.get(field) != component.get(field)
+                   for field in ("role", "sha256", "bytes")):
+                raise ValidationError("derived attachment differs from the sealed component")
     source = load_json(source_path)
+    _check_deadline(deadline)
     if source.get("schema_version") != SOURCE_SCHEMA_VERSION:
         raise ValidationError("conversation package source schema mismatch")
     expected_package_sha = object_sha256(
@@ -951,12 +1058,14 @@ def validate_conversation_package(package_root: Path) -> dict[str, Any]:
     if expected_package_sha != manifest.get("package_canonical_sha256"):
         raise ValidationError("conversation package canonical hash mismatch")
     receipt = load_json(receipt_path)
+    _check_deadline(deadline)
+    manifest_sha = _checked_file_sha256(manifest_path, deadline)
     if (
         receipt.get("schema_version")
         not in {PACKAGE_RECEIPT_SCHEMA_VERSION, LEGACY_PACKAGE_RECEIPT_SCHEMA_VERSION, UNIT_RECEIPT_SCHEMA_VERSION}
         or receipt.get("package_id") != manifest["package_id"]
         or receipt.get("package_sha256") != expected_package_sha
-        or receipt.get("manifest_sha256") != file_sha256(manifest_path)
+        or receipt.get("manifest_sha256") != manifest_sha
     ):
         raise ValidationError("conversation package receipt binding mismatch")
     if manifest.get("capture_mode") == "independent_unit" or receipt.get("schema_version") == UNIT_RECEIPT_SCHEMA_VERSION:
@@ -974,20 +1083,27 @@ def validate_conversation_package(package_root: Path) -> dict[str, Any]:
             raise ValidationError("independent unit receipt binding mismatch")
     if receipt.get("schema_version") == PACKAGE_RECEIPT_SCHEMA_VERSION:
         required_bindings = {
+            "study_date": manifest.get("study_date"),
             "segment_key": manifest.get("segment_key"),
             "request_sha256": manifest.get("request_sha256"),
             "thread_ref_sha256": manifest.get("thread_ref_sha256"),
             "captured_at": manifest.get("created_at"),
             "previous_token_sha256": manifest.get("previous_token_sha256"),
         }
-        if any(receipt.get(key) != value for key, value in required_bindings.items()):
+        if (any(key not in receipt or receipt[key] != value for key, value in required_bindings.items())
+                or not isinstance(receipt["segment_key"], str) or not receipt["segment_key"].strip()
+                or not _SHA256_RE.fullmatch(str(receipt["request_sha256"]))
+                or not _SHA256_RE.fullmatch(str(receipt["thread_ref_sha256"]))
+                or receipt.get("formal_write_count") != 0 or receipt.get("background_processing") != "none"):
             raise ValidationError("conversation package v2 segment binding mismatch")
         token = receipt.get("continuation_token")
+        _normalize_previous_token(token)
         if (
             not isinstance(token, dict)
+            or token.get("schema_version") != CONTINUATION_TOKEN_SCHEMA_VERSION
             or token.get("package_id") != manifest["package_id"]
             or token.get("package_sha256") != expected_package_sha
-            or token.get("manifest_sha256") != file_sha256(manifest_path)
+            or token.get("manifest_sha256") != manifest_sha
             or token.get("segment_key") != manifest.get("segment_key")
             or token.get("captured_at") != manifest.get("created_at")
             or token.get("thread_ref_sha256") != manifest.get("thread_ref_sha256")
@@ -995,13 +1111,15 @@ def validate_conversation_package(package_root: Path) -> dict[str, Any]:
             or object_sha256(token) != receipt.get("token_sha256")
         ):
             raise ValidationError("conversation package continuation token binding mismatch")
+    _check_deadline(deadline)
     return manifest
 
 
-def read_package_receipt(package_root: Path) -> dict[str, Any]:
+def read_package_receipt(package_root: Path, *, deadline: float | None = None) -> dict[str, Any]:
     """Validate a legacy chained receipt or an independent unit receipt."""
-    manifest = validate_conversation_package(package_root)
+    manifest = validate_conversation_package(package_root, deadline=deadline)
     receipt = load_json(package_root.resolve(strict=True) / "receipt.json")
+    _check_deadline(deadline)
     if receipt.get("schema_version") == LEGACY_PACKAGE_RECEIPT_SCHEMA_VERSION:
         receipt["captured_at"] = str(manifest.get("created_at") or "")
         if not receipt["captured_at"]:
@@ -1013,26 +1131,63 @@ def read_package_receipt(package_root: Path) -> dict[str, Any]:
 def _recoverable_v2_receipts(
     state_dir: Path,
     thread_ref_sha256: str,
-    *, deadline: float | None = None,
+    *, deadline: float | None = None, verified: set[tuple[str, str]] | None = None,
 ) -> list[dict[str, Any]]:
     receipts: list[dict[str, Any]] = []
-    for path in sorted((state_dir / "packages").glob("*/*/receipt.json")):
+    # An interrupted v2 seal can lack a valid receipt. Either independent
+    # thread binding identifies the candidate, even when its partner is broken.
+    for root in (state_dir / "packages").glob("*/*"):
         _check_deadline(deadline)
-        try:
-            raw = load_json(path)
-            if (
-                raw.get("schema_version") != PACKAGE_RECEIPT_SCHEMA_VERSION
-                or raw.get("thread_ref_sha256") != thread_ref_sha256
-            ):
-                continue
-            receipts.append(read_package_receipt(path.parent))
-        except (OSError, ValueError, json.JSONDecodeError, ValidationError):
+        if (not _PACKAGE_ID_RE.fullmatch(root.name)
+                or (verified is not None and (root.parent.name, root.name) in verified)):
             continue
+        try:
+            raw = load_json(root / "receipt.json")
+        except (OSError, ValueError):
+            raw = {}
+        _check_deadline(deadline)
+        if raw.get("schema_version") == LEGACY_PACKAGE_RECEIPT_SCHEMA_VERSION and "thread_ref_sha256" not in raw:
+            continue
+        if raw.get("schema_version") == UNIT_RECEIPT_SCHEMA_VERSION and raw.get("capture_mode") == "independent_unit":
+            continue
+        token = raw.get("continuation_token")
+        owner = raw.get("thread_ref_sha256")
+        if owner != thread_ref_sha256:
+            # An intact receipt for another thread does not authorize opening
+            # its source manifest. Consult the manifest only for broken receipts.
+            if (raw.get("schema_version") == PACKAGE_RECEIPT_SCHEMA_VERSION
+                    and isinstance(owner, str) and _SHA256_RE.fullmatch(owner)
+                    and isinstance(token, dict) and token.get("thread_ref_sha256") == owner
+                    and object_sha256(token) == raw.get("token_sha256")):
+                continue
+            try:
+                manifest = load_json(root / "manifest.json")
+            except (OSError, ValueError):
+                manifest = {}
+            _check_deadline(deadline)
+            if (manifest.get("capture_mode") == "independent_unit"
+                    or thread_ref_sha256 not in (manifest.get("thread_ref_sha256"),
+                                                  token.get("thread_ref_sha256") if isinstance(token, dict) else None)):
+                continue
+        try:
+            if (raw.get("schema_version") != PACKAGE_RECEIPT_SCHEMA_VERSION
+                    or raw.get("thread_ref_sha256") != thread_ref_sha256
+                    or raw.get("package_id") != root.name or raw.get("study_date") != root.parent.name):
+                raise ValidationError("invalid or missing named segment receipt")
+            receipt = read_package_receipt(root, deadline=deadline)
+            receipts.append(receipt)
+        except SegmentCapturePending:
+            raise
+        except (OSError, ValueError, TypeError, KeyError, ValidationError) as exc:
+            raise SegmentCapturePending(
+                "named thread has an unverifiable sealed package: " + root.name, package_id=root.name,
+            ) from exc
+    _check_deadline(deadline)
     return receipts
 
 
 def recover_segment_gate(state_dir: Path, *, thread_ref: str, deadline: float | None = None) -> dict[str, Any]:
-    """Precisely replay one thread's package/frontier chain and rebuild its projection."""
+    """Verify a named v2 chain before filling its missing append-only suffix."""
     _check_deadline(deadline)
     resolved_state = _validate_state_root(state_dir)
     if not isinstance(thread_ref, str) or not thread_ref.strip():
@@ -1040,65 +1195,69 @@ def recover_segment_gate(state_dir: Path, *, thread_ref: str, deadline: float | 
     thread_ref_sha256 = bytes_sha256(thread_ref.strip().encode("utf-8"))
     lock_path = resolved_state / "locks" / "segment-frontier" / f"{thread_ref_sha256}.lock"
     with _coordinated_lock(lock_path, deadline=deadline):
-        events = _load_frontier_events(resolved_state, thread_ref_sha256)
+        events = _load_frontier_events(resolved_state, thread_ref_sha256, deadline=deadline)
         existing_keys = {event["segment_key"]: event for event in events}
         current_sha = events[-1]["token_sha256"] if events else None
-        candidates = _recoverable_v2_receipts(resolved_state, thread_ref_sha256, deadline=deadline)
-        appended: list[str] = []
-        while True:
+        candidates = _recoverable_v2_receipts(
+            resolved_state, thread_ref_sha256, deadline=deadline,
+            verified={(event["study_date"], event["package_id"]) for event in events},
+        )
+        successors = {}
+        for receipt in candidates:
             _check_deadline(deadline)
-            eligible = [
-                receipt
-                for receipt in candidates
-                if receipt["segment_key"] not in existing_keys
-                and receipt["previous_token_sha256"] == current_sha
-            ]
-            if not eligible:
-                break
-            if len(eligible) > 1:
-                raise IdempotencyConflict(
-                    "multiple sealed packages claim the same thread frontier; manual audit required"
-                )
-            receipt = eligible[0]
             event = _frontier_event_from_receipt(receipt)
-            _append_frontier_event(resolved_state, event)
-            events.append(event)
+            prior = existing_keys.get(event["segment_key"])
+            if prior is not None:
+                if _projection_entry(prior) != _projection_entry(event):
+                    raise SegmentCapturePending("conflicting packages bind the same segment key")
+                continue
+            previous = event["previous_token_sha256"]
+            if previous in successors:
+                raise SegmentCapturePending("multiple sealed packages claim the same thread frontier")
+            successors[previous] = event
             existing_keys[event["segment_key"]] = event
-            current_sha = event["token_sha256"]
-            appended.append(event["segment_key"])
-        unresolved = [
-            receipt["package_id"]
-            for receipt in candidates
-            if receipt["segment_key"] not in existing_keys
-        ]
-        if unresolved:
-            raise SegmentCapturePending(
-                "sealed packages remain outside the recoverable continuation chain: "
-                + ", ".join(unresolved)
-            )
-        if events:
+
+        suffix = []
+        day = events[-1]["study_date"] if events else ""
+        while current_sha in successors:
             _check_deadline(deadline)
-            _write_current_projection(
-                resolved_state,
-                thread_ref_sha256,
-                events[-1],
-                allow_reset=True,
-            )
-            _require_projection_matches(resolved_state, thread_ref_sha256, events)
-        else:
-            current = _load_current_projection(resolved_state)
-            if thread_ref_sha256 in current["threads"]:
-                del current["threads"][thread_ref_sha256]
-                current["updated_at"] = utc_now()
-                atomic_write_json(_current_projection_path(resolved_state), current)
+            event = successors.pop(current_sha)
+            if event["study_date"] < day:
+                raise SegmentCapturePending("sealed continuation regresses the original study day")
+            day = event["study_date"]
+            suffix.append(event)
+            current_sha = event["token_sha256"]
+        if successors:
+            raise SegmentCapturePending("sealed packages remain outside the recoverable continuation chain: "
+                                        + ", ".join(row["package_id"] for row in successors.values()))
+        if not events and not suffix:
+            raise SegmentCapturePending("the named thread has no verifiable v2 boundary")
+        _check_deadline(deadline)
+        projected = _load_current_projection(resolved_state)["threads"].get(thread_ref_sha256)
+        _check_deadline(deadline)
+        if (isinstance(projected, dict) and projected.get("package_id")
+                and not any(projected["package_id"] == row["package_id"] for row in events + suffix)):
+            raise SegmentCapturePending("the projected package is absent from the named thread")
+        for event in suffix:
+            _check_deadline(deadline, event["package_id"])
+            _append_frontier_event(resolved_state, event)
+            _check_deadline(deadline, event["package_id"])
+        if suffix:
+            reread = _load_frontier_events(resolved_state, thread_ref_sha256, deadline=deadline)
+            if reread != events + suffix:
+                raise SegmentCapturePending("recovered frontier readback differs from the sealed chain")
+            events = reread
+        _check_deadline(deadline)
+        _write_current_projection(resolved_state, thread_ref_sha256, events[-1], deadline=deadline)
+        _check_deadline(deadline)
         return {
             "schema_version": "english_segment_gate_recovery_receipt_v1",
             "status": "PASS",
             "thread_ref_sha256": thread_ref_sha256,
             "frontier_event_count": len(events),
-            "appended_segment_keys": appended,
-            "current_token_sha256": events[-1]["token_sha256"] if events else None,
-            "continuation_token": events[-1]["continuation_token"] if events else None,
+            "appended_segment_keys": [row["segment_key"] for row in suffix],
+            "current_token_sha256": events[-1]["token_sha256"],
+            "continuation_token": events[-1]["continuation_token"],
             "current_projection_path": str(_current_projection_path(resolved_state)),
             "formal_write_count": 0,
             "background_processing": "none",
@@ -1592,6 +1751,21 @@ def validate_receipt_resolved_evidence(
         override = (package_root_overrides or {}).get(str(row.get("package_id")))
         if override is not None:
             row["path"] = str(override)
+    scoped = any("learning_event_scope" in row for row in effective_package_documents)
+    if scoped:
+        rows = receipt.get("action_results")
+        if (not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict)
+                or rows[0].get("result") not in {"applied", "skipped"}):
+            raise ValidationError("a single-event receipt requires exactly one applied or replayed action")
+        # The writer also calls this with only action_results during its
+        # pre-commit evidence check, before a final receipt exists.
+        if set(receipt) != {"action_results"}:
+            document = effective_package_documents[0]
+            authorization = receipt.get("authorization")
+            if (not isinstance(authorization, dict)
+                    or authorization.get("learning_event_scope") != document.get("learning_event_scope")
+                    or receipt.get("package_dispositions") != {document["package_id"]: "incomplete"}):
+                raise ValidationError("a single-event receipt must preserve its scope and leave the package open")
     for index, result in enumerate(receipt.get("action_results", []), start=1):
         if not isinstance(result, dict):
             raise ValidationError(f"writer receipt action result {index} is invalid")
@@ -1600,6 +1774,9 @@ def validate_receipt_resolved_evidence(
         recomputed = _resolve_evidence_refs(
             result.get("evidence_refs"), effective_package_documents, receipt_only=committed
         )
+        if scoped:
+            from .learning_state import validate_learning_scope
+            validate_learning_scope(effective_package_documents, recomputed, result=result)
         recomputed_bindings = [row["binding"] for row in recomputed]
         if result.get("resolved_evidence") != recomputed_bindings:
             raise ValidationError(

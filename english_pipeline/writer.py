@@ -23,6 +23,7 @@ from .learning_state import (
     serialize_learning_events, validate_learning_event,
 )
 from .media_sources import media_gaps, validate_media_sentences
+from .nightly import authorization_limits, frozen_batch_id
 from .packages import (
     evidence_texts,
     validate_canonical_writer_closeout,
@@ -113,7 +114,7 @@ def _cited_source(ref: dict, roots: dict[str, Path], sources: dict) -> dict:
 
 
 def _article_names(source: dict, label: str = "") -> tuple[str, ...]:
-    if source.get("source_kind") != "article":
+    if source.get("source_kind") not in ("article", "option", "question"):
         return ()
     declared = source.get("source_article")
     names = tuple(source[k] for k in ("source_id", "reference_id", "title") if isinstance(source.get(k), str))
@@ -124,16 +125,63 @@ def _article_names(source: dict, label: str = "") -> tuple[str, ...]:
                  if label.startswith(prefix) and n.startswith(prefix))
 
 
+def _question_quote(ref: dict, source: dict) -> bool:
+    """Only a bound stem or option can quote a split question, never a message synthesis."""
+    kind = source.get("source_kind")
+    options = source.get("options")
+    if kind not in ("question", "option") and not isinstance(options, (dict, list)):
+        return True
+    pointer = ref["binding"]["pointer"]
+    if not pointer.startswith("source.json#/identity/"):
+        return False
+    field = pointer.removeprefix("source.json#/identity/")
+    label = None
+    for key in ("option_label", "option_id", "unit_id", "sentence_id"):
+        if match := re.fullmatch(r"(?:Q[0-9]+-)?([A-D])", str(source.get(key, ""))):
+            label = match[1]
+            break
+    if field.startswith("options/"):
+        token = field.split("/")[1]
+        if isinstance(options, list):
+            option = options[int(token)]  # resolved by the package pointer validator
+            token = (option.get("label") if isinstance(option, dict) else None) or "ABCD"[int(token):int(token) + 1]
+        return (isinstance(token, str) and token in ("A", "B", "C", "D")
+                and (field.count("/") == 1 or (field.count("/") == 2 and field.endswith("/text")))
+                and (label is None or label == token))
+    if field in ("prompt", "stem", "question_stem"):
+        return kind != "option" and label is None
+    if field not in ("source_sentence", "option_text"):
+        return False
+    if isinstance(options, (dict, list)):
+        choices = options if isinstance(options, dict) else {
+            (item.get("label") if isinstance(item, dict) else None) or "ABCD"[index]: item
+            for index, item in enumerate(options[:4])
+        }
+        if label is not None or kind == "option":
+            return any((label is None or label == key) and ref["value"] ==
+                       (item.get("text") if isinstance(item, dict) else item) for key, item in choices.items())
+        stems = [source[k] for k in ("prompt", "stem", "question_stem") if k in source]
+        if stems:
+            return ref["value"] in stems
+    return True
+
+
 def _bank_insert_source(row: dict, refs: list[dict], roots: dict[str, Path], sources: dict) -> bool:
     """Bind the sentence to its declared source and identify a media-backed insert."""
     article = row["source_article"]
     if not isinstance(article, str) or not article.strip():
         raise ValidationError("master_bank_insert needs_user: missing source_article")
     matched = False
+    split_question = any((identity := _cited_source(ref, roots, sources)).get("source_kind") in ("question", "option")
+                         or isinstance(identity.get("options"), (dict, list)) for ref in refs)
     for ref in refs:
+        if split_question and ref["binding"]["resolved_role"] in {"assistant", "user"}:
+            continue
         if not any(row["source_sentence"] in text for text in evidence_texts([ref])):
             continue
         source = _cited_source(ref, roots, sources)
+        if not _question_quote(ref, source):
+            continue
         # Older captures without a canonical article path can use a display label.
         names = _article_names(source, article)
         if names and article not in names:
@@ -204,13 +252,93 @@ def _validate_sol_envelope(
     return package_roots
 
 
+def _review_effect(event: dict) -> str | None:
+    if {"writing", "writing_memory"} & event.keys() or event["kind"] not in {"answer", "review"}:
+        return None
+    if event["outcome"] == "incorrect" or event["reasoning_status"] == "invalid":
+        return "reactivate_for_review"
+    if event["outcome"] == "correct" and event["hint_dependence"] == "none" and event["reasoning_status"] == "valid":
+        return "independent_mastery_confirmed"
+    return None
+
+
+def _bank_targets(event: dict) -> set[str]:
+    return set(event["bank_ids"]) | {key[5:] for key in event["concept_ids"] if key.startswith("bank:")}
+
+
+def _authorize_actions(actions: list[dict], manifest: dict) -> dict:
+    """Check declared destinations, including review effects of mastery and learning writes."""
+    auth = manifest.get("authorization")
+    if not isinstance(auth, dict):
+        raise AuthorizationError("missing frozen writer authorization")
+    limits = authorization_limits(auth.get("scope"), auth.get("fields"), auth.get("targets"))
+    targets = limits.get("targets", {})
+    columns = limits.get("fields", {}).get("master_bank")
+
+    def permit(name, *keys):
+        if name not in limits["scope"] or (name in targets and any(k not in targets[name] for k in keys)):
+            raise AuthorizationError(f"action outside frozen {name} authorization")
+
+    for action in actions:
+        kind = action["action_type"]
+        if kind == "skip_duplicate":
+            continue
+        if kind in {"master_bank_insert", "master_bank_update"}:
+            row = action["row"] if kind == "master_bank_insert" else action["updates"]
+            permit("master_bank", action["record_id"] if kind == "master_bank_update" else row["item"])
+            if columns is not None and (set(row) - {"id"}) - set(columns):
+                raise AuthorizationError("bank field outside frozen authorization")
+        elif kind in {"sentence_pattern_append", "sentence_pattern_merge"}:
+            permit("sentence_patterns", action["existing_sp_id"] if kind == "sentence_pattern_merge"
+                   else action["fields"]["title"])
+        elif kind == "mastered_insert":
+            key = action["row"]["matched_id"] or action["row"]["item"]
+            permit("mastered_items", key)
+            permit("review_exclusion_ledger", key)
+        elif kind in {"review_exclusion_append", "review_reactivation_append"}:
+            permit("review_exclusion_ledger", action["bank_id"] or action["item"])
+        elif kind == "learning_event_append":
+            event = action["event"]
+            permit("learning_events", event["event_key"])
+            if _review_effect(event) and (bank_ids := _bank_targets(event)):
+                permit("review_exclusion_ledger", *bank_ids)
+        else:
+            raise AuthorizationError("no destination defined for formal action")
+    return limits
+
+
+def _validated_origin(manifest: dict, origin: dict | None) -> dict:
+    if origin is None:
+        return {"command": "apply-nightly", "id": manifest["batch_id"]}
+    if isinstance(origin, dict) and origin.get("command") == "run-day":
+        if origin.get("id") and origin["id"] == manifest.get("web_review_id"):
+            return {"command": "run-day", "id": origin["id"]}
+    if isinstance(origin, dict) and origin.get("command") == "run-backlog" and origin.get("plan_path"):
+        from .backlog import load_backlog_plan
+        plan = load_backlog_plan(Path(origin["plan_path"]))
+        approved = {(r["package_id"], r.get("package_sha256"), r.get("manifest_sha256"))
+                    for r in plan["packages"] if r["study_date"] == manifest["study_date"] and r["status"] != "failed"}
+        if (plan["plan_id"] == origin.get("id") and plan.get("local_review_id") == manifest.get("local_review_id")
+                and all((d["package_id"], d["package_sha256"], d["manifest_sha256"]) in approved
+                        for d in manifest["package_documents"])):
+            return {"command": "run-backlog", "id": plan["plan_id"], "plan_sha256": plan["plan_canonical_sha256"],
+                    "plan_path": plan["plan_path"], "plan_file_sha256": plan["plan_file_sha256"]}
+    raise AuthorizationError("writer authorization origin differs from the frozen review or plan")
+
+
 def _validate_fresh_actions(
     actions_doc: dict[str, Any],
     manifest: dict[str, Any],
     package_roots: dict[str, Path],
     repo_root: Path | None,
+    *, require_assets: bool = False,
 ) -> None:
     package_documents = manifest["package_documents"]
+    if any("learning_event_scope" in row for row in package_documents):
+        actions = actions_doc["actions"]
+        if (len(package_documents) != 1 or len(actions) != 1 or actions_doc["unresolved"] or not isinstance(actions[0], dict)
+                or actions[0].get("action_type") != "learning_event_append"):
+            raise ValidationError("scoped learning write requires exactly the authorized learning event")
     action_ids: set[str] = set()
     sources = {}
     for index, action in enumerate(actions_doc["actions"], start=1):
@@ -268,14 +396,28 @@ def _validate_fresh_actions(
             if "source_sentence" in updates:
                 sentence = updates["source_sentence"]
                 normalized = normalize_sentence(sentence) if isinstance(sentence, str) else ""
-                origins = [
-                    _article_names(_cited_source(ref, package_roots, sources)) for ref in refs
-                    if ref["binding"]["pointer"] == "source.json#/identity/source_sentence"
-                    and isinstance(ref["value"], str)
-                    and normalize_sentence(ref["value"]) == normalized
-                ]
-                if not normalized or not origins:
+                originals: dict[str, list[tuple[str, ...]]] = {}
+                for ref in refs:
+                    pointer = ref["binding"]["pointer"]
+                    if (pointer != "source.json#/identity/source_sentence"
+                            and not pointer.startswith("source.json#/identity/options/")):
+                        continue
+                    value = ref["value"]
+                    if not normalized or not isinstance(value, str) or normalize_sentence(value) != normalized:
+                        continue
+                    source = _cited_source(ref, package_roots, sources)
+                    if _question_quote(ref, source):
+                        originals.setdefault(value, []).append(_article_names(source))
+                if not originals:
                     raise ValidationError(f"{context} corrected source sentence must match the frozen source sentence")
+                # Normalize only for lookup. Keep the frozen proposal on disk untouched and always
+                # simulate, review and write the exact bytes of a uniquely identified original.
+                if sentence not in originals:
+                    if len(originals) != 1:
+                        raise ValidationError(f"{context} needs_user: corrected source sentence has multiple originals")
+                    sentence = next(iter(originals))
+                    action["updates"] = {**updates, "source_sentence": sentence}
+                origins = originals[sentence]
                 if all(origins):
                     action["_correction_sources"] = [label for names in origins for label in names if label]
             if "meaning" in updates:
@@ -339,7 +481,9 @@ def _validate_fresh_actions(
         )
         if not str(decision["item"]).strip() or not str(decision["target"]).strip():
             raise ValidationError(f"{context} needs target and item")
-    validate_media_sentences(actions_doc["actions"], package_roots)
+    if "authorization" in manifest and manifest.get("schema_version") == "english_nightly_manifest_v3":
+        _authorize_actions(actions_doc["actions"], manifest)
+    validate_media_sentences(actions_doc["actions"], package_roots, repo_root=repo_root, require_assets=require_assets)
     _require_exact_independent_tags(actions_doc)
 
 
@@ -471,6 +615,26 @@ def _merge_sp_card(text: str, existing_sp_id: str, additions: dict[str, Any]) ->
     return text[:start] + block + text[end:], block != original
 
 
+def _bind_corrections(changes: list[tuple[dict, str, str]], records: list[dict]) -> list[dict]:
+    """Only a new, evidence-sharing correction for this bank row can replace an old fact."""
+    bindings = []
+    for action, field, value in changes:
+        item_id = action["record_id"]
+        cited = [ref["binding"] for ref in action["_resolved_evidence"]
+                 if any(value in text for text in evidence_texts([ref]))]
+        for record in records:
+            event = record["event"]
+            if (event["kind"] == "correction" and item_id in _bank_targets(event)
+                    and value in event["correction"]
+                    and any(ref in cited for ref in record["evidence_refs"])):
+                bindings.append({"action_id": action["action_id"], "record_id": item_id,
+                                 "field": field, "event_id": record["event_id"]})
+                break
+        else:
+            raise ValidationError(f"corrected {field} needs a matching new correction event for the same bank row")
+    return bindings
+
+
 def _simulate(
     actions: list[dict[str, Any]],
     unresolved: list[dict[str, Any]],
@@ -482,6 +646,7 @@ def _simulate(
     learning_event_records: list[dict[str, Any]],
     study_date: str,
     dry_run: bool,
+    correction_bindings: list[dict] | None = None,
 ) -> tuple[
     list[dict[str, Any]], list[dict[str, Any]], str, list[dict[str, Any]],
     list[dict[str, Any]], int, int, list[dict[str, Any]],
@@ -495,6 +660,7 @@ def _simulate(
     safe_count = 0
     unresolved_count = 0
     counted: dict[tuple[str, ...], set[tuple[str, str]]] = {}
+    corrections: list[tuple[dict, str, str]] = []
 
     def claim_increase(action: dict, *target: str) -> None:
         # A citation may document several uses. Reordering or repeating it adds no new evidence.
@@ -559,6 +725,9 @@ def _simulate(
                 if not previous or (previous.isdecimal() and int(changes["appear_count"]) > int(previous)):
                     meaning = changes.get("meaning", str(matches[0].get("meaning", "")))
                     claim_increase(action, "bank", action["record_id"], meaning)
+            for field in ("meaning", "source_sentence"):
+                if field in changes:
+                    corrections.append((action, field, changes[field]))
             matches[0].update(changes)
             result["assigned_id"] = action["record_id"]
         elif kind == "mastered_insert":
@@ -667,28 +836,23 @@ def _simulate(
                 continue
             # Only actual learning evidence changes eligibility. A's proposal
             # acceptance/rejection is retained without inventing learner mastery.
-            if not ({"writing","writing_memory"} & event.keys()) and event["kind"] in {"answer", "review"}:
-                status_event = (
-                    "reactivate_for_review" if event["outcome"] == "incorrect" or event["reasoning_status"] == "invalid"
-                    else "independent_mastery_confirmed"
-                    if event["outcome"] == "correct" and event["hint_dependence"] == "none" and event["reasoning_status"] == "valid"
-                    else None
-                )
-                if status_event:
-                    affected = set(event["bank_ids"]) | {key[5:] for key in event["concept_ids"] if key.startswith("bank:")}
-                    for bank_row in master:
-                        if bank_row["id"] in affected:
-                            review_records.append(append_review_status_record(
-                                review_records, event_type=status_event, item=bank_row["item"], bank_id=bank_row["id"],
-                                study_date=parse_iso_date(event["observed_at"]),
-                                source_capture_event_ids=[ref["package_id"] for ref in action["evidence_refs"]],
-                                sentence_evidence=[{"learning_event_id": record["event_id"], "user_response": event["user_response"]}],
-                                reason=action["reason"],
-                                observed_at=event["observed_at"],
-                            ))
+            if status_event := _review_effect(event):
+                affected = _bank_targets(event)
+                for bank_row in master:
+                    if bank_row["id"] in affected:
+                        review_records.append(append_review_status_record(
+                            review_records, event_type=status_event, item=bank_row["item"], bank_id=bank_row["id"],
+                            study_date=parse_iso_date(event["observed_at"]),
+                            source_capture_event_ids=[ref["package_id"] for ref in action["evidence_refs"]],
+                            sentence_evidence=[{"learning_event_id": record["event_id"], "user_response": event["user_response"]}],
+                            reason=action["reason"],
+                            observed_at=event["observed_at"],
+                        ))
         safe_count += 1
         result.update(result="would_apply" if dry_run else "applied", message=action["reason"])
         results.append(result)
+    if correction_bindings is not None:
+        correction_bindings.extend(_bind_corrections(corrections, learning_records[len(learning_event_records):]))
     for decision in unresolved:
         unresolved_count += 1
         unresolved_result = {
@@ -768,6 +932,64 @@ def _append_journal(path: Path, receipt_id: str, event_type: str, data: dict[str
             os.close(directory_fd)
 
 
+def _restore_preimages(transaction: dict, paths: dict[str, Path], *, snapshot: dict | None = None) -> dict[str, str]:
+    """Validate the whole rollback before replacing anything, including the absent-file state."""
+    before = transaction["prehashes"]
+    proposed = transaction["proposed_hashes"]
+    existed = transaction.get("preexists")
+    if existed is not None and (not isinstance(existed, dict) or set(existed) != set(paths)
+            or any(type(v) is not bool for v in existed.values())):
+        raise ValidationError("invalid rollback file existence map")
+    if snapshot is not None:
+        if any(snapshot.get(name, {}).get("sha256") != digest for name, digest in before.items()):
+            raise ValidationError("rollback snapshot differs from the original formal hashes")
+        frozen = {k: row.get("exists", True) for k, row in snapshot.items() if k in paths}
+        if existed is not None and any(frozen[k] != existed[k] for k in frozen if "exists" in snapshot[k]):
+            raise ValidationError("rollback presence map differs from the frozen snapshot")
+        if existed is None and all("exists" in snapshot[k] for k in paths if k in {"learning_events", "review_exclusion_ledger"}):
+            existed = frozen
+    restore = {}
+    for name, path in paths.items():
+        backup = Path(transaction["preimages"][name])
+        if not backup.is_file() or file_sha256(backup) != before[name]:
+            raise ValidationError(f"recovery preimage missing or corrupt: {backup}")
+        current = _optional_file_sha256(path)
+        if current not in {before[name], proposed[name]}:
+            raise ValidationError(f"external drift during rollback: {name}")
+        # Old transactions have no presence map. Never infer that an empty file may be removed.
+        present = existed[name] if existed is not None else (before[name] != bytes_sha256(b"") or path.exists())
+        if not present and (name not in {"learning_events", "review_exclusion_ledger"}
+                            or before[name] != bytes_sha256(b"")):
+            raise ValidationError(f"invalid absent preimage: {name}")
+        if path.exists() == present and current == before[name]:
+            continue
+        if not present and (current != proposed[name] or proposed[name] == before[name]):
+            raise ValidationError(f"unexpected new ledger during rollback: {name}")
+        restore[name] = backup if present else None
+    for name, backup in restore.items():
+        if backup is not None:
+            atomic_write_bytes(paths[name], backup.read_bytes())
+        else:
+            paths[name].unlink()
+            directory = os.open(paths[name].parent, os.O_RDONLY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+    restored = {name: _optional_file_sha256(path) for name, path in paths.items()}
+    if restored != before or (existed is not None and existed != {k: p.exists() for k, p in paths.items()}):
+        raise ValidationError("recovery rollback differs from the original files")
+    return restored
+
+
+def _verify_csv(path: Path, header: list[str], expected: list[dict]) -> None:
+    rows = read_csv(path, header)
+    if len(rows) != len(expected) or any(
+            row[key] != ("" if original[key] is None else str(original[key]))
+            for row, original in zip(rows, expected) for key in header):
+        raise ValidationError(f"written CSV rows differ from the validated proposal: {path.name}")
+
+
 def apply_nightly(
     state_dir: Path,
     repo_root: Path,
@@ -777,6 +999,7 @@ def apply_nightly(
     apply: bool = False,
     authorization: str | None = None,
     authorized_at: str | None = None,
+    authorization_origin: dict[str, str] | None = None,
     support_preflight_path: Path | None = None,
     fault_after_replacements: int | None = None,
     fault_after_commit: bool = False,
@@ -819,7 +1042,17 @@ def apply_nightly(
                 raise ValidationError("committed action set has different bytes")
             return committed
     # Current proposal rules apply only after ruling out a byte-identical, committed retry.
-    _validate_fresh_actions(actions_doc, manifest, package_roots, repo_root)
+    _validate_fresh_actions(actions_doc, manifest, package_roots, repo_root, require_assets=apply)
+    if manifest.get("schema_version") == "english_nightly_manifest_v3":
+        auth = manifest.get("authorization", {})
+        if (not isinstance(auth, dict) or auth.get("command") != "apply-nightly"
+                or auth.get("batch_id") != manifest.get("batch_id") or auth.get("study_date") != manifest.get("study_date")):
+            raise AuthorizationError("writer authorization does not identify the frozen batch")
+        limits = authorization_limits(auth.get("scope"), auth.get("fields"), auth.get("targets"))
+        if frozen_batch_id(manifest, limits) != manifest["batch_id"]:
+            raise AuthorizationError("writer scope or frozen batch identity changed")
+    if apply:
+        origin = _validated_origin(manifest, authorization_origin)
     support_preflight_binding: dict[str, Any] | None = None
     if apply and manifest.get("schema_version") == "english_nightly_manifest_v3":
         from .sentence_support import (
@@ -843,6 +1076,8 @@ def apply_nightly(
             "support_preflight_receipt_sha256": file_sha256(resolved_preflight),
             "support_proposal_sha256": preflight_receipt["proposal_sha256"],
         }
+    scoped_event = next((row["learning_event_scope"] for row in manifest["package_documents"]
+                         if "learning_event_scope" in row), None)
     started_at = utc_now()
     mode = "apply" if apply else "dry_run"
     receipt_id = "EN-RECEIPT-" + object_sha256(
@@ -884,8 +1119,10 @@ def apply_nightly(
             name: _optional_file_sha256(path)
             for name, path in formal_paths.items()
         }
+        preexists = {name: path.exists() for name, path in formal_paths.items()}
         _append_journal(journal_path, receipt_id, "started", {"mode": mode, "prehashes": prehashes})
-        if prehashes != expected:
+        if prehashes != expected or any(manifest["formal_snapshot"][name].get("exists", present) != present
+                                         for name, present in preexists.items()):
             receipt = {
                 "schema_version": "english_apply_receipt_v1",
                 "receipt_id": receipt_id,
@@ -927,7 +1164,9 @@ def apply_nightly(
         review_status_records = load_review_status_ledger(
             formal_paths["review_exclusion_ledger"]
         )
+        original_review_count = len(review_status_records)
         learning_event_records = load_learning_events(learning_events_path(repo_root))
+        correction_bindings = []
         (
             master, mastered, patterns, review_status_records,
             results, safe_count, unresolved_count,
@@ -942,6 +1181,7 @@ def apply_nightly(
             learning_event_records=learning_event_records,
             study_date=study_date,
             dry_run=not apply,
+            correction_bindings=correction_bindings if manifest["schema_version"] == "english_nightly_manifest_v3" else None,
         )
         changed_action_types = {
             result["action_type"]
@@ -966,8 +1206,7 @@ def apply_nightly(
             ),
             "review_exclusion_ledger": (
                 serialize_review_status_ledger(review_status_records)
-                if changed_action_types
-                & {"review_exclusion_append", "review_reactivation_append", "mastered_insert", "learning_event_append"}
+                if len(review_status_records) != original_review_count
                 else _optional_file_bytes(
                     formal_paths["review_exclusion_ledger"]
                 )
@@ -981,6 +1220,9 @@ def apply_nightly(
             )
         validate_sentence_patterns_text(patterns)
         proposed_hashes = {name: bytes_sha256(data) for name, data in proposed_bytes.items()}
+        if (manifest["schema_version"] == "english_nightly_manifest_v3"
+                and any(name not in limits["scope"] and proposed_hashes[name] != prehashes[name] for name in formal_paths)):
+            raise AuthorizationError("proposed files exceed the frozen authorization")
         _append_journal(
             journal_path,
             receipt_id,
@@ -994,13 +1236,16 @@ def apply_nightly(
                 "batch_id": manifest["batch_id"],
                 "study_date": study_date,
                 "authorized_at": authorized_at or utc_now(),
-                "scope": manifest["authorization"]["scope"],
+                **limits,
+                "origin": origin,
+                **{key: manifest[key] for key in ("local_review_id", "web_review_id") if key in manifest},
+                **({"learning_event_scope": scoped_event} if scoped_event is not None else {}),
             }
             before_commit = {
                 name: _optional_file_sha256(path)
                 for name, path in formal_paths.items()
             }
-            if before_commit != prehashes:
+            if before_commit != prehashes or preexists != {key: path.exists() for key, path in formal_paths.items()}:
                 raise ValidationError("formal files drifted after lock acquisition")
             transaction_dir = state_dir / "nightly" / study_date / manifest["batch_id"] / "transactions" / receipt_id
             backup_dir = transaction_dir / "preimages"
@@ -1022,6 +1267,8 @@ def apply_nightly(
                 "preimages": {name: str(backup_dir / path.name) for name, path in formal_paths.items()},
                 "staged": {name: str(staged_dir / path.name) for name, path in formal_paths.items()},
                 "prehashes": prehashes,
+                "preexists": preexists,
+                "authorization": authorization_record,
                 "proposed_hashes": proposed_hashes,
                 "safe_action_count": safe_count,
                 "unresolved_count": unresolved_count,
@@ -1051,16 +1298,21 @@ def apply_nightly(
                     name: _optional_file_sha256(path)
                     for name, path in formal_paths.items()
                 }
-                if posthashes != proposed_hashes:
+                if posthashes != proposed_hashes or any(path.exists() != (preexists[name] or name in replaced)
+                                                          for name, path in formal_paths.items()):
                     raise ValidationError("post-write hashes differ from proposed hashes")
+                _verify_csv(formal_paths["master_bank"], MASTER_HEADER, master)
+                _verify_csv(formal_paths["mastered_items"], MASTERED_HEADER, mastered)
+                if file_sha256(manifest_path) != manifest_sha or file_sha256(actions_path) != actions_sha:
+                    raise ValidationError("writer inputs drifted before post-write verification")
+                _validate_sol_envelope(load_json(actions_path), manifest, manifest_sha)
+                validate_receipt_resolved_evidence({"action_results": results}, manifest)
+                validate_media_sentences(actions_doc["actions"], package_roots, repo_root=repo_root, require_assets=True)
             except Exception:
-                for name, path in formal_paths.items():
-                    backup = backup_dir / path.name
-                    if backup.exists():
-                        atomic_write_bytes(path, backup.read_bytes())
+                restored = _restore_preimages(transaction, formal_paths)
                 _append_journal(journal_path, receipt_id, "rolled_back", {"replaced": replaced})
                 transaction["status"] = "rolled_back"
-                transaction["posthashes"] = {name: _optional_file_sha256(path) for name, path in formal_paths.items()}
+                transaction["posthashes"] = restored
                 atomic_write_json(transaction_path, transaction)
                 from .memory_lifecycle import release_rolled_back_memory_intent
                 release_rolled_back_memory_intent(repo_root, state_dir, transaction_path, transaction)
@@ -1108,6 +1360,7 @@ def apply_nightly(
             "action_results": results,
             "package_dispositions": {
                 package_id: (
+                    "incomplete" if scoped_event is not None else
                     "needs_user"
                     if any(
                         result.get("result") == "needs_user"
@@ -1138,6 +1391,8 @@ def apply_nightly(
                 "status": "PASS" if not unresolved_count else "PARTIAL",
                 "safe_action_count": safe_count,
                 "unresolved_count": unresolved_count,
+                **({"correction_events": correction_bindings} if correction_bindings else {}),
+                **({"post_write": {"csv": "PASS", "evidence": "PASS"}} if apply else {}),
                 "formal_schema": {"master_bank_columns": 13, "mastered_items_columns": 7, "sentence_pattern_fields": 15},
             },
             "archive_status": "pending" if apply else "not_started",
@@ -1234,6 +1489,8 @@ def _validate_recovery_commit_binding(
             raise ValidationError(
                 "recovery committed support preflight binding mismatch"
             )
+        if "authorization" in transaction and transaction["authorization"] != receipt.get("authorization"):
+            raise ValidationError("recovery committed authorization binding mismatch")
         if transaction.get("formal_model_review") != receipt.get("formal_model_review"):
             raise ValidationError("recovery committed formal model review binding mismatch")
         preflight_path = Path(
@@ -1421,17 +1678,9 @@ def recover_nightly(
                 recovered.append({"transaction": str(path), "status": "RECOVERED_COMMIT_WITH_RECEIPT"})
                 closed_receipts.append((load_json(canonical_receipt), canonical_receipt))
                 continue
-            for name, formal_path in formal_paths.items():
-                preimage = Path(transaction["preimages"][name])
-                if not preimage.is_file() or file_sha256(preimage) != prehashes[name]:
-                    raise ValidationError(f"recovery preimage missing or corrupt: {preimage}")
-                atomic_write_bytes(formal_path, preimage.read_bytes())
-            restored = {
-                name: _optional_file_sha256(value)
-                for name, value in formal_paths.items()
-            }
-            if restored != prehashes:
-                raise ValidationError("recovery rollback hashes do not match prehashes")
+            manifest_path = state_dir / "nightly" / transaction["study_date"] / f"{transaction['batch_id']}.manifest.json"
+            frozen = load_json(manifest_path) if manifest_path.is_file() else {}
+            restored = _restore_preimages(transaction, formal_paths, snapshot=frozen.get("formal_snapshot"))
             transaction["status"] = "recovered_rollback"
             transaction["posthashes"] = restored
             atomic_write_json(path, transaction)

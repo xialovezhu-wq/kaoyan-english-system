@@ -51,11 +51,19 @@ class InterruptedLocatorTests(unittest.TestCase):
         self.assertEqual(self.current.count(b'  - "UNIT-17"\n'), 1)
         self.previous = self.current.replace(b'  - "UNIT-17"\n', b"")
 
-    def legacy(self):
-        # Recreate exactly the two output differences from the prior writer.
+    def historical_intent(self, *, include_policy):
+        # Neither historical writer sealed per-package destinations. Keep all
+        # original writer, support, timestamp and display evidence unchanged.
         intent = load_json(self.intent)
-        self.assertEqual(intent.pop("locator_policy"), "include_unit_id_v1")
+        for key in ("archive_root", "writer_receipt_path", "package_bindings", "display_receipts"):
+            intent.pop(key)
+        self.assertEqual(intent["locator_policy"], "include_unit_id_v1")
+        if not include_policy:
+            intent.pop("locator_policy")
         atomic_write_json(self.intent, intent)
+
+    def legacy(self):
+        self.historical_intent(include_policy=False)
         self.locator.write_bytes(self.previous)
 
     def reject(self):
@@ -88,6 +96,10 @@ class InterruptedLocatorTests(unittest.TestCase):
             self.assertEqual(file_sha256(self.writer), self.writer_hash)
             self.assertEqual(archive._tree_hashes(self.archived), original)
             self.assertIsNotNone(backlog._trusted_consumed_pointer(self.state, self.day, self.pid))
+            opened = archive.reopen_archived_package(self.args["repo_root"], retrieval_key="RAW-ARTICLE-20260827-001",
+                                                     contract=self.args["contract"])
+            self.assertEqual(opened["retrieval_keys"], row["retrieval_keys"])
+            self.assertEqual(opened["locator_sha256"], row["locator_sha256"])
 
     def test_current_intent_cannot_resume_a_locator_without_its_new_unit_key(self):
         self.locator.write_bytes(self.previous)
@@ -118,3 +130,39 @@ class InterruptedLocatorTests(unittest.TestCase):
         result = archive.archive_committed_batch(**self.args)
         self.assertEqual(self.locator.read_bytes(), self.current)
         self.assertIn("UNIT-17", result["package_results"][0]["retrieval_keys"])
+
+    def test_unit_policy_intent_before_destination_seal_requires_current_locator(self):
+        self.historical_intent(include_policy=True)
+        before = self.intent.read_bytes()
+        self.locator.write_bytes(self.previous)
+        self.reject()
+        self.locator.write_bytes(self.current)
+        with patch.object(archive, "_stage_and_finalize_package", side_effect=AssertionError("unexpected copy")):
+            for _ in range(2):
+                result = archive.archive_committed_batch(**self.args)
+                self.assertEqual(result["status"], "COMPLETE")
+                self.assertIn("UNIT-17", result["package_results"][0]["retrieval_keys"])
+                self.assertEqual(self.locator.read_bytes(), self.current)
+                self.assertEqual(self.intent.read_bytes(), before)
+
+    def test_lost_policy_does_not_downgrade_a_bound_intent(self):
+        intent = load_json(self.intent)
+        intent.pop("locator_policy")
+        atomic_write_json(self.intent, intent)
+        self.locator.write_bytes(self.previous)
+        self.reject()
+
+    def test_legacy_intent_never_recreates_a_missing_copy_or_accepts_a_different_root(self):
+        from dataclasses import replace
+        self.legacy()
+        current = self.args["contract"]
+        other = current.archive_root.parent / "replacement"
+        sentinel = other / current.sentinel_relative_path
+        atomic_write_json(sentinel, dict(volume_name="fixture", volume_uuid="fixture"))
+        self.args["contract"] = replace(current, archive_root=other)
+        self.reject()
+        self.assertFalse((other / current.subject_relative_root).exists())
+        self.args["contract"] = current
+        self.archived.rename(self.archived.with_name("misplaced-copy"))
+        self.reject()
+        self.assertFalse(self.archived.exists())

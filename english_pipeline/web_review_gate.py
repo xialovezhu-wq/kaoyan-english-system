@@ -53,12 +53,25 @@ def validate_writer_admission(state: Path, manifest: dict[str, Any], actions_pat
     review_id = manifest.get("web_review_id")
     if not review_id:
         raise ValidationError("WAITING_WEB_REVIEW (legacy hold): use the exact native plan-local-intake, author-local-day and action binding")
-    allowed = allowed_packages(state, review_id)
+    approved = approval(state, review_id)
+    allowed = {p["package_id"]: p["package_sha256"] for p in approved["packages"]}
     for p in managed:
         if allowed.get(p["package_id"]) != p["package_sha256"]:
             raise ValidationError("web review did not approve this exact package")
     day = state / "web-review" / "reviews" / review_id / manifest["study_date"] / "prepared.json"
     prepared = load_json(day)
+    frozen = Path(prepared["manifest_path"])
     if (prepared.get("actions_sha256") != file_sha256(actions_path)
+            or prepared.get("manifest_sha256") != file_sha256(frozen) or load_json(frozen) != manifest
             or prepared.get("batch_id") != manifest["batch_id"]):
         raise ValidationError("formal actions differ from the locally reviewed web return")
+    from .web_review import recheck_legacy_targets
+    try:
+        repo = Path(manifest["formal_snapshot"]["master_bank"]["path"]).parent.parent
+        recheck_legacy_targets(repo, state, approved)
+    except (OSError, ValueError, ValidationError):
+        # A verified commit can only return its original receipt. Never block its closeout.
+        from .backlog import _existing_closeout_for_batch
+        existing = _existing_closeout_for_batch(state, manifest, load_json(actions_path)["action_set_id"])
+        if not existing or existing[1].get("actions_sha256") != prepared["actions_sha256"]:
+            raise

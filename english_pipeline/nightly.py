@@ -3,11 +3,55 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from .errors import IdempotencyConflict, ValidationError
+from .constants import MASTER_HEADER
+from .errors import AuthorizationError, IdempotencyConflict, ValidationError
 from .formal import formal_snapshot
 from .review_status import load_review_status_ledger
 from .packages import package_records
 from .util import atomic_write_json, bytes_sha256, file_sha256, load_json, object_sha256, utc_now
+
+
+FORMAL_SCOPE = ("master_bank", "mastered_items", "sentence_patterns", "review_exclusion_ledger", "learning_events")
+
+
+def authorization_limits(scope: list[str], fields: dict | None = None, targets: dict | None = None) -> dict:
+    """Canonical, optional restrictions. Omitted restrictions preserve the original batch identity."""
+    def names(values: Any, label: str) -> list[str]:
+        if (not isinstance(values, list)
+                or any(not isinstance(v, str) or not v.strip() or v != v.strip() for v in values)
+                or len(values) != len(set(values))):
+            raise AuthorizationError(f"invalid formal authorization {label}")
+        return sorted(values)
+
+    files = names(scope, "scope")
+    if not set(files) <= set(FORMAL_SCOPE):
+        raise AuthorizationError("unknown formal authorization scope")
+    limits = {"scope": [name for name in FORMAL_SCOPE if name in files]}
+    for label, mapping in (("fields", fields), ("targets", targets)):
+        if mapping is None:
+            continue
+        if not isinstance(mapping, dict) or not set(mapping) <= set(files):
+            raise AuthorizationError(f"formal authorization {label} outside scope")
+        limits[label] = {k: names(v, label) for k, v in mapping.items()}
+    for name, columns in limits.get("fields", {}).items():
+        if name != "master_bank" or not set(columns) <= set(MASTER_HEADER) - {"id"}:
+            raise AuthorizationError("formal field limits must name editable bank columns")
+    return limits
+
+
+def frozen_batch_id(manifest: dict[str, Any], limits: dict) -> str:
+    core = {key: manifest[key] for key in (
+        "study_date", "package_documents", "package_ids", "package_sha256s", "source_snapshot",
+        "review_status_proposals", "review_status_source_hashes", "required_postformal_closures",
+        "postformal_contract_version", "sentence_support_history_scope",
+    )}
+    core["formal_hashes"] = {name: row["sha256"] for name, row in manifest["formal_snapshot"].items()}
+    for key in ("web_review_id", "local_review_id"):
+        if manifest.get(key):
+            core[key] = manifest[key]
+    if limits != {"scope": list(FORMAL_SCOPE)}:
+        core["authorization_limits"] = limits
+    return f"EN-BATCH-{manifest['study_date'].replace('-', '')}-{object_sha256(core)[:12].upper()}"
 
 
 def freeze_nightly(
@@ -19,6 +63,10 @@ def freeze_nightly(
     package_ids: set[str] | None = None,
     web_review_id: str | None = None,
     local_review_id: str | None = None,
+    authorization_scope: list[str] | None = None,
+    authorization_fields: dict[str, list[str]] | None = None,
+    authorization_targets: dict[str, list[str]] | None = None,
+    learning_event_scope: dict[str, Any] | None = None,
 ) -> tuple[Path, dict[str, Any]]:
     if local_review_id and (web_review_id or package_ids is None):
         raise ValidationError("native local review requires an explicit package set and no web review")
@@ -49,6 +97,11 @@ def freeze_nightly(
     if waiting and requested_package_ids is not None:
         raise ValidationError("WAITING_WEB_REVIEW (legacy hold): use plan-local-intake and its exact local_review_id for " + ", ".join(waiting))
     documents = eligible
+    if learning_event_scope is not None:
+        from .learning_state import scope_learning_event_documents
+        documents = scope_learning_event_documents(documents, learning_event_scope)
+    limits = authorization_limits(list(FORMAL_SCOPE) if authorization_scope is None else authorization_scope,
+                                  authorization_fields, authorization_targets)
     package_ids = [row["package_id"] for row in documents]
     package_sha256s = [row["package_sha256"] for row in documents]
     source_snapshot: dict[str, dict[str, Any]] = {}
@@ -104,27 +157,8 @@ def freeze_nightly(
         "selected_package_ids": package_ids,
         "all_local_package_ids": [row["package_id"] for row in all_documents],
     }
-    batch_identity = object_sha256(
-        {
-            "study_date": study_date,
-            "package_documents": documents,
-            "package_ids": package_ids,
-            "package_sha256s": package_sha256s,
-            "source_snapshot": source_snapshot,
-            "review_status_proposals": review_status_proposals,
-            "review_status_source_hashes": review_status_source_hashes,
-            "required_postformal_closures": required_postformal_closures,
-            "postformal_contract_version": "sentence-support-v1",
-            "sentence_support_history_scope": sentence_support_history_scope,
-            "formal_hashes": {name: row["sha256"] for name, row in snapshot.items()},
-            **({"web_review_id": web_review_id} if web_review_id else {}),
-            **({"local_review_id": local_review_id} if local_review_id else {}),
-        }
-    )[:12].upper()
-    batch_id = f"EN-BATCH-{study_date.replace('-', '')}-{batch_identity}"
     manifest = {
         "schema_version": "english_nightly_manifest_v3",
-        "batch_id": batch_id,
         "study_date": study_date,
         "frozen_at": utc_now(),
         "package_documents": documents,
@@ -140,21 +174,15 @@ def freeze_nightly(
         "postformal_contract_version": "sentence-support-v1",
         "sentence_support_history_scope": sentence_support_history_scope,
         "formal_snapshot": snapshot,
-        "authorization": {
-            "command": "apply-nightly",
-            "batch_id": batch_id,
-            "study_date": study_date,
-            "authorized": False,
-            "authorized_at": None,
-            "scope": [
-                "master_bank", "mastered_items", "sentence_patterns",
-                "review_exclusion_ledger",
-                "learning_events",
-            ],
-        },
         "status": "frozen" if documents else "NOOP",
         **({"web_review_id": web_review_id} if web_review_id else {}),
         **({"local_review_id": local_review_id} if local_review_id else {}),
+    }
+    batch_id = frozen_batch_id(manifest, limits)
+    manifest["batch_id"] = batch_id
+    manifest["authorization"] = {
+        "command": "apply-nightly", "batch_id": batch_id, "study_date": study_date,
+        "authorized": False, "authorized_at": None, **limits,
     }
     target = output or state_dir / "nightly" / study_date / f"{batch_id}.manifest.json"
     if target.exists():

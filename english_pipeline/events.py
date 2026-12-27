@@ -472,6 +472,7 @@ def append_event(
     *,
     fault_after_event: bool = False,
 ) -> dict[str, Any]:
+    """Replay historical evidence or seal a completion of existing legacy rows."""
     state_dir = state_dir.resolve()
     lock_path = state_dir / "locks" / "events.lock"
     with exclusive_lock(lock_path):
@@ -493,43 +494,33 @@ def append_event(
             if receipt_path.is_file():
                 with receipt_path.open(encoding="utf-8") as handle:
                     original = json.load(handle)
+                if (not isinstance(original, dict) or original.get("capture_id") != existing["event_id"]
+                        or original.get("event_sha256") != object_sha256(existing)
+                        or original.get("request_sha256", existing["request_sha256"]) != existing["request_sha256"]):
+                    raise IdempotencyConflict("historical capture receipt differs from its event")
             else:
                 original = _capture_receipt(state_dir, existing, "created")
                 original["receipt_path"] = str(receipt_path)
                 original["original_status"] = "created"
                 original["replayed"] = False
                 atomic_write_json(receipt_path, original)
-            original["subject"] = "english"
-            original["capture_id"] = existing["event_id"]
-            original["capture_content_sha256"] = object_sha256(existing)
-            atomic_write_json(receipt_path, original)
-            replay = dict(original)
+            replay = dict(original, subject="english", capture_id=existing["event_id"],
+                          capture_content_sha256=object_sha256(existing))
             replay["status"] = "idempotent_noop"
             replay["original_status"] = "created"
             replay["replayed"] = True
             return replay
 
-        if proposed["event_type"] == "sentence_correction":
-            by_id = event_by_id(events)
-            target_id = proposed["supersedes_event_id"]
-            target = by_id.get(target_id)
-            if target is None:
-                raise ValidationError(f"superseded event not found: {target_id}")
-            if target.get("event_type") not in {"sentence_captured", "sentence_correction"}:
-                raise ValidationError("only sentence events can be superseded")
-            already_superseded = {
-                event.get("supersedes_event_id")
-                for event in events
-                if event.get("event_type") == "sentence_correction"
-            }
-            if target_id in already_superseded:
-                raise ValidationError("correction must supersede the current effective event")
-            if target.get("article", {}).get("article_id") != proposed.get("article", {}).get("article_id"):
-                raise ValidationError("correction cannot cross article_id")
-            if target.get("article", {}).get("source_id") != proposed.get("article", {}).get("source_id"):
-                raise ValidationError("correction cannot cross source_id")
-            if target.get("source", {}).get("sentence_id") != proposed.get("source", {}).get("sentence_id"):
-                raise ValidationError("correction cannot cross sentence_id")
+        if proposed["event_type"] != "article_completed":
+            raise ValidationError("historical events are replay-only; new learning requires a conversation package")
+        effective = effective_sentence_events(events, article_id=proposed["article"]["article_id"])
+        completion = proposed["completion"]
+        if (not effective or proposed["article"] != effective[-1]["article"]
+                or {"source", "learning", "candidates", "observed_signals", "capture_coverage",
+                    "source_signal_ids", "supersedes_event_id", "correction_reason"}.intersection(proposed)
+                or completion["effective_capture_event_ids"] != [row["event_id"] for row in effective]
+                or completion["capture_event_sha256"] != {row["event_id"]: object_sha256(row) for row in effective}):
+            raise ValidationError("legacy completion requires an exact existing article event snapshot")
 
         day = parse_iso_date(proposed["occurred_at"])
         event_path = state_dir / "events" / day / f"{proposed['event_id']}.json"
@@ -581,6 +572,9 @@ def _capture_receipt(state_dir: Path, event: dict[str, Any], status: str) -> dic
         "request_sha256": event["request_sha256"],
         "formal_write_count": 0,
         "formal_writeback": "none",
+        "producer_binding_attestation_sha256": None,
+        "stages": {"event_written": True, "schema_validated": True,
+                   "dispatcher_accepted": False, "package_visible": False},
         "supersedes_event_id": event.get("supersedes_event_id"),
         "projection_status": "pending",
         "view_path": None,

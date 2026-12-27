@@ -74,9 +74,78 @@ def _role(relative: Path) -> tuple[str, str]:
         return "answer_and_analysis", "protected"
     if relative.parts[:3] == ("raw", "articles", "exam-reading-corpus"):
         return "practice_source", "practice_safe"
+    if (relative.parts[0] == "raw" and len(relative.parts) > 1
+            and relative.name not in {"manifest.json", "index.md", "index.json"}
+            and relative.parts[:3] != ("raw", "articles", "_display_assets")):
+        if relative.suffix.lower() in {".srt", ".vtt", ".ass", ".lrc"}:
+            return "raw_subtitle", "reference"
+        if relative.parts[1] == "notebooklm":
+            return "derived_notebooklm", "reference"
+        if relative.parts[1] in {"web", "webpages", "websites"} or relative.suffix.lower() in {".htm", ".html"}:
+            return "raw_web_source", "reference"
+        role = {"video": "raw_video", "audio": "raw_audio",
+                "articles": "raw_article", "subtitles": "raw_subtitle"}.get(relative.parts[1])
+        if role:
+            return role, "reference"
+        if relative.parts[1] not in {"reference_sources", "reference_relations", "writing_reference"}:
+            return "raw_material", "reference"
     if relative.parts[0] in {"intake", "deferred-intake"}:
         return "learning_evidence_and_receipt", "protected"
     return "subject_source_and_index", "reference"
+
+
+def _bind_raw_provenance(files: dict[str, dict[str, Any]], gaps: list[dict[str, Any]]) -> None:
+    """Index explicit source metadata already in the export. Never infer a source from a filename."""
+    from .sources import _metadata
+    raw = {name: entry for name, entry in files.items()
+           if entry["role"].startswith("raw_") or entry["role"] == "derived_notebooklm"}
+    if not raw:
+        return
+    sources: dict[str, list[dict[str, str]]] = {}
+    for name, row in files.items():
+        path = Path(row["source_path"])
+        if (name not in raw and not name.startswith(("wiki/", "articles/"))
+                and not (name.startswith("intake/packages/") and path.name == "source.json")):
+            continue
+        if path.suffix.lower() not in {".md", ".json", ".txt", ".html", ".htm", ".vtt"}:
+            continue
+        try:
+            if path.suffix.lower() == ".json":
+                if row["bytes"] > 4 * 1024 * 1024:
+                    continue
+                meta = load_json(path)
+                meta = meta.get("identity", meta)
+                if not isinstance(meta, dict):
+                    continue
+            else:
+                with path.open(encoding="utf-8") as stream:
+                    header = stream.read(16384)
+                meta = {key: _metadata(header, key) for key in
+                        ("raw_path", "source_hash", "source_id", "source_url", "original_url", "url")}
+            target = meta.get("raw_path") or name
+            if not isinstance(target, str) or target not in raw:
+                continue
+            digest = meta.get("source_hash")
+            if digest and str(digest).removeprefix("sha256:") != raw[target]["sha256"]:
+                continue
+            field = next((key for key in ("source_url", "original_url", "url")
+                          if re.fullmatch(r"https?://[^/\s]+(?:/[^\s]*)?", str(meta.get(key) or ""))), None)
+            sid = meta.get("source_id")
+            if not field and isinstance(sid, str) and sid.strip() and sid.strip().lower() not in {
+                    "待补充", "visual_pending", "unknown", "pending", "none"}:
+                field = "source_id"
+            if field:
+                sources.setdefault(target, []).append({"relative_path": name, "sha256": row["sha256"], "field": field})
+        except (ValueError, ValidationError):
+            continue
+    for name, entry in raw.items():
+        if name in sources:
+            matches = sorted(sources[name], key=lambda ref: (ref["relative_path"] != name, ref["relative_path"]))
+            entry["provenance"] = matches[0]
+            if len(matches) > 1:
+                entry["additional_provenance"] = matches[1:]
+        else:
+            gaps.append({"code": "source_provenance_missing", "relative_path": name, "role": entry["role"]})
 
 
 def build_source_descriptors(repo_root: Path, *, include_pending: bool = False) -> dict[str, Any]:
@@ -227,6 +296,7 @@ def build_source_descriptors(repo_root: Path, *, include_pending: bool = False) 
                 bindings.append(dict(source_path=str(path), bytes=path.stat().st_size, sha256=file_sha256(path)))
         if summary_identity(state).get("version") != personal["version"]:
             raise ValidationError("personal summary changed before descriptor completion")
+    _bind_raw_provenance(files, gaps)
     after = formal_versions(repo)
     if before != after or any(not path.exists() or _stamp(path) != stamp for path, stamp in stamps.items()):
         raise ValidationError("English publication sources changed during descriptor construction")
@@ -253,7 +323,8 @@ def _complete_snapshot_closeout(repo_root: Path, state_dir: Path, receipt: dict[
                              runner: Callable[..., dict[str, Any]] | None = None,
                              retry_publication: bool = False,
                              archive_basis_sha256: str | None = None,
-                             memory_generation: str | None = None) -> dict[str, Any]:
+                             memory_generation: str | None = None,
+                             sealed_version: str | None = None) -> dict[str, Any]:
     """Call only after releasing the formal lock; retries never invoke a writer."""
     if receipt.get("mode") != "apply" or receipt.get("status") not in {"APPLIED", "PARTIAL", "NO_ACTION"}:
         raise ValidationError("publication requires a successful formal closeout")
@@ -279,7 +350,9 @@ def _complete_snapshot_closeout(repo_root: Path, state_dir: Path, receipt: dict[
     version: dict[str, Any] = {}
     pending_component = "local_context"
     try:
-        version = invalidate_after_formal(repo_root, state_dir, event_id=writer_event_id)
+        if sealed_version is None or object_sha256(formal_versions(repo_root)) != sealed_version:
+            raise ValidationError("publication requires the current sealed formal version")
+        version = {"formal_version": sealed_version}
         if runner is None and repo_root.resolve() != REPO_ROOT.resolve():
             return {"status": "NOT_PRODUCTION_REPO", "formal_version": version["formal_version"]}
         pending_component = "publication"
@@ -389,6 +462,49 @@ def verify_native_readback(repo: Path, state: Path, formal_version: str,
     return result
 
 
+def _checkpoint_path(state: Path, rid: str) -> Path:
+    # Recovery data is local and excluded from the source export.
+    return state / "learning-context/native-closeout" / f"{rid}.json"
+
+
+def _readback_basis(repo: Path, state: Path, receipt: dict[str, Any], archive_basis: str | None) -> dict[str, Any]:
+    from .sentence_visuals import stage_status
+    keys = ("memory/enabled.json", "memory/lifecycle.json", "memory/current.json",
+            "personal-summary/current.json", "learning-context/current.json", "learning-context/derived-status.json")
+    members = {name: file_sha256(state / name) if (state / name).is_file() else None for name in keys}
+    day = (receipt.get("authorization") or {}).get("study_date")
+    if day and receipt.get("batch_id"):
+        manifest = state / "nightly" / day / (receipt["batch_id"] + ".manifest.json")
+        members["manifest"] = file_sha256(manifest) if manifest.is_file() else None
+    return {"writer_receipt_sha256": object_sha256(receipt), "archive_basis_sha256": archive_basis,
+            "formal_version": object_sha256(formal_versions(repo)), "members": members,
+            "teaching_sha256": object_sha256(stage_status(state, receipt["receipt_id"]))}
+
+
+def _saved_readback(state: Path, receipt: dict[str, Any]) -> dict[str, Any] | None:
+    rid = receipt["receipt_id"]
+    path = _checkpoint_path(state, rid)
+    if not path.is_file() or path.is_symlink():
+        return None
+    try:
+        checkpoint = load_json(path)
+        local = checkpoint["local"]
+        if (checkpoint.get("schema_version") != "english_native_closeout_checkpoint_v1"
+                or checkpoint["sha256"] != object_sha256([checkpoint["basis"], local])
+                or local["writer_receipt_id"] != rid or local["writer_receipt_sha256"] != object_sha256(receipt)):
+            return None
+        return checkpoint
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def _matches(path: Path, value: dict[str, Any]) -> bool:
+    try:
+        return path.is_file() and not path.is_symlink() and load_json(path) == value
+    except (OSError, ValueError):
+        return False
+
+
 def local_quality_pending(state: Path, writer_receipt_path: Path) -> str | None:
     """Check the local seal for a verified writer receipt, including legacy inputs."""
     try:
@@ -399,6 +515,9 @@ def local_quality_pending(state: Path, writer_receipt_path: Path) -> str | None:
         if not re.fullmatch(r"EN-RECEIPT-[0-9A-F]{16}", rid):
             return "native_readback"
         path = state / "receipts/local-quality" / f"{rid}.json"
+        checkpoint = _saved_readback(state, receipt)
+        if checkpoint and not _matches(path, checkpoint["local"]):
+            return "quality_receipt"
         if not path.is_file() and receipt.get("local_quality_policy") is None:
             return None
         result = load_json(path)
@@ -411,22 +530,20 @@ def local_quality_pending(state: Path, writer_receipt_path: Path) -> str | None:
         return "native_readback"
 
 
-def complete_formal_closeout(repo_root: Path, state_dir: Path, receipt: dict[str, Any], *,
-                             runner: Callable[..., dict[str, Any]] | None = None,
-                             retry_publication: bool = False,
-                             archive_basis_sha256: str | None = None) -> dict[str, Any]:
-    """Seal the local readback and optionally request a separate replica."""
+def _run_local_readback(repo_root: Path, state_dir: Path, receipt: dict[str, Any],
+                        archive_basis_sha256: str | None, previous: dict[str, Any] | None) -> dict[str, Any]:
     from .memory_lifecycle import mark_formal_memory_pending, recover_memory_closeout
-    rid = str(receipt.get("receipt_id", ""))
-    if (receipt.get("mode") != "apply" or receipt.get("status") not in {"APPLIED", "PARTIAL", "NO_ACTION"}
-            or not re.fullmatch(r"EN-RECEIPT-[0-9A-F]{16}", rid)):
-        raise ValidationError("local verification requires a successful formal closeout")
-    if archive_basis_sha256 is not None and not re.fullmatch(r"[0-9a-f]{64}", archive_basis_sha256):
-        raise ValidationError("archive closeout basis must be a SHA-256")
+    from .writing_author import applies, automatic_profile
+    rid = receipt["receipt_id"]
+    steps = ("writing_view", "local_context", "native_readback", "reading_followups",
+             "writing_habits", "writing_evidence_readback")
+    resume = (previous or {}).get("pending_component")
+    if resume not in steps:
+        previous = None
+    start = steps.index(resume) if previous else 0
     try:
-        memory = mark_formal_memory_pending(repo_root, state_dir, receipt)
-        from .writing_author import applies, automatic_profile
-        if applies(state_dir,receipt) and memory.get("pending_component")!="memory_index":
+        memory = previous["memory"] if previous else mark_formal_memory_pending(repo_root, state_dir, receipt)
+        if not previous and applies(state_dir,receipt) and memory.get("pending_component")!="memory_index":
             memory=automatic_profile(repo_root,state_dir,receipt)
         if memory.get("pending_component") == "memory_index":
             memory = recover_memory_closeout(repo_root, state_dir, receipt["receipt_id"])
@@ -435,31 +552,33 @@ def complete_formal_closeout(repo_root: Path, state_dir: Path, receipt: dict[str
                   "error_type": type(exc).__name__, "formal_write_count": 0}
     from .sentence_visuals import stage_status
     teaching = stage_status(state_dir, rid)
-    local = {"schema_version": "english_native_closeout_receipt_v1", "writer_receipt_id": rid,
+    local = {**(previous or {}), "schema_version": "english_native_closeout_receipt_v1", "writer_receipt_id": rid,
              "writer_receipt_sha256": object_sha256(receipt), "archive_basis_sha256": archive_basis_sha256,
              "formal_apply_invocation_count": 0, "memory": memory}
+    local.pop("reason", None)
     if teaching:
         local["sentence_teaching"] = teaching
     component = "local_context"
     try:
-        if any(row.get("writing_contract")=="english-read-write/1" for row in receipt.get("action_results", [])):
+        if start == 0 and any(row.get("writing_contract")=="english-read-write/1" for row in receipt.get("action_results", [])):
             component = "writing_view"
             from .writing_workspace import rebuild
             local["writing_view"] = rebuild(repo_root, state_dir, receipt)
             component = "local_context"
-        version = invalidate_after_formal(repo_root, state_dir, event_id=rid)["formal_version"]
-        local["formal_version"] = version
+        if start <= steps.index(component):
+            local["formal_version"] = invalidate_after_formal(repo_root, state_dir, event_id=rid)["formal_version"]
         component = "native_readback"
         if memory.get("status") in {"ready", "LEGACY_NOT_REQUIRED", "NOT_ENABLED"}:
-            local["native_teaching_readback"] = verify_native_readback(repo_root, state_dir, version, memory)
+            if start <= steps.index(component):
+                local["native_teaching_readback"] = verify_native_readback(repo_root, state_dir, local["formal_version"], memory)
             from .reading_followups import readback as reading_followup_readback
             component = "reading_followups"
-            followups = reading_followup_readback(repo_root, state_dir, receipt)
+            followups = reading_followup_readback(repo_root, state_dir, receipt) if start <= steps.index(component) else None
             if followups is not None:
                 local["reading_followups"] = followups
             component = "writing_habits"
             from .writing_habits import publish_formal
-            habits = publish_formal(repo_root,state_dir,receipt)
+            habits = publish_formal(repo_root,state_dir,receipt) if start <= steps.index(component) else None
             if habits is not None:
                 local["writing_habits"] = habits
             if memory.get("status") == "ready" and applies(state_dir,receipt):
@@ -485,13 +604,58 @@ def complete_formal_closeout(repo_root: Path, state_dir: Path, receipt: dict[str
                 local["reading_practice"] = practice
         except (OSError, ValueError, TypeError, KeyError, sqlite3.Error, ValidationError) as exc:
             local["reading_practice"] = {"status": "readback_pending", "reason": str(exc)}
+    return local
+
+
+def complete_formal_closeout(repo_root: Path, state_dir: Path, receipt: dict[str, Any], *,
+                             runner: Callable[..., dict[str, Any]] | None = None,
+                             retry_publication: bool = False,
+                             archive_basis_sha256: str | None = None) -> dict[str, Any]:
+    """Seal the local readback and optionally request a separate replica."""
+    rid = str(receipt.get("receipt_id", ""))
+    if (receipt.get("mode") != "apply" or receipt.get("status") not in {"APPLIED", "PARTIAL", "NO_ACTION"}
+            or not re.fullmatch(r"EN-RECEIPT-[0-9A-F]{16}", rid)):
+        raise ValidationError("local verification requires a successful formal closeout")
+    if archive_basis_sha256 is not None and not re.fullmatch(r"[0-9a-f]{64}", archive_basis_sha256):
+        raise ValidationError("archive closeout basis must be a SHA-256")
+    target = state_dir / "receipts/local-quality" / f"{rid}.json"
+    checkpoint = _saved_readback(state_dir, receipt)
+    previous = None
+    if checkpoint:
+        try:
+            if checkpoint["basis"] == _readback_basis(repo_root, state_dir, receipt, archive_basis_sha256):
+                previous = checkpoint["local"]
+        except (OSError, ValueError, ValidationError):
+            pass
+    if previous and (not _matches(target, previous)
+                     or (retry_publication or archive_basis_sha256 is not None)
+                     and previous.get("status") == "VERIFIED_CURRENT"):
+        local = dict(previous)
+    else:
+        local = _run_local_readback(repo_root, state_dir, receipt, archive_basis_sha256, previous)
+    memory = local["memory"]
     try:
-        atomic_write_json(state_dir / "receipts/local-quality" / f"{rid}.json", local)
-    except OSError as exc:
-        local.update(status="FORMAL_COMMITTED_CONTEXT_PENDING", pending_component="quality_receipt", reason=type(exc).__name__)
-    if runner is not None or retry_publication:
+        basis = _readback_basis(repo_root, state_dir, receipt, archive_basis_sha256)
+        if local.get("formal_version", basis["formal_version"]) != basis["formal_version"]:
+            raise ValidationError("formal sources changed before local closeout")
+        staged = {"schema_version": "english_native_closeout_checkpoint_v1", "basis": basis,
+                  "local": local, "sha256": object_sha256([basis, local])}
+        for path, value in ((_checkpoint_path(state_dir, rid), staged), (target, local)):
+            if not _matches(path, value):
+                atomic_write_json(path, value)
+                if not _matches(path, value):
+                    raise ValidationError("native closeout failed durable reopen")
+    except (OSError, ValueError, ValidationError) as exc:
+        local = {**local, "status": "FORMAL_COMMITTED_CONTEXT_PENDING",
+                 "pending_component": "quality_receipt", "reason": type(exc).__name__}
+    if (runner is not None or retry_publication) and (
+            local["status"] == "FORMAL_COMMITTED_CONTEXT_PENDING" or memory.get("error_type")):
+        delivery = {"status": local["status"], "pending_component": local["pending_component"],
+                    "snapshot_status": "BLOCKED_LOCAL_QUALITY"}
+    elif runner is not None or retry_publication:
         delivery = _complete_snapshot_closeout(repo_root, state_dir, receipt, runner=runner,
             retry_publication=retry_publication, archive_basis_sha256=archive_basis_sha256,
+            sealed_version=local["formal_version"],
             memory_generation=memory.get("memory_generation") if memory.get("status") == "ready" else None)
         if memory.get("status") not in {"NOT_ENABLED", "LEGACY_NOT_REQUIRED"}:
             delivery = {**delivery, "snapshot_status": delivery.get("snapshot_status") or delivery.get("status")}

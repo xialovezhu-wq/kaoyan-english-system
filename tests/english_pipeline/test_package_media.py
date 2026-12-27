@@ -7,6 +7,8 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from english_pipeline import cli, packages
+from english_pipeline.errors import ValidationError
+from english_pipeline.media_sources import validate_media_sentences
 from english_pipeline.util import file_sha256
 
 
@@ -60,6 +62,38 @@ class PackageMediaTests(unittest.TestCase):
         result = json.loads(out.getvalue())
         self.assertEqual(result["formal_write_count"], 0)
         return result
+
+    def check_proposal(self, root, quote, *, require_assets):
+        ref = {"binding": {"package_id": root.name, "pointer": "source.json#/identity/source_sentence"},
+               "value": quote}
+        action = dict(action_type="master_bank_update", updates={"source_sentence": quote},
+                      _resolved_evidence=[ref])
+        validate_media_sentences([action], {root.name: root}, repo_root=self.repo, require_assets=require_assets)
+
+    def test_proposal_and_read_only_inspection_agree_on_wrapping_and_false_cues(self):
+        for track, quote, valid in ((SRT, QUOTE, True), (SRT, "oat", False), ("0 --> 2\n" + QUOTE, QUOTE, False),
+                                    ("WEBVTT\n\nNOTE\n00:00.000 --> 00:02.000\n" + QUOTE, QUOTE, False)):
+            with self.subTest(quote=quote, track=track):
+                digest = self.asset(RAW["raw_path"], track.encode())
+                root = self.package(dict(RAW, source_sentence=quote, source_hash=digest))
+                if valid:
+                    self.assertTrue(self.inspect(root)["media_check"]["quote_matched"])
+                    self.check_proposal(root, quote, require_assets=True)
+                else:
+                    self.inspect(root, error="subtitle time")
+                    with self.assertRaisesRegex(ValidationError, "subtitle time"):
+                        self.check_proposal(root, quote, require_assets=True)
+
+    def test_only_portable_proposals_can_omit_a_single_unmounted_asset(self):
+        source = dict(RAW, source_hash="a"*64)
+        root = self.package(source)
+        self.check_proposal(root, QUOTE, require_assets=False)
+        with self.assertRaisesRegex(ValidationError, "missing or unreadable"):
+            self.check_proposal(root, QUOTE, require_assets=True)
+        self.inspect(root, error="missing or unreadable")
+        paired = self.package(dict(source, subtitle_path="raw/video/pair.vtt", subtitle_sha256="b"*64))
+        with self.assertRaisesRegex(ValidationError, "missing or unreadable"):
+            self.check_proposal(paired, QUOTE, require_assets=False)
 
     def test_both_formats_bind_quoted_words_and_the_full_interval_to_one_cue(self):
         for ext, track in (("srt", SRT), ("vtt", VTT)):
