@@ -1300,6 +1300,8 @@ def _validate_closed_current_generation(
     index_sha256: str | None,
 ) -> Path | None:
     if index_sha256 is None:
+        if any((state_root / "receipts/sentence-support").glob("*/*.json")):
+            raise IdempotencyConflict("restore the last closed sentence-support index before a new refresh")
         return None
     last_refresh = index.get("last_refresh")
     if not isinstance(last_refresh, dict):
@@ -1632,6 +1634,54 @@ def refresh_sentence_support(
     return path, receipt
 
 
+def _restore_missing_current(state: Path, receipt: dict[str, Any]) -> None:
+    """Recover only the unique latest snapshot, under the refresh lock on replay."""
+    current = current_index_path(state)
+    if current.is_symlink():
+        raise ValidationError("sentence-support current index must be a regular file")
+    if current.exists():
+        return
+    digest = receipt["index_snapshot_sha256"]
+    path, snapshot = _read_content_object(state, receipt["index_snapshot_path"], digest,
+        label="sentence-support recovery snapshot", max_bytes=MAX_INDEX_BYTES)
+    if (snapshot.get("status") != "READY" or snapshot.get("last_refresh", {}).get("batch_id") != receipt["batch_id"]
+            or snapshot["last_refresh"].get("previous_index_sha256") != receipt["previous_index_sha256"]):
+        raise ValidationError("sentence-support recovery snapshot does not bind this refresh")
+    _validate_closed_current_generation(state, snapshot, digest)
+    # A later publication may have lost its current pointer, or stopped between
+    # writing an immutable snapshot and closing its receipt. Neither permits rewind.
+    indexes = state / "sentence-support/indexes"
+    ancestry = set()
+    prior = digest
+    while prior:
+        if prior in ancestry:
+            raise ValidationError("sentence-support snapshot chain is cyclic")
+        ancestry.add(prior)
+        _, index = _read_content_object(state, f"sentence-support/indexes/{prior}.json", prior,
+            label="sentence-support index history", max_bytes=MAX_INDEX_BYTES)
+        prior = index["last_refresh"]["previous_index_sha256"]
+    if any(p.stem not in ancestry for p in indexes.glob("*.json")):
+        raise IdempotencyConflict("sentence-support replay cannot replace a later or competing generation")
+    for other in (state / "receipts/sentence-support").glob("*/*.json"):
+        closed = _regular_json(other, label="sentence-support recovery receipt", max_bytes=512 * 1024)
+        if closed.get("index_snapshot_sha256") not in ancestry:
+            raise IdempotencyConflict("sentence-support replay is missing a closed generation")
+    roots = _resolve_generation_chain(state, snapshot)
+    if not roots:
+        raise ValidationError("sentence-support recovery requires a generation")
+    for generation, item in zip(roots, snapshot.get("generation_chain") or [snapshot], strict=True):
+        if _generation_tree_hash(generation) != item["generation_tree_sha256"]:
+            raise ValidationError("sentence-support prior generation drift")
+    data = path.read_bytes()
+    if hashlib.sha256(data).hexdigest() != digest:
+        raise ValidationError("sentence-support snapshot changed during recovery")
+    atomic_write_bytes(current, data)
+    reopened, actual = _load_current_index(state)
+    if actual != digest or reopened != snapshot:
+        raise ValidationError("sentence-support recovery failed atomic reopen")
+    _validate_closed_current_generation(state, reopened, actual)
+
+
 def _refresh_sentence_support(
     state_dir: Path,
     *,
@@ -1712,6 +1762,7 @@ def _refresh_sentence_support(
                 raise IdempotencyConflict(
                     "sentence-support batch already binds a different proposal"
                 )
+            _restore_missing_current(state_root, receipt)
             return receipt_path, receipt
         proposal, proposal_rows = _validate_proposal(
             proposal_path, manifest_path, manifest, writer_receipt
@@ -1722,6 +1773,8 @@ def _refresh_sentence_support(
             proposal,
         )
         current, current_sha = _load_current_index(state_root)
+        if current_sha is None:
+            _validate_closed_current_generation(state_root, current, current_sha)
         last_refresh = current.get("last_refresh")
         if isinstance(last_refresh, dict) and last_refresh.get("batch_id") == manifest["batch_id"]:
             if (
