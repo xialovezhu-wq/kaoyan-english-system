@@ -310,3 +310,40 @@ test('historical cards stay historical and label concrete sense errors in plain 
   const text = clickBlock(root).visible;
   for (const value of ['weight','重量','Use the final consonant.','可能混淆']) assert.ok(text.includes(value),text);
 });
+
+test('historical lookup cards show only complete public pairs with the right word and provenance', () => {
+  const history = {key:'word:wait', scope_match:'other_article', study_date:'2090-05-06', source_article:'SYN-EX',
+    contrasts:[{target:'wait', target_meaning:'等候', other:'weight', other_meaning:'重量', distinction:'mass',
+                applies_when:'privatecondition', status:'candidate'},
+               {target:'wait', target_meaning:'等候', other:'incomplete', distinction:'unshown'}]};
+  const visible = (observation, extra = {}) =>
+    clickBlock(mount(block('wait', '等候', {personal_observation:observation, ...extra}))).visible;
+  const shown = visible(history);
+  for (const value of ['weight', 'mass']) assert.ok(shown.includes(value), shown);
+  for (const value of ['privatecondition', 'incomplete', 'unshown']) assert.ok(!shown.includes(value), shown);
+  for (const suppressed of [
+    visible({...history, source_article:undefined}), visible({...history, study_date:undefined}),
+    visible({...history, key:'syntax:wait'}), visible(history, {translation_protected:true}),
+    visible(history, {parts:[{...part('wait','等候'),translation_protected:true}]}),
+    visible(history, {vocabulary:[word('blue','蓝'), word('green','绿')]})
+  ]) assert.ok(!suppressed.includes('weight'), suppressed);
+});
+
+test('legacy frequency records keep actual counts separate from missing coverage and counting mode', () => {
+  for (const coverage of [{}, undefined, null, {I:'Recorded years', II:' ', legacy:null}]) {
+    for (const legacy of [0, undefined, -1]) {
+      const reference = {status:'ready', item:'wait', counts:{I:3, II:0, I_legacy:legacy}, coverage};
+      const result = clickBlock(mount(block('wait','等候',{vocabulary:[word('wait','等候',{reference})]}))).visible;
+      assert.match(result, /英一 3 次 · 英二 0 次/);
+      assert.match(result, /英语二 统计范围未记录/);
+      assert.ok(result.includes(coverage?.I || '英语一 统计范围未记录'));
+      assert.ok(result.includes(legacy === 0 ? '旧统考参考 0 次' : '旧统考次数未记录'));
+      assert.doesNotMatch(result, /undefined|null|NaN|按原词形统计|含词形变化|词频暂不可用/);
+    }
+  }
+  const reference = {...info, count_mode:'lemma', source_form_counts:{I:2}};
+  const result = clickBlock(mount(block('waited','等过',{vocabulary:[word('waited','等过',{reference})]}))).visible;
+  assert.match(result, /英一 4 次 · 英二 8 次/);
+  assert.match(result, /含词形变化/);
+  assert.doesNotMatch(result, /undefined|null|NaN/);
+});

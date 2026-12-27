@@ -4,18 +4,17 @@ from __future__ import annotations
 from contextlib import contextmanager
 import json
 from pathlib import Path
-import re
 import sqlite3
 import time
 from uuid import uuid4
 
-from .article_sections import LABELS, new_section, prepare_block, question_language_text, validate_patch, visible_block
+from .article_sections import LABELS, _complete_panel, new_section, prepare_block, text_only_lesson, validate_patch, visible_block
 from .article_source import checked_key, originals, read_article
 from .errors import PipelineError, ValidationError
-from .util import object_sha256, sentence_sha256
+from .util import object_sha256
 
 PROTOCOL = "study-display/v1"
-SERVICE_VERSION = "english-article/1.9.6"
+SERVICE_VERSION = "english-article/1.9.7"
 RUNTIME = Path.home() / "Library/Application Support/KaoyanEnglishArticle"
 SCOPE = ("source_version", "attempt_id", "access_epoch")
 SCHEMA = """
@@ -114,6 +113,7 @@ def sentence_round(repo, root, ctx, key, unit, *, prepare=None):
             if source is None or "text" not in source:
                 raise ValidationError("original_sentence_required")
         else:
+            from .util import sentence_sha256
             # The context reader verifies the same live record and original in
             # one bounded unit query. Do not open and segment the article again.
             if (binding["source_id"] != key or object_sha256(binding) != state["source_version"]
@@ -180,6 +180,18 @@ def _prepare_change(ctx, state, section, change, article):
     prepare_block(ctx, state, section, change, article)
     block = next(b for b in section["blocks"] if b["id"] == key)
     current = block.get("figure")
+    # A requested word is a separate teaching surface, not an amendment to
+    # the full tab. Keep only the prior full digest privately so a later full
+    # amendment still has to retain its earlier verified corrections.
+    if role == "question_language" and block.get("point_request"):
+        full = before.get("prior_full_figure") if before.get("point_request") else previous
+        if full:
+            block["prior_full_figure"] = full
+        previous = None
+    elif role == "question_language" and before.get("point_request"):
+        previous = before.get("prior_full_figure")
+    elif role == "vocabulary" and block.get("point_request") != before.get("point_request"):
+        previous = None
     if not current and (previous or "confirmed_mistakes" in change):
         raise ValidationError("cannot_drop_current_diagram")
     if not current:
@@ -198,10 +210,6 @@ def _prepare_change(ctx, state, section, change, article):
         raise ValidationError("current_sentence_figure_required")
 
 
-_TEXT_ONLY = re.compile(r"(?:只|仅)(?:要|用|需|给我|给)?(?:纯)?文字|(?:不(?:要|用|必)?|别)(?:制|画|出|生成)(?:句)?图"
-                        r"|\b(?:plain text only|text[- ]only|no (?:diagram|figure)s?)\b", re.I)
-
-
 def _check_sentence_lesson(ctx, article, changes, changed):
     """A full explanation must be usable in the same commit as its grant."""
     from .article_figures import reading_feedback_check
@@ -211,8 +219,7 @@ def _check_sentence_lesson(ctx, article, changes, changed):
         local = [change for change in changes if change["unit"] == uid]
         requested = any(c["role"] == "translation" or (c["role"] == "direct_request" and
                         c.get("extent", section.get("extent")) == "sentence") for c in local)
-        if requested and _TEXT_ONLY.search(question_language_text(ctx.current_user())) and any(
-                c["role"] in {"translation", "explanation"} for c in local):
+        if requested and text_only_lesson(ctx, uid, local):
             continue
         first = next((b["message_id"] for b in section["blocks"] if b["role"] == "first_attempt"), None)
         known = [w for w in section.get("words", []) if first and w["message_id"] == first]
@@ -234,17 +241,25 @@ def _check_sentence_lesson(ctx, article, changes, changed):
         for block in reversed(section["blocks"]):
             if (block["role"] != "figure" or block.get("figure_kind", "diagram") != "diagram"
                     or (submitted and block["id"] not in submitted)
-                    or not visible_block(section, block)):
+                    or not visible_block(section, block, root=ctx.root)):
                 continue
             model = _figure_model(ctx.root, block.get("figure"))
-            if (model and model.get("sentence") == original and model.get("translation")
-                    and model["nodes"] and (len(model["nodes"]) == 1 or model["edges"])
-                    and all(n.get("translation") and n.get("parts") and all(p.get("translation") for p in n["parts"])
-                            for n in model["nodes"])
+            if (model and model.get("sentence") == original and _complete_panel(model)
                     and not reading_feedback_check(model, known)["missing"]):
                 break
         else:
             raise ValidationError("complete_sentence_diagram_required")
+
+
+def _check_context_grants(changes):
+    """A permission change invalidates the old receipt regardless of block order."""
+    if not any(isinstance(c, dict) and c.get("role") in ("protect", "question_request") for c in changes):
+        return
+    from .diagram_context import _read_context
+    for change in changes:
+        if isinstance(change, dict) and change.get("context"):
+            if "article_receipt" in _read_context(Path(change["context"])):
+                raise ValidationError("article context revision or permission changed")
 
 
 def apply(repo, root, ctx, data):
@@ -328,24 +343,26 @@ def apply(repo, root, ctx, data):
                     state["catalog_mapping"] = {"binding":target["binding"], "units":mapped}
                     state["revision"] += 1
                 else:
+                    # Bind any prepared figure to the revision before this patch.
+                    ctx.article_receipt = metadata(state)
                     changes = data.get("changes")
                     if not isinstance(changes, list) or not 1 <= len(changes) <= 64:
                         raise ValidationError("bounded_section_patch_required")
+                    _check_context_grants(changes)
                     next_unit = data.get("active_unit_id", state["active_unit_id"])
                     allowed = originals(article, data.get("originals", []), next_unit)
-                    if any(isinstance(c, dict) and c.get("context") for c in changes):
-                        ctx.article_receipt = metadata(state)
-                    state["originals"] = list(dict.fromkeys([*state["originals"], *allowed]))
+                    released = list(dict.fromkeys([*state["originals"], *allowed]))
                     state["revision"] += 1
                     for change in changes:
                         uid = change["unit"]
-                        if uid not in state["originals"]:
+                        if uid not in released:
                             raise ValidationError("original_outside_scope")
                         if uid not in changed:
                             changed[uid] = saved_section(db, state, uid)
                         _prepare_change(ctx, state, changed[uid], change, article)
                     validate_patch(ctx, state, article, changes, changed)
                     _check_sentence_lesson(ctx, article, changes, changed)
+                    state["originals"] = released
                     tabs = [c["tab"] for c in changes if c["unit"] == next_unit and c["role"] == "question_language"]
                     if tabs:
                         tab = data.get("active_tab", "STEM" if "STEM" in tabs else tabs[0])
@@ -366,7 +383,7 @@ def apply(repo, root, ctx, data):
     return {**result, "status":"saved", "committed_ns":time.time_ns()}
 
 
-def public_blocks(section, binding, uid):
+def public_blocks(section, binding, uid, *, root=None):
     """Whitelist the public projection. No client-supplied stage/grant is consulted."""
     question = uid.startswith("Q")
     if not question and section["stage"] == "before_translation":
@@ -374,7 +391,7 @@ def public_blocks(section, binding, uid):
     blocks = []
     for block in section["blocks"]:
         role = block["role"]
-        if not visible_block(section, block):
+        if not visible_block(section, block, root=root):
             continue
         if role not in LABELS or question != (role in {"answer", "question_attempt", "question_language", "review_figure"}):
             continue
@@ -384,7 +401,10 @@ def public_blocks(section, binding, uid):
                 continue
         safe = {k:block[k] for k in ("id","role","actor","text","tab","hint_dependence","transcribed","reason","figure")
                 if k in block}
-        safe["label"] = LABELS[role]
+        if role == "question_language" and block.get("point_request"):
+            safe["extent"] = "point"
+        safe["label"] = ("Initial reasoning" if role == "question_attempt" and not block.get("choice")
+                         else LABELS[role])
         if role == "comparison":
             safe["suggestions"] = [{k:s[k] for k in ("style","text","meaning_relation","basis")} for s in block["suggestions"]]
         blocks.append(safe)
@@ -420,7 +440,7 @@ def project(repo, root, key, *, since=None, epoch=None, meta_only=False):
                 # Older question records carry a scoped grant, not a sentence stage.
                 sec = {**sec, "stage": "before_translation"}
             item = dict(id=uid, paragraph_id=src.get("paragraph_id"), stage=sec["stage"],
-                        blocks=public_blocks(sec, article["binding"], uid))
+                        blocks=public_blocks(sec, article["binding"], uid, root=root))
             if visible:
                 item.update({k:src[k] for k in ("text","tabs") if k in src})
                 if sec.get("active_tab") in src.get("tabs", {}):
@@ -428,7 +448,8 @@ def project(repo, root, key, *, since=None, epoch=None, meta_only=False):
                 point = sec["stage"] == "direct_explanation" and sec.get("extent") == "point"
                 if sec.get("words") and not point and ("tabs" in src or sec["stage"] != "before_translation"):
                     item["words"] = [{k: w[k] for k in ("tab", "source_form", "context_meaning",
-                                                          "user_translation", "issue")} for w in sec["words"]]
+                                                          "user_translation", "issue")} for w in sec["words"]
+                                     if w.get("tab") not in sec.get("local_tabs", {})]
             changed.append(item)
         return {**meta, "service_version":SERVICE_VERSION, "active_unit_id":state["active_unit_id"],
                 "synthetic":key.startswith("SYN-"), "learning_evidence":False,

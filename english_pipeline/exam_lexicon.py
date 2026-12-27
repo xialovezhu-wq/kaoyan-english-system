@@ -54,14 +54,33 @@ def connect(db: Path):
 def _counts(rows) -> dict:
     result = {"I": 0, "II": 0, "I_legacy": 0, "I_modern": 0, "I_with_legacy_reference": 0}
     for row in rows:
-        if row["series"] == "I":
-            result["I_legacy" if row["year"] < 2010 else "I_modern"] += row["n"]
-            result["I_with_legacy_reference"] += row["n"]
-            if row["year"] >= 2010:
-                result["I"] += row["n"]
-        else:
-            result["II"] += row["n"]
+        if 2010 <= row["year"] <= 2026 and row["series"] in ("I", "II"):
+            result[row["series"]] += row["n"]
+        elif row["series"] == "I" and 1980 <= row["year"] < 2010:
+            result["I_legacy"] += row["n"]
+    result["I_modern"] = result["I"]
+    result["I_with_legacy_reference"] = result["I"] + result["I_legacy"]
     return result
+
+
+def _manifest(conn, *, require_complete=False):
+    row = conn.execute("SELECT value FROM meta WHERE name='manifest'").fetchone()
+    manifest = json.loads(row[0]) if row else None
+    if not isinstance(manifest, dict) or not manifest.get("corpus_version"):
+        raise ValueError("exam vocabulary manifest is unavailable")
+    # Some historical extracts have no declared coverage. Their local counts
+    # remain usable, but only a complete inventory can certify the index.
+    coverage = manifest.setdefault("coverage", {})
+    if not isinstance(coverage, dict):
+        raise ValueError("exam vocabulary coverage is invalid")
+    if require_complete or coverage:
+        papers = list(conn.execute(
+            "SELECT series,year,id FROM papers WHERE series IN ('I','II') AND year BETWEEN 2010 AND 2026"))
+        expected = {(s, y) for s in ("I", "II") for y in range(2010, 2027)}
+        if (len(papers) != len(expected) or {(s, y) for s, y, _ in papers} != expected
+                or len({i for _, _, i in papers if i is not None}) != len(expected)):
+            raise ValueError("exam vocabulary requires one English I and II paper per year in 2010–2026")
+    return manifest
 
 
 def _word_counts(conn, item: str, mode: str, scope: str) -> dict:
@@ -142,10 +161,11 @@ def _lookup(conn, item: str, *, scope="main", mode="lemma", exam_examples=0) -> 
     forms = [] if is_phrase else [dict(r) for r in conn.execute(
         """SELECT o.surface,COUNT(*) AS n,SUM(p.series='I') AS I,SUM(p.series='II') AS II
         FROM occurrences o JOIN units u ON u.id=o.unit_id JOIN papers p ON p.id=u.paper_id
-        WHERE o.lemma=? AND o.scope=? AND o.lemma_status!='ambiguous_literal' AND p.year>=2010 GROUP BY o.surface ORDER BY n DESC,o.surface""", (normalized, scope))]
+        WHERE o.lemma=? AND o.scope=? AND o.lemma_status!='ambiguous_literal'
+        AND p.series IN ('I','II') AND p.year BETWEEN 2010 AND 2026 GROUP BY o.surface ORDER BY n DESC,o.surface""", (normalized, scope))]
     ambiguous = [] if is_phrase else [dict(r) for r in conn.execute(
         "SELECT surface,note,n FROM ambiguities WHERE candidate=? ORDER BY surface", (normalized,))]
-    manifest = json.loads(conn.execute("SELECT value FROM meta WHERE name='manifest'").fetchone()[0])
+    manifest = _manifest(conn)
     result = {**entry, "query": item, "item": normalized, "status": "ready", "count_mode": effective_mode,
               "scope": scope, "counts": count, "exact_counts": literal, "forms": forms,
               "requested_item": requested, "resolved_from_surface": normalized != requested, "form_candidates": form_candidates,
@@ -173,8 +193,7 @@ def lookup_many(items, *, db=DEFAULT_DB, scope="main", mode="lemma", exam_exampl
 
 def status(*, db=DEFAULT_DB) -> dict:
     with closing(connect(Path(db))) as conn:
-        manifest = json.loads(conn.execute("SELECT value FROM meta WHERE name='manifest'").fetchone()[0])
-        return {"status": "ready", "schema": SCHEMA, **manifest}
+        return {**_manifest(conn, require_complete=True), "status": "ready", "schema": SCHEMA}
 
 
 def vocabulary_key(note: dict) -> tuple[str, str, str]:
@@ -231,6 +250,37 @@ def vocabulary_references(notes: list, *, db=DEFAULT_DB) -> dict[tuple[str, str,
                          "counts": None, "translations": [], "senses": []} for target in targets}
 
 
+def validate_teaching_meaning(meaning: dict) -> None:
+    """Check a fully expanded example, including entries recovered from older diagrams."""
+    if not isinstance(meaning, dict) or set(meaning) - {"pos", "meaning", "example", "translation", "source", "cue"}:
+        raise ValueError("unsupported meaning/example fields")
+    if "cue" in meaning and (not isinstance(meaning["cue"], str) or not meaning["cue"].strip()):
+        raise ValueError("a sense cue must be nonempty")
+    for field in ("pos", "meaning", "example", "translation"):
+        if not isinstance(meaning.get(field), str) or not meaning[field].strip():
+            raise ValueError(f"vocabulary.meanings.{field} must be nonempty")
+    source = meaning.get("source", "teaching_example")
+    if not isinstance(source, str) or (source not in {"teaching_example", "current_sentence"}
+                                      and not source.startswith("oewn-")):
+        raise ValueError("examples must be teaching examples or exact sourced dictionary examples")
+
+
+def validate_example_source(meaning: dict, sentence: str | None, reference: dict) -> None:
+    """Use the same exact source checks for first preparation and subsequent refreshes."""
+    source = meaning.get("source", "teaching_example")
+    if source == "teaching_example":
+        return
+    if source == "current_sentence":
+        if sentence is None or meaning["example"] != sentence:
+            raise ValueError("current-sentence example must quote the authorized sentence exactly")
+        return
+    senses = reference.get("senses") if isinstance(reference, dict) else None
+    matches = [s for s in senses if isinstance(s, dict) and s.get("id") == source] if isinstance(senses, list) else []
+    if (len(matches) != 1 or not isinstance(matches[0].get("examples"), list)
+            or meaning["example"] not in matches[0]["examples"]):
+        raise ValueError("dictionary example does not match its referenced sense")
+
+
 def enrich_vocabulary(notes: list, *, node_text: str, sentence: str | None = None, translation: str | None = None, db=DEFAULT_DB,
                       references: dict[tuple[str, str, str], dict] | None = None) -> list[dict]:
     """Attach computed counts and source dictionaries to teacher-authored meaning.
@@ -277,17 +327,9 @@ def enrich_vocabulary(notes: list, *, node_text: str, sentence: str | None = Non
             raise ValueError("supply a sentence-specific clue or meanings with complete bilingual examples")
         expanded = []
         for meaning in meanings:
-            if not isinstance(meaning, dict) or set(meaning) - {"pos", "meaning", "example", "translation", "source", "cue"}:
-                raise ValueError("unsupported meaning/example fields")
-            if meaning.get("source") == "current_sentence":
+            if isinstance(meaning, dict) and meaning.get("source") == "current_sentence":
                 meaning = {"example": sentence, "translation": translation, **meaning}
-            if "cue" in meaning and (not isinstance(meaning["cue"], str) or not meaning["cue"].strip()):
-                raise ValueError("a sense cue must be nonempty")
-            for field in ("pos", "meaning", "example", "translation"):
-                if not isinstance(meaning.get(field), str) or not meaning[field].strip():
-                    raise ValueError(f"vocabulary.meanings.{field} must be nonempty")
-            if meaning.get("source", "teaching_example") not in {"teaching_example", "current_sentence"} and not str(meaning["source"]).startswith("oewn-"):
-                raise ValueError("examples must be teaching examples or exact sourced dictionary examples")
+            validate_teaching_meaning(meaning)
             expanded.append(meaning)
         checked.append({**note, "evidence_kind": kind, "meanings": expanded})
     if not checked:
@@ -300,12 +342,7 @@ def enrich_vocabulary(notes: list, *, node_text: str, sentence: str | None = Non
         if target not in references:
             raise ValueError("vocabulary selection is outside the prepared diagram context")
         reference = references[target]
-        dictionary_examples = {sense["id"]: sense.get("examples", []) for sense in reference.get("senses", [])}
         for meaning in note["meanings"]:
-            source = meaning.get("source", "teaching_example")
-            if source == "current_sentence" and (sentence is None or meaning["example"] != sentence):
-                raise ValueError("current-sentence example must quote the authorized sentence exactly")
-            if source not in {"teaching_example", "current_sentence"} and meaning["example"] not in dictionary_examples.get(source, []):
-                raise ValueError("dictionary example does not match its referenced sense")
+            validate_example_source(meaning, sentence, reference)
         result.append({**note, "reference": reference})
     return result

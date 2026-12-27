@@ -68,6 +68,217 @@ class Lesson(unittest.TestCase):
                     evidence=cite(quote), diagram=diagram(self.tabs[tab], {"STEM": "提到了哪个细节？",
                         "A": "椅子", "B": "海", "C": "火车", "D": "月亮"}[tab]))
 
+    def test_quoted_denied_and_clipped_requests_cannot_unlock_a_sentence(self):
+        full = dict(unit="S01", role="figure", data=diagram(self.sentence, "FULL-TRANSLATION"))
+        for body, clipped in (('He said, “Please explain the sentence.”', "Please explain the sentence."),
+                              ("I am not requesting a translation.", "translation"),
+                              ("I have not asked you to explain it.", "explain it"),
+                              ("Please translate the sentence. Only a hint, please.", "Please translate the sentence.")):
+            self.turn(body)
+            for quote in (body, clipped):
+                with self.subTest(body=body, quote=quote):
+                    self.denied(dict(unit="S01", role="direct_request", extent="sentence", evidence=cite(quote)), full)
+        self.assertNotIn("FULL-TRANSLATION", str(self.page()))
+
+    def test_explicit_full_explanation_requires_a_complete_diagram_in_the_current_revision(self):
+        text = "Please explain the whole sentence now."
+        self.turn(text)
+        request = dict(unit="S01", role="direct_request", extent="sentence", evidence=cite(text))
+        explanation = dict(unit="S01", role="explanation", text="Purpose clause.")
+        full = dict(unit="S01", role="figure", data=diagram(self.sentence, "米拉放下了笔记本。"))
+        self.denied(request)
+        self.denied(request, explanation)
+        self.denied({k: v for k, v in request.items() if k != "extent"}, explanation)
+        incomplete = deepcopy(full)
+        incomplete["data"].pop("translation")
+        incomplete["data"]["translation_protected"] = True
+        self.denied(request, incomplete)
+        self.save(request, explanation, full)
+        self.denied(request, explanation)
+        self.assertEqual([b["role"] for b in self.section("S01")["blocks"]], ["explanation", "figure"])
+
+    def test_unfinished_work_and_hint_queries_are_never_first_translations(self):
+        full = dict(unit="S01", role="translation", text="FULL-TRANSLATION")
+        for text in ("I haven't made up my mind yet.", "I still need time to think.",
+                     "I don’t understand this sentence.", "What is the meaning of placed?",
+                     "Can I have a hint?", "I only need a hint.", "我还不会翻这句。", "我没想好怎么翻译。",
+                     "我还没想好。", "My translation is incomplete.", "我觉得第一句提到了椅子。"):
+            self.turn(text)
+            with self.subTest(text=text):
+                self.denied(dict(unit="S01", role="first_attempt", evidence=cite(text)), full)
+        self.assertEqual(self.section("S01")["stage"], "before_translation")
+        self.assertEqual(self.section("S01")["blocks"], [])
+
+    def test_a_hint_or_a_named_word_keeps_the_remaining_sentence_closed(self):
+        full = dict(unit="S01", role="figure", data=diagram(self.sentence, "FULL-TRANSLATION"))
+        word = dict(unit="S01", role="vocabulary", text="placed = 放置", diagram=diagram("placed", "放置"))
+        cue = dict(unit="S01", role="hint", text="Look at so that.")
+        for index, (text, wanted) in enumerate((
+                ("Can I have a hint?", cue), ("I only need a hint.", cue),
+                ("Only explain 'placed'.", word), ("Just explain placed.", word),
+                ("Explain the word ‘placed’ in this sentence.", word),
+                ("What does placed mean in this sentence?", word),
+                ("Please just explain 'placed', no translation.", word),
+                ("What does placed mean? I want to try translating it myself.", word),
+                ("这句只讲 placed。", word))):
+            with self.subTest(text=text):
+                previous = ("user", f"local-{index}", text)
+                self.ctx = demo.conversation(self.root, 0, [previous])
+                direct = dict(unit="S01", role="direct_request", extent="point", evidence=cite(text, previous[1]))
+                self.denied(dict(direct, extent="sentence"), full)
+                self.denied(direct, full)
+                self.denied(direct, word if wanted == cue else cue)
+                self.save(direct, wanted)
+                self.assertEqual([b["role"] for b in self.section("S01")["blocks"]], [wanted["role"]])
+                self.turn(self.sentence, ("user", "old", "Please explain this sentence."), previous)
+                self.denied(dict(unit="S01", role="direct_request", evidence=cite(self.sentence)), full)
+                self.turn(self.tabs["A"], ("user", "old", "接下来直接讲解我贴的原文。"), previous)
+                self.denied(self.panel("A", self.tabs["A"]))
+        self.assertNotIn("FULL-TRANSLATION", str(self.page()))
+
+    def test_a_question_word_does_not_authorize_the_rest_of_the_tab(self):
+        text = "What does chair mean in option A?"
+        self.turn(text)
+        self.denied(self.panel("A", text))
+        self.denied(dict(self.panel("A", text), text="the = 这", diagram=diagram("The", "这")))
+        self.save(dict(self.panel("A", text), text="chair = 椅子", diagram=diagram("chair", "椅子")))
+        block, = self.section("Q21")["blocks"]
+        payload, = figures.SENTENCE_PAYLOAD.findall(figures.read_figure(self.root, block["figure"]).decode())
+        self.assertEqual(json.loads(payload)["sentence"], "chair")
+        self.assertNotIn("SYN-PRIVATE", str(self.page()))
+        self.turn("Please explain option A.")
+        self.save(self.panel("A", "Please explain option A."))
+        block, = self.section("Q21")["blocks"]
+        payload, = figures.SENTENCE_PAYLOAD.findall(figures.read_figure(self.root, block["figure"]).decode())
+        self.assertEqual(json.loads(payload)["sentence"], self.tabs["A"])
+
+    def test_word_only_question_delivery_keeps_the_full_correction_private_until_reopened(self):
+        from english_pipeline.article_present import fallback_text
+        first = ("user", "reading", "A. 主席")
+        self.ctx = demo.conversation(self.root, 0, [first])
+        full = self.panel("A", first[2])
+        full["evidence"] = cite(first[2], first[1])
+        full["diagram"]["translation"] = "FULL-OPTION"
+        full["diagram"]["rows"][0][0].append({"vocabulary": [
+            dict(item="chair", source_form="chair", user_translation="主席", context_meaning="椅子",
+                 issue="sense", sense_cue="Furniture here.")]})
+        self.save(full)
+        previous = self.state
+        prior_digest = self.section("Q21")["blocks"][0]["figure"]
+        point = ("user", "local", "What does chair mean in option A?")
+        self.ctx = demo.conversation(self.root, 0, [first, point])
+        self.save(dict(self.panel("A", point[2]), text="chair = 椅子", diagram=diagram("chair", "椅子"),
+                       evidence=cite(point[2], point[1])))
+        page = self.page()
+        block, = self.section("Q21")["blocks"]
+        self.assertEqual(block["extent"], "point")
+        self.assertFalse(self.section("Q21").get("words"))
+        self.assertNotIn(prior_digest, str(page))
+        self.assertNotIn("prior_full_figure", str(page))
+        chat = self.root / "chat"
+        with self.assertRaisesRegex(ValidationError, "inline_revision_changed"):
+            figures.article_inline(self.repo, self.root, previous, chat)
+        receipt = figures.article_inline(self.repo, self.root, self.state, chat, unit="Q21", tab="A")
+        inline = (chat / REVISION_DIR / (receipt["revision_sha256"] + ".html")).read_text()
+        payload, = figures.SENTENCE_PAYLOAD.findall(inline)
+        self.assertEqual(json.loads(payload)["sentence"], "chair")
+        fallback = fallback_text(self.state, page, "Q21", "A", root=self.root)
+        self.assertEqual(fallback["details"], [{"role": "question_language", "text": "chair = 椅子"}])
+        for hidden in ("FULL-OPTION", "主席", "Furniture here.", prior_digest):
+            self.assertNotIn(hidden, str(page) + inline + str(fallback))
+        self.assertIsNone(fallback_text(previous, page, "Q21", "A", root=self.root))
+        request = "Please explain option A."
+        self.turn(request, first, point)
+        # Reopening the full tab must not erase an existing, evidenced correction.
+        self.denied(self.panel("A", request))
+        self.save(dict(full, evidence=cite(request), reading_evidence=cite(first[2], first[1])))
+        restored = figures.article_inline(self.repo, self.root, self.state, chat, unit="Q21", tab="A")
+        self.assertEqual(restored["reading_feedback_check"]["covered"], 1)
+        restored_html = (chat / REVISION_DIR / (restored["revision_sha256"] + ".html")).read_text()
+        self.assertIn("FULL-OPTION", restored_html)
+        self.assertIn("主席", restored_html)
+        self.save(dict(unit="Q21", role="protect"))
+        with self.assertRaisesRegex(ValidationError, "inline_revision_changed"):
+            figures.article_inline(self.repo, self.root, previous, chat)
+        self.assertNotIn(prior_digest, str(self.page()))
+
+    def test_another_word_request_cannot_reuse_a_prior_gloss_or_expand_a_sentence(self):
+        for index, (word, meaning) in enumerate((("placed", "放置"), ("notebook", "笔记本"))):
+            message = ("user", f"local-{index}", f"What does {word} mean in this sentence?")
+            self.ctx = demo.conversation(self.root, 0, [message])
+            self.save(dict(unit="S01", role="direct_request", extent="point", evidence=cite(message[2], message[1])),
+                      dict(unit="S01", role="vocabulary", text=meaning, diagram=diagram(word, meaning)))
+            block, = self.section("S01")["blocks"]
+            self.assertEqual(block["text"], meaning)
+            receipt = figures.article_inline(self.repo, self.root, self.state, self.root / "chat", unit="S01")
+            html = (self.root / "chat" / REVISION_DIR / (receipt["revision_sha256"] + ".html")).read_text()
+            payload, = figures.SENTENCE_PAYLOAD.findall(html)
+            self.assertEqual(json.loads(payload)["sentence"], word)
+            self.assertNotIn(self.sentence, payload)
+
+    def test_tentative_reason_then_first_choice_verdict_review_and_reset(self):
+        reason = "I think it mentions a chair, but I am unsure."
+        self.ctx = demo.conversation(self.root, 0, [("user", "thinking", reason)])
+        self.save(dict(unit="Q21", role="question_attempt", evidence=cite(reason, "thinking")))
+        self.assertEqual(self.section("Q21")["blocks"][0]["label"], "Initial reasoning")
+        verdict = self.key + " Q21 只告诉我对不对"
+        ask = dict(unit="Q21", role="question_request", permission="verdict",
+                   unlocked_question=self.key + "/Q21", evidence=cite(verdict))
+        self.turn(verdict, ("user", "thinking", reason))
+        self.denied(ask)
+        choice = "I choose A."
+        prior = [("user", "thinking", reason), ("user", "choice", choice)]
+        self.ctx = demo.conversation(self.root, 0, prior)
+        self.save(dict(unit="Q21", role="question_attempt", evidence=cite(choice, "choice")))
+        self.assertEqual([b["text"] for b in self.section("Q21")["blocks"]], [reason, choice])
+        self.turn("B", *prior)
+        self.denied(dict(unit="Q21", role="question_attempt", evidence=cite("B")))
+        self.turn(verdict, *prior)
+        self.save(ask)
+        self.assertNotIn("SYN-PRIVATE", str(self.page()))
+        self.assertEqual(self.section("Q21")["blocks"][-1]["text"], "你的选择正确。")
+        review = self.key + " Q21 给我答案和解析"
+        self.turn(review, *prior, ("user", "verdict", verdict))
+        self.save(dict(ask, permission="review", evidence=cite(review)))
+        self.assertIn("SYN-PRIVATE", str(self.page()))
+        self.ctx = demo.conversation(self.root, 0, [*prior, ("user", "review", review), ("user", "reset", "Restart.")])
+        self.state = workspace.apply(self.repo, self.root, self.ctx, dict(
+            operation="reset", operation_id="restart", entity_key=self.key, **workspace.scope(self.state),
+            expected_revision=self.state["revision"], new_source_version=self.state["source_version"],
+            active_unit_id="Q21"))
+        self.assertFalse(self.section("Q21")["blocks"])
+        self.denied(dict(unit="Q21", role="question_attempt", evidence=cite(choice, "choice")))
+        self.assertTrue(review_withdrawn(self.key, "Q21", repo=self.repo))
+        self.assertNotIn("SYN-PRIVATE", str(self.page()))
+
+    def test_legacy_hint_and_gloss_are_rechecked_without_rewriting_the_lesson(self):
+        # Old releases stored the request and block turn, without point_request.
+        for text, block in (("只给一个提示。", dict(unit="S01", role="hint", text="Look at so that.")),
+                            ("placed 是什么意思？", dict(unit="S01", role="vocabulary", text="placed = 放置",
+                                                    diagram=diagram("placed", "放置")))):
+            self.turn(text)
+            self.save(dict(unit="S01", role="protect"))
+            self.save(dict(unit="S01", role="direct_request", extent="point", evidence=cite(text)), block)
+            with workspace.database(self.root, self.key, write=True) as db:
+                state = workspace.head(db)
+                section = workspace.saved_section(db, state, "S01")
+                section["blocks"][0].pop("point_request")
+                state["section_hashes"]["S01"] = object_sha256(section)
+                db.execute("UPDATE sections SET body=? WHERE unit=? AND revision=?",
+                           (json.dumps(section), "S01", state["sections"]["S01"]))
+                db.execute("UPDATE revisions SET manifest=? WHERE revision=?", (json.dumps(state), state["revision"]))
+            path = workspace.path_for(self.root, self.key)
+            before = path.read_bytes()
+            recovered, = self.section("S01")["blocks"]
+            self.assertEqual(recovered["text"], block["text"])
+            if "diagram" in block:
+                self.assertEqual(recovered["figure"], section["blocks"][0]["figure"])
+            for update in ({"turn": "elsewhere"}, {"role": "explanation"}, {"text": "NO-FULL-SENTENCE-REPLAY"}):
+                invalid = deepcopy(section)
+                invalid["blocks"][0].update(update)
+                self.assertFalse(workspace.public_blocks(invalid, self.article["binding"], "S01", root=self.root))
+            self.assertEqual(path.read_bytes(), before)
+
     def test_verbatim_sentence_stem_and_option_are_language_only(self):
         lesson = ("user", "instruction", "接下来直接讲解我贴的原文。")
         self.turn(self.sentence, lesson)
@@ -88,11 +299,41 @@ class Lesson(unittest.TestCase):
                          [("question_language", "STEM"), ("question_language", "B")])
         self.assertNotIn("SYN-PRIVATE", str(self.page()))
 
+    def test_paste_requires_an_already_released_original_and_complete_current_figure(self):
+        hidden = self.article["sections"]["S02"]["text"]
+        self.turn(hidden)
+        self.denied(dict(unit="S02", role="direct_request", evidence=cite(hidden)),
+                    dict(unit="S02", role="figure", data=diagram(hidden, "An unreleased sentence.")))
+        self.assertNotIn(hidden, str(self.page()))
+        self.turn(self.sentence)
+        grant = dict(unit="S01", role="direct_request", evidence=cite(self.sentence))
+        self.denied(grant, dict(unit="S01", role="figure", data=diagram(self.sentence, "No permission.")))
+        permission = ("user", "resume", "Please translate the whole sentence now.")
+        self.turn(self.sentence, permission)
+        self.denied(grant, dict(unit="S01", role="translation", text="No accompanying diagram."))
+        self.denied(grant, dict(unit="S01", role="figure", data=diagram(hidden, "Wrong source.")))
+        for unrelated in ("An unrelated sentence.", "They explained the system.", "I mean it.",
+                          "The team translates rain into energy.", "They translate the passage.",
+                          "What does rain mean?"):
+            self.turn(unrelated)
+            with self.subTest(unrelated=unrelated):
+                self.denied(dict(grant, evidence=cite(unrelated), extent="sentence"),
+                            dict(unit="S01", role="figure", data=diagram(self.sentence, "Unrelated.")))
+        self.turn(self.sentence, permission)
+        self.save(grant, dict(unit="S01", role="figure", data=diagram(self.sentence, "米拉放下了笔记本。")))
+        block, = self.section("S01")["blocks"]
+        self.assertEqual(block["role"], "figure")
+        self.assertNotIn("first_attempt", str(self.page()))
+
     def test_independent_turn_and_reprotected_source_do_not_infer_permission(self):
         full = dict(unit="S01", role="figure", data=diagram(self.sentence, "米拉放了一本笔记本。"))
         for hold in ("我先自己翻译。", "只给一个提示。", "只记录。", "Let me try first.",
                      "Only give me a hint.", "Please just give me one small hint.", "Give me only a clue.",
                      "I will translate it myself first.", "I’d like to try it on my own first.",
+                     "Please wait for my translation.", "Let me attempt it first.", "I want to give it a try first.",
+                     "Please just show the original text.", "Show me the question only.",
+                     "Just the original, please.", "Do not help me yet.",
+                     "I'm going to try first.", "Please let me practice first.",
                      "Do not show me the full translation.", "Please don’t explain it yet.", "No translation, please.",
                      "先让我独立完成翻译。", "我只想先自己试一下。", "只给我一点提示。", "先别给我整句译文。"):
             with self.subTest(hold=hold):
@@ -113,6 +354,13 @@ class Lesson(unittest.TestCase):
         self.save(dict(unit="Q21", role="protect"))
         self.turn(self.tabs["A"], ("user", "previous", "只看原文。"))
         self.denied(self.panel("A", self.tabs["A"]))
+
+    def test_only_one_word_remains_local_when_the_learner_supplies_context(self):
+        for hold in ("Only explain the word placed.", "只讲 placed 这个词。"):
+            self.turn(self.sentence, ("user", "prior", hold))
+            with self.subTest(hold=hold):
+                self.denied(dict(unit="S01", role="direct_request", evidence=cite(self.sentence)),
+                            dict(unit="S01", role="figure", data=diagram(self.sentence, "整句译文")))
 
     def test_a_fresh_full_request_can_follow_one_hint_but_a_local_question_cannot(self):
         hold = ("user", "hold", "Only give me a hint.")
@@ -251,6 +499,7 @@ class Lesson(unittest.TestCase):
                     self.save(self.panel("A", evidence))
                     self.assertEqual([b["tab"] for b in self.section("Q21")["blocks"]], ["A"])
         for text in ("Don't explain option A.", "Please explain option A, not option A.",
+                     "I don’t want you to explain option A.", "No need to translate option A.",
                      "Please explain why option A is correct.", "I chose option A.",
                      "Q22. Explain option A.", "Please translate all four options for question 22."):
             self.turn(text)
@@ -260,6 +509,99 @@ class Lesson(unittest.TestCase):
         self.turn("Q21\nI choose A.\nQ22\nI choose B.")
         self.save(dict(unit="Q21", role="question_attempt", evidence=cite("A")))
         self.assertNotIn("SYN-PRIVATE", str(self.page()))
+
+    def test_a_clipped_option_is_never_a_choice_without_its_authorizing_line(self):
+        for text in ("Please explain option A.", "I didn't choose A.", "Do not choose A.",
+                     "I choose B, not A.", "I have no idea whether A is correct.",
+                     "A. 我没看懂这个词", "A项是什么意思？", "> I choose A.", "不要选 A。"):
+            self.turn(text)
+            with self.subTest(text=text):
+                self.denied(dict(unit="Q21", role="question_attempt", evidence=cite("A")))
+        self.turn("I choose A. Please explain option B.")
+        self.save(dict(unit="Q21", role="question_attempt", evidence=cite("A")))
+        with workspace.database(self.root, self.key) as db:
+            section = workspace.saved_section(db, workspace.head(db), "Q21")
+        self.assertEqual(section["blocks"][0]["choice"], "A")
+        self.assertIsNone(section["grant"])
+
+    def test_language_requests_and_unanswered_questions_leave_the_first_choice_open(self):
+        for text in ("Please explain option A.", "I have not chosen anything yet.",
+                     "I haven’t chosen an answer yet.", "A. 我没看懂这个词", "我还没选，先别讲。",
+                     "I need a hint.", "Please explain the first sentence.", "我还没选，因为我没看懂。"):
+            self.turn(text)
+            with self.subTest(text=text):
+                self.denied(dict(unit="Q21", role="question_attempt", evidence=cite(text)))
+        self.turn("A. 我没看懂这个词")
+        self.save(self.panel("A", "A. 我没看懂这个词"))
+        text = "Q21: B because the first sentence mentions it."
+        self.turn(text)
+        self.save(dict(unit="Q21", role="question_attempt", evidence=cite(text)))
+        with workspace.database(self.root, self.key) as db:
+            section = workspace.saved_section(db, workspace.head(db), "Q21")
+        attempt, = [b for b in section["blocks"] if b["role"] == "question_attempt"]
+        self.assertEqual((attempt["text"], attempt["choice"]), (text, "B"))
+        self.assertIsNone(section["grant"])
+        self.turn("C")
+        self.denied(dict(unit="Q21", role="question_attempt", evidence=cite("C")))
+        self.assertNotIn("SYN-PRIVATE", str(self.page()))
+
+    def test_verified_choices_keep_the_original_reason_and_unverified_reason_never_gets_a_verdict(self):
+        for i, (text, choice) in enumerate((
+                ("A", "A"), ("I choose A.", "A"), ("I chose B because the text mentions the sea.", "B"),
+                ("I choose B. The first sentence mentions it.", "B"), ("我选 B，第一句提到了它。", "B"),
+                ("第21题，我选 C，因为第一句出现了火车。", "C"), ("第21题选D，因为第一句提到了月亮。", "D"),
+                ("I think the first sentence mentions a chair, but I am unsure.", None))):
+            with self.subTest(text=text):
+                self.turn(text)
+                self.save(dict(unit="Q21", role="question_attempt", evidence=cite(text)))
+                with workspace.database(self.root, self.key) as db:
+                    section = workspace.saved_section(db, workspace.head(db), "Q21")
+                attempt, = section["blocks"]
+                self.assertEqual((attempt["text"], attempt["choice"]), (text, choice))
+                self.assertIsNone(section["grant"])
+                verdict = self.key + " Q21 只告诉我对不对"
+                self.turn(verdict, ("user", "choice", text))
+                request = dict(unit="Q21", role="question_request", permission="verdict",
+                               unlocked_question=self.key + "/Q21", evidence=cite(verdict))
+                if choice:
+                    self.save(request)
+                    self.assertNotIn("SYN-PRIVATE", str(self.page()))
+                else:
+                    self.denied(request)
+                self.state = workspace.apply(self.repo, self.root, demo.conversation(self.root, 0), dict(
+                    operation="reset", operation_id=f"next-{i}", entity_key=self.key, **workspace.scope(self.state),
+                    expected_revision=self.state["revision"], new_source_version=self.state["source_version"],
+                    active_unit_id="Q21"))
+
+    def test_requests_and_non_attempts_cannot_unlock_a_sentence_as_a_first_translation(self):
+        translation = dict(unit="S01", role="translation", text="A complete translation.")
+        for text in ("Only a hint, please.", "Please give me a hint only.", "I will try first.",
+                     "I have not translated this yet.", "I haven’t translated this yet.", "只给一个提示。",
+                     "我还没翻译。", "我还没开始翻译。", "请解释这句话。", "Please translate this sentence."):
+            with self.subTest(text=text):
+                self.turn(text)
+                attempt = dict(unit="S01", role="first_attempt", evidence=cite(text))
+                self.denied(attempt)
+                self.denied(attempt, translation)
+                self.denied(translation)
+                self.assertEqual(self.section("S01")["stage"], "before_translation")
+        self.turn("Only a hint, please.")
+        self.denied(dict(unit="S01", role="first_attempt", evidence=cite("hint")), translation)
+        real = "米拉把一本笔记本放在窗边。"
+        self.turn(real)
+        self.save(dict(unit="S01", role="first_attempt", evidence=cite(real)))
+        self.assertEqual(self.section("S01")["stage"], "after_translation")
+        self.assertEqual(self.section("S01")["blocks"][0]["text"], real)
+
+    def test_answer_hold_leaves_the_explicit_language_request_available(self):
+        for tail in ("Don't tell me the correct answer.", "Do not show me the correct answer.",
+                     "Don't give me any hints.", "不要告诉我正确答案。"):
+            text = "Please explain option A. " + tail
+            self.turn(text)
+            with self.subTest(tail=tail):
+                self.save(self.panel("A", text))
+                self.assertEqual([b["role"] for b in self.section("Q21")["blocks"]], ["question_language"])
+                self.assertNotIn("SYN-PRIVATE", str(self.page()))
 
     def test_explicit_holds_and_local_points_are_bound_to_the_same_object(self):
         for text in ("Please don’t explain this sentence.", "Please explain this sentence. Actually, give me a hint only."):
@@ -275,7 +617,8 @@ class Lesson(unittest.TestCase):
         text = "Please explain just one word."
         self.turn(text)
         self.denied(dict(direct, evidence=cite(text)), local("placed", "放置"), local("notebook", "笔记本"))
-        self.turn(self.sentence, ("user", "prior", "第21题只给一个提示。"))
+        self.turn(self.sentence, ("user", "resume", "Please explain this sentence."),
+                  ("user", "prior", "第21题只给一个提示。"))
         self.save(dict(unit="S01", role="direct_request", evidence=cite(self.sentence)),
                   dict(unit="S01", role="figure", data=diagram(self.sentence, "米拉放下了笔记本。")))
 
@@ -422,6 +765,68 @@ class Lesson(unittest.TestCase):
         self.assertIn("PRIVATE-READING", str(fixture.query(**kwargs)))
         self.assertIn("PRIVATE-READING", str(fixture.query(**dict(kwargs, source_id=path))))
 
+    def test_withdrawal_closes_aliases_and_survives_an_independent_reset(self):
+        grant = self.review()
+        self.assertFalse(review_withdrawn(self.key, "Q21", repo=self.repo))
+        self.save(dict(unit="Q21", role="protect"))
+        self.denied(grant)
+        path = "articles/synthetic-1.md"
+        aliases = (self.key, path, str(self.repo / path), "EXAM-READING-2098-T1",
+                   "raw/articles/exam-reading-corpus/2098/text-1.json")
+        db_path = workspace.path_for(self.root, self.key)
+        before = db_path.read_bytes()
+        for alias in aliases:
+            self.assertTrue(review_withdrawn(alias, "Q21", repo=self.repo))
+        self.assertFalse(review_withdrawn(demo.OTHER, "Q21", repo=self.repo))
+        self.assertFalse(workspace.path_for(self.root, demo.OTHER).exists())
+        self.assertFalse(review_withdrawn(self.key, "Q22", repo=self.repo))
+        self.assertEqual(db_path.read_bytes(), before)
+        self.assertFalse(self.section("Q21")["blocks"])
+        self.turn(grant["evidence"]["quote"], ("user", "hold", "先撤回。"))
+        self.save(grant)
+        self.assertFalse(review_withdrawn(self.key, "Q21", repo=self.repo))
+        self.state = workspace.apply(self.repo, self.root, self.ctx, dict(
+            operation="reset", operation_id="reset", entity_key=self.key, **workspace.scope(self.state),
+            expected_revision=self.state["revision"], new_source_version=self.state["source_version"],
+            active_unit_id="Q21"))
+        self.assertTrue(review_withdrawn(self.key, "Q21", repo=self.repo))
+        self.assertNotIn("SYN-PRIVATE", str(self.page()))
+
+    def test_direct_and_tabbed_renderers_respect_withdrawal_until_the_next_atomic_grant(self):
+        grant = self.review()
+        renderer = figures.native_renderer(self.repo)
+        review = dict(tab="A", summary="Rendered only with current access.")
+        figure = dict(unit="Q21", role="review_figure", review=review)
+
+        def check(*, closed):
+            for key in (self.key, "EXAM-READING-2098-T1"):
+                direct = dict(source_id=key, question_id="Q21", unlocked_question=key + "/Q21", review=review)
+                panel = dict(direct, schema="english-question-diagram-v2", mode="review",
+                             options=[dict(label=tab) for tab in "ABCD"])
+                if closed:
+                    with patch("english_pipeline.reading_preparation.query_review",
+                               side_effect=AssertionError("review source opened after withdrawal")):
+                        with self.assertRaisesRegex(ValueError, "withdrawn"):
+                            renderer.review_fragment(direct, "synthetic")
+                        with self.assertRaisesRegex(ValueError, "withdrawn"):
+                            renderer.question_fragment(panel, self.root / "question.html")
+                else:
+                    self.assertIn(review["summary"], renderer.review_fragment(direct, "synthetic"))
+                    self.assertIn(review["summary"], renderer.question_fragment(panel, self.root / "question.html")[1])
+
+        check(closed=False)
+        self.save(dict(unit="Q21", role="protect"))
+        check(closed=True)
+        self.turn(grant["evidence"]["quote"], ("user", "hold", "先撤回。"))
+        with patch.object(figures, "review_figure", side_effect=ValidationError("simulated render failure")):
+            self.denied(grant, figure)
+        check(closed=True)
+        self.save(grant, figure)
+        self.assertEqual([b["role"] for b in self.section("Q21")["blocks"]], ["answer", "review_figure"])
+        check(closed=False)
+        self.save(dict(unit="Q21", role="protect"))
+        check(closed=True)
+
     def test_legacy_review_command_cannot_reopen_a_revoked_question_or_alias(self):
         from scripts import prepare_english_readings as cli
         def run(source, *, closed):
@@ -461,8 +866,11 @@ class Lesson(unittest.TestCase):
         source = {**workspace.read_article(self.repo, self.root, self.key)["binding"], "unit_id": "S01"}
         def version(meaning):
             return dict(unit="S01", role="figure", data=diagram(sentence, meaning))
+        instruction = "Please explain this sentence."
+        self.ctx = demo.conversation(self.root, 0, [("user", "now", sentence), ("user", "ask", instruction)])
         with patch.object(workspace.time, "time", return_value=1000):
-            self.save(dict(unit="S01", role="direct_request", evidence=cite(sentence)), version("旧版内容"))
+            self.save(dict(unit="S01", role="direct_request", extent="sentence",
+                           evidence=cite(instruction, "ask")), version("旧版内容"))
         receipt = figures.article_inline(self.repo, self.root, self.state, self.root / "chat")
         revision = self.root / "chat" / REVISION_DIR / (receipt["revision_sha256"] + ".html")
         with patch.object(workspace.time, "time", return_value=2000):

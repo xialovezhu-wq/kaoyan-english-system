@@ -58,27 +58,36 @@ def _excerpt(messages, ref, role, *, original=""):
     return quote, row["metadata"]["rollout_line"]
 
 
+def _first_translation(messages, ref, original):
+    from .question_scope import require_translation_attempt
+
+    quote, line = _excerpt(messages, ref, "user", original=original)
+    row = next(m for m in messages if m["role"] == "user" and m["message_id"] == ref["message_id"])
+    require_translation_attempt(row, quote, original)
+    return quote, line
+
+
 def _direct_request(messages, ref, original):
     """A cited older instruction cannot override the learner's current turn."""
-    from .question_scope import feedback_withheld
+    from .question_scope import (
+        _DECLINED_HINT, _HINT_WORD, _INDEPENDENT, _asks_only_point, authored_language_request,
+        feedback_withheld, request_text,
+    )
 
     quote, line = _excerpt(messages, ref, "user")
     current = next(row for row in reversed(messages) if row["role"] == "user")
     if current["message_id"] != ref["message_id"] or current["metadata"]["rollout_line"] != line:
         raise ValidationError("current_direct_request_required")
-    spans = learner_message_spans(current)
+    spans = learner_message_spans({**current, "content": request_text(current)})
     body = "\n".join(spans).replace(original, "")
     request = quote.replace(original, "")
     if (not any(quote in span for span in spans) or feedback_withheld(body, request)
-            or re.search(r"(?:我先|先让我|我想先自己)(?:试着)?(?:翻译|译|作答)|只(?:要|给我|给)?(?:个|一点)?提示"
-                         r"|\b(?:do not|don['’]t|no|never)\s+(?:yet\s+)?(?:explain|translate|rewrite|"
-                         r"(?:give|show|tell) (?:me )?(?:a |the )?(?:translation|explanation|rewrite))"
-                         r"|\b(?:hint[s]? only|only (?:a )?hint[s]?|(?:let me|I(?:'ll| will| want to)) (?:try|translate) first)\b",
-                         body, re.I)
-            or not re.search(r"讲[一解讲下]|解[释析]|翻译|怎么译|译文|意思|改写|表达|对比|比较|润色|怎么理解"
-                             r"|\b(?:explain|explanation|translate|translation|rephrase|paraphrase|rewrite|compare|mean|means"
-                             r"|alternatives|help me understand|how (?:would|do) you say)\b",
-                             request, re.I)):
+            or _INDEPENDENT.search(_DECLINED_HINT.sub("", body)) or _asks_only_point(body, original)
+            or _HINT_WORD.search(_DECLINED_HINT.sub("", body))
+            or re.search(r"(?:别|不要|不用|不必|无需|请勿).{0,12}(?:改写|润色|对比|比较)"
+                         r"|\b(?:do not|don't|don’t|never|no)\s+(?:yet\s+)?(?:rewrite|rephrase|compare|"
+                         r"(?:give|show|tell) (?:me )?(?:a |the )?rewrite)\b", body, re.I)
+            or not authored_language_request(body, request)):
         raise ValidationError("explicit_direct_explanation_required")
 
 
@@ -147,7 +156,7 @@ def render_comparison(repo, data, read_messages, *, display_id=None):
     if stage == "direct_explanation":
         _direct_request(messages, data.get("direct_request"), original)
     if first is not None or stage == "after_translation":
-        quote, first_line = _excerpt(messages, first, "user", original=original)
+        quote, first_line = _first_translation(messages, first, original)
         if source_line is not None and first_line < source_line:
             raise ValidationError("the cited translation predates this source message")
         # A bare acknowledgment cannot stand in for a translation at either stage.
@@ -259,7 +268,7 @@ def _check_current_unit(context, receipt, messages):
             _direct_request([m for m in messages if m["metadata"]["rollout_line"] <= origin["rollout_line"]],
                             receipt["stage_message"], original_text)
         else:
-            _excerpt(messages, receipt["stage_message"], "user", original=original_text)
+            _first_translation(messages, receipt["stage_message"], original_text)
     except ValidationError as exc:
         raise Refusal("unavailable", "STAGE_MESSAGE_UNAVAILABLE") from exc
 

@@ -11,7 +11,6 @@ if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
 from english_pipeline.errors import PipelineError, ValidationError
-from english_pipeline.question_scope import review_withdrawn
 from english_pipeline.reading_preparation import DEFAULT_OUTPUT, build, query, query_review, verify
 
 
@@ -48,6 +47,7 @@ def main() -> int:
             if args.command == "query":
                 result = query(output, unit_id=args.unit_id, paragraph_id=args.paragraph_id, **scope)
             else:
+                from english_pipeline.question_scope import review_withdrawn
                 article = query(output, **scope)
                 if review_withdrawn(article["source_id"], args.question_id, repo=repo):
                     raise ValidationError("question review authorization was withdrawn")

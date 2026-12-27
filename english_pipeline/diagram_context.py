@@ -1,10 +1,11 @@
 """Prepare and reuse one answer-free context for an English sentence diagram."""
 from __future__ import annotations
 
+import re
 
 from .errors import ValidationError
 from .exam_lexicon import LEXICON_DB, contains_form, vocabulary_key, vocabulary_references
-from .memory_query import _fit, _state_identity, query_memory_context
+from .memory_query import _fit, _refresh_diagram_access, _state_identity, query_memory_context
 from .personal_summary import normalize_key
 from .reading_preparation import DEFAULT_OUTPUT, query as read_unit
 from .util import atomic_write_bytes, canonical_bytes, load_json, object_sha256, text_sha256
@@ -36,27 +37,63 @@ def _memory_identity(state):
     return [list(stat) if stat is not None else None for stat in _state_identity(state)]
 
 
-def _source_scope(repo, source_id, unit_id, *, source_hash=None, record_sha256=None):
+def _projection_identity(state, memory):
+    # An immutable database can disappear independently of its current pointer.
+    generation = (memory or {}).get("generation")
+    if isinstance(generation, str) and re.fullmatch(r"[0-9a-f]{64}", generation):
+        return _file_identity(state / "memory/generations" / generation / "memory.sqlite3")
+    return None
+
+
+def _check_article_owner(repo, scope, receipt, root):
+    """The saved receipt is a precondition, never authority to open another chat's lesson."""
+    from .article_workspace import RUNTIME, database, head, metadata
+    from .constants import REPO_ROOT
+    from .expression_receipts import live_session
+
+    if root is None:
+        root = RUNTIME if repo.resolve() == REPO_ROOT.resolve() else repo.parent
+    session = live_session(None)
+    if not session or not isinstance(receipt, dict) or not scope.get("source_id"):
+        raise ValidationError("article context requires the current conversation")
+    with database(root, scope["source_id"]) as db:
+        current = head(db)
+        if not current or current.get("session") != session:
+            raise ValidationError("article context requires the current conversation")
+        binding = {key: scope.get(key) for key in ("source_id", "source_hash", "record_sha256")}
+        if (metadata(current) != receipt or current["entity_key"] != scope["source_id"]
+                or current["binding"] != binding or object_sha256(binding) != current["source_version"]
+                or scope.get("kind") != "article" or scope.get("question_id")
+                or scope.get("unit_id") not in current["originals"]):
+            raise ValidationError("article context revision or permission changed")
+
+
+def _source_scope(repo, source_id, unit_id, *, source_hash=None, record_sha256=None, bound=False):
     selected = read_unit(repo / DEFAULT_OUTPUT, repo_root=repo, source_id=source_id, unit_id=unit_id,
                          source_hash=source_hash, record_sha256=record_sha256)
     unit = selected["unit"]
     if unit.get("answer_exposure") != "answer_free":
         raise ValidationError("diagram context requires a practice-safe unit")
+    if text_sha256(unit["text"]) != unit["text_sha256"]:
+        raise ValidationError("diagram source sentence differs from its indexed digest")
     scope = {"source_id": selected["source_id"], "source_hash": selected["source_hash"],
              "reference_id": selected["reference_id"], "unit_id": unit["unit_id"], "kind": unit["kind"],
              "question_id": unit.get("question_id"), "text_sha256": unit["text_sha256"]}
-    if record_sha256 is not None:
+    if record_sha256 is not None or bound:
         scope["record_sha256"] = selected["record_sha256"]
     return scope, unit["text"], unit.get("paragraph_id")
 
 
-def _reuse_points(previous, keys, query, budget):
+def _reuse_points(previous, keys, query, budget, *, refresh=None):
     """Reuse only complete exact-key results from the same verified teaching generation."""
     keys = list(dict.fromkeys(normalize_key(key) for key in keys))
     if (not 1 <= len(keys) <= 8 or not 512 <= budget <= 16384
             or not previous or previous.get("status") != "ready"
             or previous.get("view") != "teaching" or not previous.get("generation")
-            or previous.get("coverage", {}).get("budget_limited")):
+            or previous.get("coverage", {}).get("budget_limited")
+            or "evidence_bundle" in previous or "evidence_bundle" in previous.get("coverage", {})
+            or any(point.get("retrieval_method", "exact_key") != "exact_key"
+                   or point.get("visibility", "answer_free") != "answer_free" for point in previous["matched"])):
         return query(keys)
     saved = {point["key"]: point for point in previous["matched"] if point["key"] in keys}
     missing = [key for key in keys if key not in saved]
@@ -69,6 +106,9 @@ def _reuse_points(previous, keys, query, budget):
         return query(keys)
     if any(result.get(k) != previous.get(k) for k in ("generation", "summary_index_sha256")):
         raise ValidationError("personal memory changed during diagram reuse")
+    if refresh is not None:
+        refreshed = refresh({**previous, "matched": list(saved.values())})
+        saved = {point["key"]: point for point in refreshed["matched"]}
     if missing:
         saved.update({point["key"]: point for point in result["matched"]})
     points = [saved[key] for key in keys]
@@ -80,23 +120,30 @@ def _reuse_points(previous, keys, query, budget):
 def prepare_diagram_context(repo, state, path, *, source_id=None, unit_id=None, text=None,
                             keys=(), ids=(), query=None, focus_key=None, vocabulary=(),
                             max_bytes=6144, lexicon_db=None, include_evidence=False,
-                            source_hash=None, record_sha256=None, article_receipt=None, reuse=False):
+                            source_hash=None, record_sha256=None, article_receipt=None, reuse=False,
+                            article_root=None):
     if path is not None and (not path.is_absolute() or not path.name.endswith(".context.json") or path.is_symlink()):
         raise ValidationError("diagram context output must be an absolute .context.json file")
     scope = {"source_id": None}
     previous = {}
+    if article_receipt is not None and not (source_id and unit_id):
+        raise ValidationError("article context requires an indexed sentence")
     if reuse:
         if path is None or not article_receipt or not source_id or not unit_id or ids or query or include_evidence:
             raise ValidationError("reuse requires this article's exact sentence context")
         previous = _read_context(path)
         if previous.get("article_receipt") != article_receipt:
             raise ValidationError("article context revision or permission changed")
+        _check_article_owner(repo, previous["scope"], article_receipt, article_root)
     paragraph_id = None
     if source_id or unit_id:
         if not (source_id and unit_id):
             raise ValidationError("a diagram source requires both source ID and unit ID")
         scope, original, paragraph_id = _source_scope(
-            repo, source_id, unit_id, source_hash=source_hash, record_sha256=record_sha256)
+            repo, source_id, unit_id, source_hash=source_hash, record_sha256=record_sha256,
+            bound=article_receipt is not None)
+        if article_receipt is not None and not previous:
+            _check_article_owner(repo, scope, article_receipt, article_root)
         if previous and (previous["scope"] != scope or previous["sentence"] != original):
             raise ValidationError("reading source changed since this diagram context was prepared")
         if text is not None and text != original:
@@ -129,8 +176,10 @@ def prepare_diagram_context(repo, state, path, *, source_id=None, unit_id=None, 
             return query_memory_context(repo, state, keys=requested, ids=ids, query=query,
                 source_id=scope["source_id"], unit_id=scope.get("unit_id"), question_id=scope.get("question_id"),
                 max_bytes=max_bytes, diagram=True, article_container_id=container, include_evidence=include_evidence)
-        if previous and previous["memory_state"] == memory_state:
-            history = _reuse_points(previous["memory"], ordered, read_points, max_bytes)
+        if (previous and previous["memory_state"] == memory_state
+                and previous.get("projection_state") == _projection_identity(state, previous["memory"])):
+            history = _reuse_points(previous["memory"], ordered, read_points, max_bytes,
+                                    refresh=lambda cached: _refresh_diagram_access(repo, state, cached))
         else:
             history = read_points(ordered)
     cached = {}
@@ -149,7 +198,10 @@ def prepare_diagram_context(repo, state, path, *, source_id=None, unit_id=None, 
                "vocabulary": [{"target": list(target), "reference": ref} for target, ref in references.items()],
                "memory_state": memory_state, "lexicon_state": lexicon_state}
     if article_receipt is not None:
-        payload.update(article_receipt=article_receipt, paragraph_id=paragraph_id)
+        # A direct caller need not hold the workspace's read transaction.
+        _check_article_owner(repo, scope, article_receipt, article_root)
+        payload.update(article_receipt=article_receipt, paragraph_id=paragraph_id,
+                       projection_state=_projection_identity(state, history))
     encoded = canonical_bytes(payload if path is None else {**payload, "context_sha256": object_sha256(payload)})
     if len(encoded) > MAX_CONTEXT_BYTES:
         raise ValidationError("diagram context exceeds the byte limit")
@@ -174,12 +226,16 @@ def _read_context(path):
     return payload
 
 
-def load_diagram_context(repo, state, path, *, lexicon_db=None, article_receipt=None):
+def load_diagram_context(repo, state, path, *, lexicon_db=None, article_receipt=None, article_root=None):
     payload = _read_context(path)
-    if (article_receipt is not None and "article_receipt" in payload
-            and payload["article_receipt"] != article_receipt):
-        raise ValidationError("article context revision or permission changed")
-    if payload["memory"] is not None and payload["memory_state"] != _memory_identity(state):
+    if "article_receipt" in payload:
+        if article_receipt is not None and payload["article_receipt"] != article_receipt:
+            raise ValidationError("article context revision or permission changed")
+        _check_article_owner(repo, payload["scope"], payload["article_receipt"], article_root)
+    if payload["memory"] is not None and (
+            payload["memory_state"] != _memory_identity(state)
+            or ("projection_state" in payload
+                and payload["projection_state"] != _projection_identity(state, payload["memory"]))):
         raise ValidationError("personal memory changed since this diagram context was prepared")
     lexicon_db = lexicon_db or repo / LEXICON_DB
     if payload["vocabulary"] and payload["lexicon_state"] != _file_identity(lexicon_db):
@@ -192,4 +248,10 @@ def load_diagram_context(repo, state, path, *, lexicon_db=None, article_receipt=
             raise ValidationError("reading source changed since this diagram context was prepared")
     if text_sha256(payload["sentence"]) != scope["text_sha256"]:
         raise ValidationError("diagram context sentence differs from its source identity")
+    if payload["memory"] is not None:
+        payload["memory"] = _refresh_diagram_access(repo, state, payload["memory"])
+        if payload["memory_state"] != _memory_identity(state):
+            raise ValidationError("personal memory changed since this diagram context was prepared")
+    if "article_receipt" in payload:
+        _check_article_owner(repo, scope, payload["article_receipt"], article_root)
     return payload

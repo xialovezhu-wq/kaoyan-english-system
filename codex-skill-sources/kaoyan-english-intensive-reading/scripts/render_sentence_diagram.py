@@ -599,6 +599,11 @@ def review_fragment(data, ident, *, record_sha256=None):
     repo = project_root()
     from english_pipeline.errors import PipelineError
     from english_pipeline.reading_preparation import DEFAULT_OUTPUT, query_review
+    from english_pipeline.question_scope import _publishing_review, review_withdrawn
+    identity = (repo.resolve(), data["source_id"], data["question_id"], data.get("source_hash"), record_sha256)
+    if (_publishing_review.get() != identity
+            and review_withdrawn(data["source_id"], data["question_id"], repo=repo)):
+        raise ValueError("question review authorization was withdrawn")
     try:
         index = repo / DEFAULT_OUTPUT
         verified = query_review(index, repo_root=repo, source_id=data["source_id"],

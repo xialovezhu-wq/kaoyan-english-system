@@ -158,6 +158,7 @@
     #__ROOT_ID__ .sentence-node { grid-area: var(--node-area); }
   }
 </style>
+<!--reading-history-contrasts-v1-->
 <script type="application/json" id="__ROOT_ID__-data">__SENTENCE_DATA__</script>
 <script>
 (function mount(root, data, primary, shell = root.querySelector('.lesson-columns').cloneNode(true), isBreakdown = false) {
@@ -474,11 +475,13 @@
   }
 
   function showHistory(node) {
+    if (data.translation_protected || node.translation_protected ||
+        node.parts?.some(part => part.translation_protected)) return;
     const observation = node.personal_observation;
     const term = observation?.key?.match(/^(?:word|phrase):(.+)$/)?.[1];
     if (!term) return;
     const words = node.vocabulary || [];
-    const related = words.filter(w => [w.item,w.source_form].some(f => f.toLowerCase() === term.toLowerCase()));
+    const related = words.filter(w => [w.item,w.source_form].some(f => f?.toLowerCase() === term.toLowerCase()));
     if (words.length > 1 && !related.length) return;
     const otherArticle = observation.scope_match === 'other_article';
     if (otherArticle && (!observation.source_article || !observation.study_date)) return;
@@ -626,11 +629,18 @@
   function appendFrequency(resources, entry, hasContrast) {
     const head = entry.source_form;
     const ref = entry.reference;
-    if (ref?.status === 'ready' && ref.coverage && [ref.counts?.I, ref.counts?.II].every(n => Number.isInteger(n) && n >= 0)) {
+    const validCount = n => Number.isSafeInteger(n) && n >= 0;
+    const bothCounts = counts => validCount(counts?.I) && validCount(counts?.II);
+    if (ref?.status === 'ready' && bothCounts(ref.counts)) {
+      const coverage = key => {
+        const value = ref.coverage?.[key];
+        return typeof value === 'string' && value.trim() ? value : '统计范围未记录';
+      };
       const frequency = element('section');
       frequency.append(element('h5','词频'));
-      const differentForm = head.toLowerCase() !== (ref.item || entry.item).toLowerCase();
-      const showSurfaceFirst = hasContrast && differentForm && ref.source_form_counts && ref.count_mode === 'lemma';
+      const differentForm = head.toLowerCase() !== (ref.item || entry.item || head).toLowerCase();
+      const hasSurfaceCounts = bothCounts(ref.source_form_counts);
+      const showSurfaceFirst = hasContrast && differentForm && hasSurfaceCounts && ref.count_mode === 'lemma';
       if (showSurfaceFirst) {
         frequency.append(element('strong', head + ' 原词形 · 英一 ' + ref.source_form_counts.I +
           ' 次 · 英二 ' + ref.source_form_counts.II + ' 次'));
@@ -639,15 +649,18 @@
       } else {
         frequency.append(element('strong','英一 ' + ref.counts.I + ' 次 · 英二 ' + ref.counts.II + ' 次'));
       }
-      frequency.append(element('p','英语一 ' + ref.coverage.I + '；英语二 ' + ref.coverage.II + '。' +
-        (ref.count_mode === 'lemma' ? '含词形变化。' : '按原词形统计。') + '计数涵盖该词条各义项。'));
-      if (ref.source_form_counts && !showSurfaceFirst && (differentForm || ref.ambiguous_forms?.length)) {
+      const mode = ref.count_mode === 'lemma' ? '含词形变化。' :
+        ref.count_mode === 'surface' ? '按原词形统计。' : '计数方式未记录。';
+      frequency.append(element('p','英语一 ' + coverage('I') + '；英语二 ' + coverage('II') + '。' +
+        mode + '计数涵盖该词条各义项。'));
+      if (hasSurfaceCounts && !showSurfaceFirst && (differentForm || ref.ambiguous_forms?.length)) {
         frequency.append(element('p',head + ' 原词形：英一 ' + ref.source_form_counts.I + ' 次，英二 ' + ref.source_form_counts.II + ' 次。'));
       }
       if (ref.match_type === 'contiguous_phrase') frequency.append(element('p','词组统计连续出现的序列。'));
       if (ref.ambiguous_forms?.length) frequency.append(element('p','同形词待定处单列：' + ref.ambiguous_forms.map(f => f.surface + ' ' + f.n + ' 处').join('、')));
       if (ref.forms?.length) frequency.append(element('p','归并词形（两卷合计）：' + ref.forms.map(f => f.surface + ' ' + f.n).join('、')));
-      frequency.append(element('small','旧统考参考 ' + ref.counts.I_legacy + ' 次。' + ref.coverage.legacy));
+      const legacy = validCount(ref.counts.I_legacy) ? '旧统考参考 ' + ref.counts.I_legacy + ' 次。' : '旧统考次数未记录。';
+      frequency.append(element('small',legacy + coverage('legacy')));
       resources.append(frequency);
     } else {
       resources.append(element('p', '词频暂不可用。'));

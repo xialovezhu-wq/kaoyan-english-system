@@ -79,11 +79,16 @@ def _backend_choice(state: Path, requested: str) -> tuple[str, Path | None, str 
         # binds the exact package version, index verification and mirror.
         _, ready = adapters._load_ready(adapters.RUNTIME_ROOT.resolve(), backend, mirror)
         verification = ready.get("index_verification", {})
-        count = len(ready["members"])
+        members = ready["members"]
+        count = len(members)
+        counts = ("note_count", "embedded_note_count", "pending_chunks", "vector_count")
         if (ready.get("schema_version") != adapters.SCHEMA or ready.get("status") != "ready"
                 or ready.get("backend") != backend or ready.get("mirror_dir") != str(mirror)
                 or not isinstance(ready.get("package_version"), str) or not ready["package_version"].strip()
-                or ready.get("mirror_sha256") != object_sha256(ready["members"])
+                or not isinstance(members, dict) or ready.get("mirror_sha256") != object_sha256(members)
+                or ready.get("corpus_id") != object_sha256([str(mirror), ready["mirror_sha256"]])[:16]
+                or any(member.get("visibility") != "answer_free" for member in members.values())
+                or any(type(verification.get(k)) is not int for k in counts)
                 or verification.get("status") != "PASS" or not count
                 or verification.get("note_count") != count or verification.get("embedded_note_count") != count
                 or verification.get("pending_chunks") != 0 or verification.get("vector_count", 0) < count
@@ -124,7 +129,7 @@ def _budget(result: dict[str, Any], maximum: int) -> dict[str, Any]:
 
 def _external_mirror(state: Path, current: dict[str, Any]) -> Path | None:
     """Only a lifecycle-filtered, current mirror may reach a local embedder."""
-    from .memory_store import lifecycle_fingerprint, read_lifecycle
+    from .memory_store import PROJECTION_SCHEMA, lifecycle_fingerprint, read_lifecycle
     pointer_path = state / "memory/backend-mirror.json"
     if not pointer_path.is_file():
         return None
@@ -132,7 +137,9 @@ def _external_mirror(state: Path, current: dict[str, Any]) -> Path | None:
     summary = state / "personal-summary/current.json"
     claims = state / "memory/claims.json"
     if (pointer.get("schema_version") != "english_memory_backend_mirror_v1"
+            or current.get("schema_version") != PROJECTION_SCHEMA
             or not re.fullmatch(r"[a-f0-9]{64}", str(current.get("generation", "")))
+            or current.get("summary_index_sha256") != pointer.get("summary_index_sha256")
             or pointer.get("generation") != current.get("generation")
             or not summary.is_file()
             or pointer.get("summary_index_sha256") != file_sha256(summary)
@@ -209,7 +216,8 @@ def run_memory_command(args: argparse.Namespace) -> dict[str, Any]:
         diagnostic: dict[str, Any] = {"name": "native", "api_requests": 0}
         # An explicit identity never broadens to a natural-language search.
         known_publication = getattr(args, "known_publication", None)
-        if args.query and not (args.key or args.id) and not known_publication and args.backend != "native":
+        if (args.query and len(args.query) <= 1000 and not (args.key or args.id)
+                and not known_publication and args.backend != "native"):
             deadline = time.monotonic() + 2.0
             backend, mirror, reason = _backend_choice(state, args.backend)
             if reason:
@@ -219,7 +227,7 @@ def run_memory_command(args: argparse.Namespace) -> dict[str, Any]:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         raise TimeoutError
-                    if args.question_id:
+                    if args.question_id or args.unlocked_question_id:
                         diagnostic.update(status="degraded", degraded="scoped_query_native_only")
                     else:
                         from .memory_backends import search_candidates

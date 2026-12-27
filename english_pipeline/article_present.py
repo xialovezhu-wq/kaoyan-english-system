@@ -104,14 +104,18 @@ def chat_link(root, key, ready):
     return url
 
 
+def same_revision(state, page):
+    return (isinstance(page, dict) and type(page.get("revision")) is int
+            and type(state.get("revision")) is int
+            and all(state.get(k) and page.get(k) == state[k]
+                    for k in ("entity_key", "revision", "content_hash", "source_version", "attempt_id", "access_epoch")))
+
+
 def fallback_text(state, page, anchor=None, tab=None, *, root=None, block_id=None):
     """Use only the requested public unit from this exact, still-authorized revision."""
-    if (not isinstance(page, dict) or type(page.get("revision")) is not int
-            or type(state.get("revision")) is not int or any(
-                page.get(k) != state.get(k) or not state.get(k)
-                for k in ("entity_key", "revision", "content_hash", "source_version", "attempt_id", "access_epoch"))):
+    if not anchor or not same_revision(state, page):
         return None
-    unit = anchor or page.get("active_unit_id")
+    unit = anchor
     section = next((s for s in page.get("sections", ()) if s.get("id") == unit), None)
     if not section:
         return None
@@ -125,11 +129,12 @@ def fallback_text(state, page, anchor=None, tab=None, *, root=None, block_id=Non
         return None
     # Do not copy whole projected questions, other tabs, attempts or review answers.
     allowed = {"question_language"} if tab else {"explanation", "hint", "structure", "translation", "vocabulary"}
+    selected = (tab + "-" + block_id) if tab and block_id else block_id
     details = [{"role": b["role"], "text": b["text"]} for b in section.get("blocks", ())
-               if b.get("role") in allowed and b.get("tab") == tab and b.get("text")]
+               if b.get("role") in allowed and b.get("tab") == tab and b.get("text")
+               and (not selected or b.get("id") == selected)]
     if root is not None and not any(row["role"] == "translation" for row in details):
         from .article_figures import SENTENCE_PAYLOAD, read_figure
-        selected = (tab + "-" + block_id) if tab and block_id else block_id
         figure = next((b.get("figure") for b in reversed(section.get("blocks", ()))
                        if b.get("role") == ("question_language" if tab else "figure") and b.get("tab") == tab
                        and b.get("figure") and (not selected or b["id"] == selected)), None)
@@ -158,11 +163,15 @@ def present(rec, root, state, *, mode="update_only", operation_id, anchor=None, 
     safe = None
 
     def fallback(receipt):
-        if receipt["checks"]["served"] != "pass" or (anchor and safe is None):
+        # Display-only failures cannot request more lesson content. An older
+        # projection can prove focus exists without proving a delivery revision.
+        if (mode != "present" or not anchor or receipt["checks"]["served"] != "pass"
+                or not same_revision(state, safe)):
             return receipt
         try:
             folder = root / "synthetic" if key.startswith("SYN-") else root
-            page = safe if safe is not None else read_http(rec, route + "/projection")
+            # A display attempt can outlast an intervening protection change.
+            page = read_http(rec, route + "/projection")
             text = fallback_text(state, page, anchor, tab, root=folder, block_id=block_id)
         except (OSError, ValueError, TypeError, KeyError, ValidationError):
             text = None

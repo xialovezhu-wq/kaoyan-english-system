@@ -99,16 +99,17 @@ def _pair_matches(pair, word, expected=None):
                                                    (pair["target_translation"], pair["translation"])))
 
 
-def _visible_feedback(point, node_id, word):
+def _visible_feedback(point, node_id, word, *, legacy=False):
     if not feedback_matches(point, node_id, word):
         return False
     cue = word.get("sense_cue", "")
     if point.get("kind"):
-        return word["context_meaning"] in point["correction"] and cue in point.get("cue", "")
+        return (word["context_meaning"] in point["correction"]
+                and (cue in point.get("cue", "") or (legacy and "cue" not in point)))
     return word["context_meaning"] == point["correction"] and cue == point.get("cue", "")
 
 
-def reading_feedback_check(model, confirmed_mistakes=None):
+def reading_feedback_check(model, confirmed_mistakes=None, *, _legacy_replay=False):
     """Count distinct expected corrections, including diagnoses missing from the submitted figure."""
     points = model.get("reading_feedback", [])
     words = list(_current_words(model))
@@ -124,8 +125,8 @@ def reading_feedback_check(model, confirmed_mistakes=None):
         cue = word.get("sense_cue", "")
         if (not contains_form(model["sentence"], word["source_form"])
                 or not contains_form(node["text"], word["source_form"])
-                or (model.get("schema") and not cue.strip())
-                or not any(_visible_feedback(p, node["id"], word) for p in points)):
+                or (model.get("schema") and not cue.strip() and not (_legacy_replay and word.get("meanings")))
+                or not any(_visible_feedback(p, node["id"], word, legacy=_legacy_replay) for p in points)):
             missing.append({"node": node["id"], "source_form": word["source_form"]})
     expected = len(words)
     for diagnosis in required:
@@ -284,16 +285,20 @@ def _check_public_model(model):
     aligned = model.get("aligned_text", {}).get("translation", [])
     if protected and (model.get("translation") is not None or aligned or model.get("reading_feedback")):
         raise ValidationError("protected_figure_content")
+    # Older exercises may withhold the full translation and one node while
+    # exposing a different node's bilingual label. Preserve only those plain
+    # public labels. Notes, cues and history still obey the sentence hold.
+    mixed = protected and any(n.get("translation_protected") for n in model["nodes"])
     for node in model["nodes"]:
-        hidden = protected or node.get("translation_protected")
+        hidden = node.get("translation_protected") or (protected and not mixed)
         parts = node.get("parts", [])
         if hidden and node.get("translation") is not None:
             raise ValidationError("protected_figure_content")
         for part in parts:
-            if (hidden or part.get("translation_protected")) and (part.get("translation") is not None
-                                                                   or part.get("sense_cue")):
+            held = hidden or part.get("translation_protected")
+            if (held and part.get("translation") is not None) or ((protected or held) and part.get("sense_cue")):
                 raise ValidationError("protected_figure_content")
-        if hidden or any(p.get("translation_protected") for p in parts):
+        if protected or hidden or any(p.get("translation_protected") for p in parts):
             if (any(node.get(k) for k in ("vocabulary", "comparison_vocabulary", "comparisons", "memory_ref",
                                           "personal_observation", "breakdown", "note"))
                     or any(p.get("node") == node["id"] for p in model.get("reading_feedback", []))
@@ -331,7 +336,8 @@ def compile_figure(ctx, binding, uid, src, change, *, reading=None, reading_poin
             elif change.get("context"):
                 from .diagram_context import load_diagram_context
                 context = load_diagram_context(ctx.repo, ctx.repo / "intake", Path(change["context"]),
-                                               article_receipt=getattr(ctx, "article_receipt", None))
+                                               article_receipt=getattr(ctx, "article_receipt", None),
+                                               article_root=ctx.root)
                 if context["scope"]["source_id"] != binding["source_id"] or context["scope"]["unit_id"] != uid:
                     raise ValidationError("diagram_context_mismatch")
             if config.get("sentence") != original or contains_answer_signal(config):
@@ -342,6 +348,7 @@ def compile_figure(ctx, binding, uid, src, change, *, reading=None, reading_poin
                 renderer.require_sentence_coverage(model)
             if feedback:
                 model["reading_feedback"] = feedback
+                model["reading_feedback_version"] = 2
             exam_sense_examples.attach(ctx.repo, model, binding["source_id"], uid, exam_usages,
                                        prepare_example=renderer.prepare_sentence)
             _check_public_model(model)
@@ -390,7 +397,44 @@ def read_figure(root, digest):
     return data
 
 
-def reading_lookup_texts(model):
+# Only the corresponding template renders both sides of these cards. The
+# per-payload marker lets immutable older figures keep their original scope.
+_HISTORY_CARDS = "<!--reading-history-contrasts-v1-->\n"
+
+
+def _history_lookup_texts(node, *, cards):
+    """Match showHistory's eligibility and the fields appendComparison actually displays."""
+    observation = node.get("personal_observation") or {}
+    match = re.fullmatch(r"(?:word|phrase):(.+)", observation.get("key") or "")
+    if not match:
+        return
+    term = match[1]
+    words = node.get("vocabulary") or []
+    if len(words) > 1 and not any(term.lower() == (word.get(key) or "").lower()
+                                  for word in words for key in ("item", "source_form")):
+        return
+    if observation.get("scope_match") == "other_article" and not (
+            observation.get("source_article") and observation.get("study_date")):
+        return
+    yield term
+    yield from (observation.get(field) or "" for field in ("first_attempt", "correction"))
+    if observation.get("followup_status") in ("prompted", "independent", "self_corrected"):
+        yield observation.get("later_observation") or ""
+    contrasts = observation.get("contrasts") or []
+    if not cards:
+        if contrasts and not observation.get("correction"):
+            yield contrasts[0].get("distinction") or contrasts[0].get("target_meaning") or ""
+        return
+    for pair in contrasts:
+        fields = (("target_text", "target_translation", "text", "translation") if pair.get("target_text")
+                  else ("target", "target_meaning", "other", "other_meaning"))
+        sides = [pair.get(key) for key in fields]
+        if all(isinstance(value, str) and value for value in sides):
+            yield from sides
+            yield pair.get("distinction") or ""
+
+
+def reading_lookup_texts(model, *, history_cards=False):
     """Yield the public text rendered in the figure's word lookup regions."""
     yield model["sentence"]
     for node in model["nodes"]:
@@ -402,37 +446,39 @@ def reading_lookup_texts(model):
         for comparison in node.get("comparisons", []):
             yield from (comparison.get(field, "") for field in
                         ("target_text", "target_translation", "text", "translation", "distinction"))
-        observation = node.get("personal_observation") or {}
-        yield observation.get("key", "").partition(":")[2]
-        yield from (observation.get(field) or "" for field in ("first_attempt", "correction"))
-        if observation.get("followup_status") in ("prompted", "independent", "self_corrected"):
-            yield observation.get("later_observation") or ""
-        for pair in observation.get("contrasts") or []:
-            for field, legacy in (("target_text", "target"), ("target_translation", "target_meaning"),
-                                  ("text", "other"), ("translation", "other_meaning")):
-                yield pair.get(field) or pair.get(legacy) or ""
-            yield pair.get("distinction") or ""
+        if not (model.get("relation_only") or model.get("translation_protected")
+                or any(p.get("translation_protected") for p in node.get("parts", []))):
+            yield from _history_lookup_texts(node, cards=history_cards)
         for entry in [*node.get("vocabulary", []), *node.get("comparison_vocabulary", [])]:
             yield from (entry.get(field, "") for field in
                         ("source_form", "context_meaning", "user_translation", "sense_cue"))
             for use in entry.get("exam_usages", []):
                 yield from (use[field] for field in ("example", "translation"))
-                yield from reading_lookup_texts(use["diagram"])
+                diagram = use.get("diagram")
+                if isinstance(diagram, dict) and diagram.get("sentence") and isinstance(diagram.get("nodes"), list):
+                    yield from reading_lookup_texts(diagram, history_cards=history_cards)
             for sense in entry.get("meanings", []):
                 yield from (sense.get(field, "") for field in ("pos", "meaning", "cue", "example", "translation"))
             ref = entry.get("reference") or {}
             if ref.get("status") == "ready" and ref.get("counts"):
-                yield ref.get("item") or entry["item"]
-                yield from ref.get("coverage", {}).values()
+                yield ref.get("item") or entry.get("item", "")
+                coverage = ref.get("coverage")
+                if isinstance(coverage, dict):
+                    yield from (coverage.get(key) or "" for key in ("I", "II", "legacy"))
                 yield from (form["surface"] for form in ref.get("forms", []) + ref.get("ambiguous_forms", []))
         if "breakdown" in node:
-            yield from reading_lookup_texts(node["breakdown"])
+            yield from reading_lookup_texts(node["breakdown"], history_cards=history_cards)
 
 
 def reading_figure_has_word(figure, word):
-    return any(word in re.findall(r"[A-Za-z]+(?:['-][A-Za-z]+)*", text.replace("’", "'"))
-               for payload in SENTENCE_PAYLOAD.findall(figure.decode())
-               for text in reading_lookup_texts(json.loads(payload)) if isinstance(text, str))
+    html = figure.decode()
+    for payload in SENTENCE_PAYLOAD.finditer(html):
+        cards = html.endswith(_HISTORY_CARDS, 0, payload.start())
+        texts = reading_lookup_texts(json.loads(payload[1]), history_cards=cards)
+        if any(word in re.findall(r"[A-Za-z]+(?:['-][A-Za-z]+)*", text.replace("’", "'"))
+               for text in texts if isinstance(text, str)):
+            return True
+    return False
 
 
 def refresh_sentence_figure(ctx, section, src, change, source_id):
@@ -493,6 +539,19 @@ def _chat_graph(renderer, model, links, *, article_url=None):
     return graph
 
 
+def _saved_feedback_check(model):
+    """Keep old signed corrections readable without claiming they contained new cues."""
+    checked = reading_feedback_check(model)
+    if not checked["missing"] or "reading_feedback_version" in model:
+        return checked
+    # Prior releases allowed a meaning list instead of a cue, or a structural
+    # row without a separate cue. Source, quote and correction remain required.
+    legacy = reading_feedback_check(model, _legacy_replay=True)
+    if legacy["missing"]:
+        return checked
+    return {**legacy, "policy": "legacy_saved_feedback"}
+
+
 def _serialized_checks(fragment, panels):
     """Check the final serialized panels against their source vocabulary, including merged rows."""
     payloads = SENTENCE_PAYLOAD.findall(fragment)
@@ -503,7 +562,7 @@ def _serialized_checks(fragment, panels):
         delivered = json.loads(payload)
         if delivered != graph or delivered.get("reading_feedback", []) != model.get("reading_feedback", []):
             raise ValidationError("inline_feedback_mismatch")
-        checks[key] = reading_feedback_check({**model, "reading_feedback": delivered.get("reading_feedback", [])})
+        checks[key] = _saved_feedback_check({**model, "reading_feedback": delivered.get("reading_feedback", [])})
     return checks
 
 
@@ -551,7 +610,13 @@ def article_inline(repo, root, receipt, directory, *, unit=None, tab=None, block
                 if len(models) != 1:
                     raise ValidationError("inline_language_figure_unavailable")
                 model = json.loads(models[0])
-                if (model.get("sentence") != section["tabs"][key] or not model.get("nodes")
+                original, phrase = section["tabs"][key], model.get("sentence")
+                if per_tab[key].get("extent") == "point":
+                    matches = bool(isinstance(phrase, str) and phrase.strip() and phrase != original
+                                   and re.search(r"(?<![A-Za-z])" + re.escape(phrase) + r"(?![A-Za-z])", original))
+                else:
+                    matches = phrase == original
+                if (not matches or not model.get("nodes")
                         or not (model.get("translation") or model.get("translation_protected"))):
                     raise ValidationError("figure_source_mismatch")
                 graph = _chat_graph(renderer, model, node_links(page, uid, figure, model, article_url))

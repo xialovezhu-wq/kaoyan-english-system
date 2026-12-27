@@ -16,7 +16,7 @@ from english_pipeline.packages import create_conversation_package
 from english_pipeline.nightly import freeze_nightly
 from english_pipeline.personal_summary import SCHEMA, key_hash, publish_personal_summaries, query_personal_summary
 from english_pipeline.summary_source_review import REVIEW_SCHEMA, SummarySourceReview
-from english_pipeline.util import atomic_write_json, file_sha256, load_json, object_sha256
+from english_pipeline.util import atomic_write_json, canonical_bytes, file_sha256, load_json, object_sha256
 from tests.english_pipeline import test_direct_packages as packages, test_memory_store as store
 
 
@@ -528,6 +528,38 @@ class BackendTests(store.MemoryFixture):
                 self.assertEqual(self.query('--key', self.record['key'])['name'], 'native')
                 self.assertEqual(exchange.call_count, 1)
 
+    def test_inconsistent_receipts_and_invalid_requests_never_contact_a_worker(self):
+        self.prepare('basic-memory')
+        receipt = next((self.runtime / 'states/basic-memory').glob('*/ready.json'))
+        pointer = next((self.runtime / 'prepared').glob('basic-memory-*.json'))
+        original = load_json(receipt)
+        with patch.object(backends, '_exchange', side_effect=AssertionError('unexpected worker')):
+            self.assertEqual(self.query('--unlocked-question-id', 'Q21')['degraded'], 'scoped_query_native_only')
+            with self.assertRaises(ValidationError):
+                self.query('--query', 'x' * 1001)
+            for row in (dict(original, corpus_id='0' * 16),
+                        dict(original, index_verification=dict(original['index_verification'], vector_count=True))):
+                atomic_write_json(receipt, row)
+                for path in (pointer, self.selection):
+                    atomic_write_json(path, dict(load_json(path), ready_sha256=object_sha256(row)))
+                self.assertEqual(self.query()['status'], 'degraded')
+
+    def test_compact_budget_retains_native_fallback_status_without_partial_evidence(self):
+        parser = argparse.ArgumentParser()
+        memory_cli.add_memory_commands(parser.add_subparsers(dest='command'), parents=[])
+        for maximum in (512, 640, 1024, 2048, 6144):
+            args = parser.parse_args(['query-memory-context', '--query', 'apposition',
+                                      '--backend', 'qmd', '--max-bytes', str(maximum)])
+            args.repo_root, args.state_dir = self.repo, self.state
+            result = memory_cli.run_memory_command(args)
+            with self.subTest(maximum=maximum):
+                self.assertLessEqual(len(canonical_bytes(result)), maximum)
+                self.assertEqual(result['backend']['degraded'], 'backend_not_selected')
+                self.assertEqual(result['formal_write_count'], 0)
+                if result['matched']:
+                    self.assertEqual(result['matched'][0]['latest_observation']['first_attempt'],
+                                     self.record['episodes'][0]['first_attempt'])
+
 
 class DiagramOrderTests(store.MemoryFixture):
     def test_only_verified_earlier_articles_and_sentences_reach_the_diagram(self):
@@ -551,6 +583,143 @@ class DiagramOrderTests(store.MemoryFixture):
         self.assertEqual([r['key'] for r in result['matched']], eligible)
         self.assertEqual([r['scope_match'] for r in result['matched']],
                          ['other_article', 'other_article', 'same_article', 'exact_unit'])
+
+    def test_prior_examples_require_one_ordered_article_and_a_real_sentence(self):
+        from english_pipeline.memory_query import _lexical_article
+
+        current = 'EXAM-READING-2020-T2'
+        earlier = 'EXAM-READING-2020-T1'
+
+        def match(source, units, *, boundary=current, other=None, questions=()):
+            bindings = [dict(source_ids=[source], unit_ids=units, question_ids=list(questions))]
+            if other:
+                bindings.append(dict(source_ids=[other], unit_ids=['S01'], question_ids=[]))
+            return _lexical_article(dict(bindings=bindings, question_ids=[]), boundary, boundary, 'S10')
+
+        for source, units, options in [
+                (earlier, [earlier], {}), (earlier, ['S00'], {}), (earlier, ['Q21-A'], {}), (earlier, ['S03'], dict(questions=['Q21'])),
+                (current, ['S02', 'S11'], {}), (earlier, ['S02'], dict(other=current)),
+                ('RAW-ARTICLE-A', ['S01'], dict(boundary='RAW-ARTICLE-B')),
+                ('EXAM-READING-2020-T0', ['S01'], {}), ('EXAM-READING-2019-T9', ['S01'], {})]:
+            with self.subTest(source=source, units=units, options=options):
+                self.assertIsNone(match(source, units, **options))
+        self.assertEqual(match('RAW-ARTICLE-B', ['S09'], boundary='RAW-ARTICLE-B'),
+                         ('same_article', 'RAW-ARTICLE-B'))
+        self.assertEqual(match(earlier, [earlier, 'S11']), ('other_article', earlier))
+
+
+class ScopedHistoryTests(store.MemoryFixture):
+    def test_a_single_conflicting_tab_is_not_evidence_for_the_declared_question(self):
+        episode = self.record['episodes'][0]
+        episode.update(question_id='Q21', unit_id='Q21-STEM')
+        for n, unit in enumerate(('Q22-STEM', 'review-q22', 'Q21-Q22-FULL-REVIEW')):
+            self.record['episodes'].append(dict(episode, episode_id=f'other-{n}', unit_id=unit,
+                                                 first_attempt='WRONG_QUESTION', study_date=f'2026-09-0{n+2}'))
+        self.record['episodes'].append(dict(episode, episode_id='unbound', question_id='Q22',
+                                             unit_id='Q21-STEM', first_attempt='WRONG_QUESTION'))
+        self.publish()
+        build_memory_projection(self.repo, self.state)
+        for view in ('teaching', 'history', 'audit'):
+            for unit in (None, 'Q21-STEM', 'Q22-STEM'):
+                with self.subTest(view=view, unit=unit):
+                    result = query_memory_context(self.repo, self.state, keys=[self.record['key']],
+                        source_id='ARTICLE-A', question_id='Q21', unit_id=unit, view=view)
+                    self.assertEqual(bool(result['matched']), unit != 'Q22-STEM')
+                    self.assertNotIn('WRONG_QUESTION', str(result))
+        for unit in ('Q21-STEM', 'Q22-STEM', 'Q22'):
+            for source in ('ARTICLE-A', None):
+                with self.subTest(implicit_tab=unit, source=source):
+                    result = query_memory_context(self.repo, self.state, keys=[self.record['key']],
+                        source_id=source, unit_id=unit, view='history')
+                    self.assertEqual(bool(result['matched']), bool(source and unit == 'Q21-STEM'))
+                    self.assertNotIn('WRONG_QUESTION', str(result))
+        history = query_memory_context(self.repo, self.state, keys=[self.record['key']], view='history',
+                                       max_bytes=16384)
+        self.assertEqual(len(history['matched'][0]['episodes']), 5)
+
+    def test_reading_witness_cannot_expand_to_another_tab_or_missing_question(self):
+        from english_pipeline.memory_query import _reviewed_reading_unit
+
+        source, article = 'ARTICLE-A', 'EXAM-READING-2019-T1'
+        witness = json.dumps(dict(source_id=source, article=article, unit_id='Q21-A'))
+        for questions, units, allowed in [
+                (['Q21'], ['Q21-A', article], True), (['Q21'], ['Q21-A', 'Q21-B'], False),
+                (['Q21'], ['Q21-A', 'Q22-A'], False), ([], ['Q21-A'], False)]:
+            scope = dict(bindings=[dict(source_ids=[source, article], unit_ids=units)],
+                         question_ids=questions, unit_ids=units)
+            with self.subTest(questions=questions, units=units):
+                self.assertEqual(_reviewed_reading_unit(witness, scope, source, 'Q21-A', 'Q21',
+                                                       protected=True, authorized=True), allowed)
+
+    def test_review_closing_while_reading_discards_the_result(self):
+        self.record['visibility'] = 'protected'
+        self.record['episodes'][0].update(question_id='Q21', unit_id='Q21-STEM', first_attempt='PRIVATE_REVIEW')
+        self.publish()
+        build_memory_projection(self.repo, self.state)
+        with patch('english_pipeline.question_scope.review_withdrawn', side_effect=[False, True], create=True):
+            result = query_memory_context(self.repo, self.state, keys=self.record['aliases'],
+                source_id='ARTICLE-A', question_id='Q21', unlocked_question_ids=['Q21'])
+        self.assertEqual(result['matched'], [])
+        self.assertEqual(result['pending'], [{'reason': 'question_review_withdrawn_during_query'}])
+        self.assertNotIn('PRIVATE_REVIEW', str(result))
+        self.assertNotIn(self.record['key'], str(result))
+
+    def test_withdrawal_invalidates_memory_for_this_question(self):
+        from english_pipeline import article_demo as demo, article_workspace as workspace
+
+        root = self.repo.resolve() / 'synthetic'
+        repo = root / 'repo'
+        state = repo / 'intake'
+        demo.build_material(repo)
+        (repo / 'articles/record.md').write_bytes(self.source.read_bytes())
+        ctx = demo.conversation(root, 0)
+        current = workspace.apply(repo, root, ctx, dict(
+            operation='open', operation_id='open', entity_key=demo.KEY, active_unit_id='Q21'))
+        binding = workspace.read_article(repo, root, demo.KEY)['binding']
+        alias = 'articles/synthetic-1.md'
+        self.record['visibility'] = 'protected'
+        self.record['episodes'][0].update(source_id=demo.KEY, source_article=alias, source_hash=binding['source_hash'],
+                                         question_id='Q21', unit_id='Q21-STEM', first_attempt='PRIVATE_REVIEW')
+        publish_personal_summaries(repo, state, dict(schema_version=SCHEMA, records=[self.record]),
+                                   bootstrap_existing_formal=True)
+        build_memory_projection(repo, state)
+        immutable = {p: p.read_bytes() for p in state.rglob('*') if p.is_file()}
+
+        def save(change):
+            nonlocal current
+            current = workspace.apply(repo, root, ctx, dict(operation='patch', entity_key=demo.KEY,
+                operation_id='patch-' + str(current['revision']), expected_revision=current['revision'],
+                **workspace.scope(current), changes=[change]))
+
+        def check(allowed):
+            db_path = workspace.path_for(root, demo.KEY)
+            before = db_path.read_bytes()
+            for source in (demo.KEY, alias):
+                for view in ('teaching', 'history', 'audit'):
+                    for request in (dict(keys=self.record['aliases']), dict(ids=['E-OLD'])):
+                        with self.subTest(source=source, view=view, request=request, allowed=allowed):
+                            result = query_memory_context(repo, state, **request, source_id=source,
+                                question_id='Q21', unlocked_question_ids=['Q21'], view=view)
+                            self.assertEqual('PRIVATE_REVIEW' in str(result), allowed)
+                            self.assertEqual(result['formal_write_count'], 0)
+            self.assertEqual(db_path.read_bytes(), before)
+            self.assertEqual({p: p.read_bytes() for p in state.rglob('*') if p.is_file()}, immutable)
+
+        text = f'{demo.KEY} Q21 给我答案和解析'
+        grant = dict(unit='Q21', role='question_request', permission='review',
+                     unlocked_question=demo.KEY + '/Q21', evidence=dict(message_id='now', quote=text))
+        ctx = demo.conversation(root, 0, [('user', 'now', text)])
+        save(grant)
+        check(True)
+        save(dict(unit='Q21', role='protect'))
+        check(False)
+        ctx = demo.conversation(root, 0, [('user', 'hold', '先撤回。'), ('user', 'now', text)])
+        save(grant)
+        check(True)
+        current = workspace.apply(repo, root, ctx, dict(operation='reset', operation_id='reset',
+            entity_key=demo.KEY, **workspace.scope(current), expected_revision=current['revision'],
+            new_source_version=current['source_version'], active_unit_id='Q21'))
+        check(False)
 
 
 class SupportRecoveryTests(unittest.TestCase):
