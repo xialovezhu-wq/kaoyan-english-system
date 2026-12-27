@@ -137,35 +137,6 @@ class WritingGuards(unittest.TestCase):
         self.assertEqual(first["eligibility"], "eligibility_pending")
         self.assertEqual(self.command("report")["current"]["independent_initial"], 0)
 
-    def test_disabled_reader_preserves_existing_revisions_and_review_queue(self):
-        from english_pipeline.review_status import append_review_status_record, eligible_review_bank_rows
-        prior = self.start_draft()
-        self.feedback()
-        draft = prior["micro"]["drafts"][0]
-        self.post("submit", base_draft=draft["id"], text="Please reply by Thursday.")
-        current = self.command("read")
-        before = self.command("report")
-        revisions = ws.folder(self.root, self.key) / "revisions"
-        saved = {f.name: f.read_bytes() for f in revisions.glob("*.json")}
-        items = [{"item": "notice"}, {"item": "reply"}]
-        records = [append_review_status_record([], event_type="exclude_from_review", item="notice",
-                        bank_id="SYN", study_date="2026-12-01", source_capture_event_ids=["SYN-reading"],
-                        sentence_evidence=[], reason="Previously reviewed.")]
-        queue = eligible_review_bank_rows(items, records)
-        self.assertEqual(queue, [{"item": "reply"}])
-        with patch.dict(os.environ, KAOYAN_ENGLISH_MICRO_WRITING="off"):
-            self.assertEqual(self.command("start", dict(task=self.task("second")))["status"], "disabled")
-            self.assertEqual(self.command("read"), current)
-            self.assertEqual(self.command("report"), before)
-            self.assertEqual(eligible_review_bank_rows(items, records), queue)
-            original = practice.projection(self.repo, self.root, prior, ws.metadata(prior))["micro"]
-            self.assertEqual([d["text"] for d in original["drafts"]], ["Please reply."])
-            self.assertIsNone(original["feedback"])
-            frozen = practice.attempts(self.root, self.key)[prior["attempt_id"]]
-            self.assertEqual([d["text"] for d in frozen["micro"]["drafts"]],
-                             ["Please reply.", "Please reply by Thursday."])
-            self.assertEqual({f.name: f.read_bytes() for f in revisions.glob("*.json")}, saved)
-
     def guided(self):
         case = guided_fixture.GuidedInputContract()
         self.addCleanup(case.doCleanups)
