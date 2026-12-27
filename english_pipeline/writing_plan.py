@@ -80,13 +80,16 @@ def _essay_assignment(repo, snapshot, schedule):
     # a missing file says nothing about what the learner did on that day.
     from .writing_sessions import essay_pair_path
     tracked = False
-    for due, writing in sequence:
+    for index, (due, writing) in enumerate(sequence):
         if due > day:
             break
         pending = _writing_tasks(repo, due, writing, None)
         if not tracked and due < day and len(pending) == 2:
             if not essay_pair_path(repo, due, essay_parts(writing)).is_file():
                 continue
+        if len(sequence) >= 4 and index < 4:
+            require({t["year"] for t in essay_parts(writing)} == {2026-index},
+                    "recent essay sequence does not match the four scheduled papers")
         tracked = True
         if pending or due == day:
             return due, writing, pending, "pending" if pending else "complete"
@@ -331,7 +334,7 @@ def record_essay_open(repo, day):
     """Anchor the paper sequence on its first real prompt, independently of course completion."""
     path = repo / BOOKMARKS
     with exclusive_lock(path.with_suffix(".lock")):
-        progress = load_json(path)
+        progress = load_json(path) if path.is_file() else {"role":"course_position_self_report","observations":[]}
         if not progress.get("first_essay_day"):
             progress["first_essay_day"] = day
             atomic_write_json(path, progress)
@@ -342,9 +345,13 @@ def record_bookmark(repo, unit, state, quote, position=None, playlist_complete=F
     message=Conversation(session).current_user()
     require(isinstance(quote,str) and quote.strip() and quote in message["content"],"course bookmark requires the learner's exact report")
     plan=load_json(repo/PLAN)
-    require(unit in plan["lessons"] and state in {"paused","watched"},"invalid course bookmark")
+    method = unit.startswith("method:")
+    units = plan.get("method_videos", {}) if method else plan["lessons"]
+    ident = unit.removeprefix("method:") if method else unit
+    require(ident in units and state in {"paused","watched"} and not (method and playlist_complete),
+            "invalid course bookmark")
     if position is not None:
-        require(type(position) is int and 0<=position<=plan["lessons"][unit]["duration_seconds"],"invalid observed position")
+        require(type(position) is int and 0<=position<=units[ident]["duration_seconds"],"invalid observed position")
     ref=event_ref(message)
     row=dict(unit=unit,state=state,position=position,quote=quote,observed_at=message["created_at"],session_id=session,**ref)
     if playlist_complete:
@@ -356,7 +363,8 @@ def record_bookmark(repo, unit, state, quote, position=None, playlist_complete=F
     path=repo/BOOKMARKS
     with exclusive_lock(path.with_suffix(".lock")):
         saved=load_json(path) if path.exists() else {"role":"course_position_self_report","observations":[]}
-        same=[x for x in saved["observations"] if (x["session_id"],x["message_id"],x["unit"])==(session,ref["message_id"],unit)]
+        reports = saved.setdefault("method_observations" if method else "observations", [])
+        same=[x for x in reports if (x["session_id"],x["message_id"],x["unit"])==(session,ref["message_id"],unit)]
         if same:
             require(len(same) == 1 and {k:v for k,v in same[0].items() if k != "playlist_complete"} ==
                     {k:v for k,v in row.items() if k != "playlist_complete"}, "bookmark conflicts with the same original report")
@@ -365,7 +373,7 @@ def record_bookmark(repo, unit, state, quote, position=None, playlist_complete=F
                 atomic_write_json(path,saved)
             row = same[0]
         else:
-            saved["observations"].append(row)
+            reports.append(row)
             atomic_write_json(path,saved)
     return {"cursor":row,"formal_write_count":0}
 

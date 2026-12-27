@@ -64,6 +64,18 @@ def context(repo, root, key):
     return repo, root
 
 
+def _writing_card_text(card):
+    """Permit only text visible on this published card, excluding other candidate expressions."""
+    parts = [card.get("title"),card.get("body"),card.get("original_text")]
+    for item in card.get("reading_evidence") or []:
+        parts.extend((item.get("form"),(item.get("source") or {}).get("quote")))
+    for row in card.get("corrections",()):
+        parts.extend(row.get(k) for k in ("original","replacement","reason"))
+        parts.extend(((row.get("reading_example") or {}).get("quote"),
+                      ((row.get("reading_evidence") or {}).get("source") or {}).get("quote")))
+    return " ".join(value for value in parts if isinstance(value,str))
+
+
 class Reader(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass  # Never log page URLs or learner material.
@@ -134,24 +146,41 @@ class Reader(BaseHTTPRequestHandler):
         mirror=key.removesuffix("-DRAFT")
         if mirror!=key and writing.KEY.fullmatch(mirror):
             s=writing.current(root,mirror)
-            if s["status"]!="active" or not s.get("micro"):
+            if s["status"]!="active":
                 raise ValidationError("scope_expired")
             if not end and not params:
                 return self.respond(200,(UI/"writing.html").read_bytes().replace(b"__WRITING_RELEASE__",writing_version().encode()),"text/html",CSP)
             if end in (["revision"],["projection"]) and not params:
-                m=s["micro"]; drafts=m["drafts"]
-                if m.get("guided"):
+                m=s.get("micro")
+                if m and m.get("guided"):
                     from .guided_points import read_scope
                     read_scope(repo,root,m["task"])
-                draft=next((d for d in drafts if d["id"]==m.get("selected_draft")),drafts[0] if drafts else None)
                 meta={**writing.metadata(s),"entity_key":key,"presentation_profile":"english_draft_reference","focus_anchors":[]}
                 if end==["revision"]:
                     return self.respond(200,meta)
+                if not m:
+                    # This mirror is never an answer channel. Only use the current public prompt
+                    # or authorized course goal. A chart's question stays behind its figure gate.
+                    public = writing.projection(repo,root,mirror)
+                    if any(public.get(k)!=v for k,v in writing.metadata(s).items()):
+                        raise ValidationError("scope_expired")
+                    task = next((c["body"] for c in public["cards"] if c["id"]=="task"),None)
+                    text = ("Review the figure before starting this task." if s.get("training_chart")
+                            else task or public.get("goal") or public["section"])
+                    from .util import text_sha256
+                    reference = {"id":"course-reference","text":text,"sha256":text_sha256(text)}
+                    return self.respond(200,{**meta,"stage":"reference","stage_label":"Course reference",
+                        "course":public["course"],"section":public["section"],"goal":"","cards":[],
+                        "reference":{"draft":reference,"anchor":None}})
+                from .writing_practice import recalling_parent
+                recalling = recalling_parent(m)
+                drafts = [] if recalling else m["drafts"]
+                draft=next((d for d in drafts if d["id"]==m.get("selected_draft")),drafts[0] if drafts else None)
                 item={k:draft[k] for k in ("id","text","sha256")} if draft else None
                 number=next((i+1 for i,d in enumerate(drafts) if draft and d["id"]==draft["id"]),None)
                 return self.respond(200,{**meta,"stage":"reference","stage_label":"稿件对照","course":"考研英语一",
                     "section":"首稿" if number==1 else ("第 "+str(number)+" 版" if number else "原稿"),
-                    "goal":"","cards":[],"reference":{"draft":item,"anchor":m.get("focus_anchor")}})
+                    "goal":"","cards":[],"reference":{"draft":item,"anchor":None if recalling else m.get("focus_anchor")}})
             return self.respond(404,{"error":"unknown_route"})
         if writing.KEY.fullmatch(key):
             if not end and not params:
@@ -278,12 +307,7 @@ class Reader(BaseHTTPRequestHandler):
                         models = SENTENCE_PAYLOAD.findall(read_figure(root,action["figure"]).decode())
                         allowed = " ".join(json.loads(model)["sentence"] for model in models)
                     else:
-                        allowed = " ".join([
-                            card["body"],
-                            card.get("original_text", ""),
-                            *(row[field] for row in card.get("corrections", ())
-                              for field in ("original", "replacement", "reason")),
-                        ])
+                        allowed = _writing_card_text(card)
                     if word not in words_in(allowed):
                         raise ValidationError("word_outside_card")
                 else:

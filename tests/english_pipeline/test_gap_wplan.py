@@ -1,28 +1,31 @@
-"""Read-only daily planning and course verification against isolated fixtures."""
+"""Synthetic schedules, versioned chart practice and original course bundles."""
 from argparse import Namespace
-from datetime import datetime
-import os
-from base64 import b64decode
 from contextlib import closing
-import sqlite3
 from uuid import uuid4
+import sqlite3
+from copy import deepcopy
+from datetime import datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
+from base64 import b64decode
 import json
+import os
 
-from english_pipeline import writing_materials as materials, writing_plan as plan
+from english_pipeline import writing_charts as charts, writing_materials as materials, writing_plan as plan
 from english_pipeline.errors import ValidationError
-from english_pipeline import writing_sessions as sessions
-from english_pipeline.util import atomic_write_json, object_sha256, load_json, text_sha256, file_sha256
-from english_pipeline import exam_lexicon, writing_sources
 from english_pipeline.learning_state import append_learning_event, learning_events_path, serialize_learning_events
+from english_pipeline.util import atomic_write_json, file_sha256, load_json, text_sha256
+from english_pipeline.writing_themes import FORECASTS
+from english_pipeline import exam_lexicon, writing_sources, writing_sessions as sessions
 from english_pipeline.evening_feedback import writing_prompt
+from english_pipeline.util import object_sha256
 from scripts import english_writing as cli
 
 
 DAY = "2026-12-02"
+KEY = "SYN-WRITING-" + "a" * 24
 PAGE_PNG = b64decode("iVBORw0KGgoAAAANSUhEUgAAAAMAAAADCAIAAADZSiLoAAAAE0lEQVR4nGP8//8/AxgwQSgUFgBUJAMDB977AAAAAABJRU5ErkJggg==")
 CROP_PNG = b64decode("iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAE0lEQVR4nGP8//8/AwMDEwMYAAAkBgMBXaJOiAAAAABJRU5ErkJggg==")
 
@@ -32,6 +35,7 @@ class Fixtures(TestCase):
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.repo = Path(tmp.name)
+        self.root = self.repo / "runtime"
         self.course = self.repo / materials.COURSE
         self.course.mkdir(parents=True)
 
@@ -39,6 +43,7 @@ class Fixtures(TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(value) if isinstance(value, bytes) else path.write_text(value, encoding="utf-8")
         return file_sha256(path)
+
 
     def pair(self, day, paper, parts=""):
         tasks = plan.essay_parts(paper)
@@ -49,11 +54,12 @@ class Fixtures(TestCase):
             question = f'EI-{task["year"]}-{part}'
             opened[part] = dict(question_id=question, at=day + "T09:00:00+08:00",
                                 prompt_sha256=object_sha256(question))
-            if part in parts:
+            if hasattr(self, "messages"):
                 prompt = writing_prompt(self.repo, task["year"], part, "I")
                 if prompt.get("image"):
                     prompt = {**prompt, "image_sha256":file_sha256(Path(prompt["image"]))}
                 opened[part]["prompt_sha256"] = object_sha256(prompt)
+            if part in parts:
                 row = self.messages[question]
                 ref = dict(**opened[part], session=self.session, message_id=row["message_id"],
                            original_sha256=writing_sources.digest_message(row), offset=0, length=len(row["content"]),
@@ -235,6 +241,17 @@ class PlanTests(Fixtures):
         self.assertEqual(state["status"], "planned")
         self.assertEqual(state["writing"]["year"], 2025)
 
+    def test_no_essay_date_is_inferred_from_a_preview(self):
+        self.row.update(readings=[], reading_minutes=[0,0], specialty_minutes=[0,0])
+        self.schedule.update(revision_basis=dict(essay_start_rule="after_course"),
+                             post_course_essays=[dict(mode="practice",year=y,minutes=[45,55])
+                                                 for y in range(2026,2022,-1)])
+        self.assertIsNone(self.today()["practice_starts"])
+        self.assertFalse((self.repo / plan.BOOKMARKS).exists())
+        plan.record_essay_open(self.repo, DAY)
+        plan.record_essay_open(self.repo, "2026-12-03")
+        self.assertEqual(self.today()["practice_starts"], DAY)
+
     def recent_schedule(self, first):
         self.row.update(readings=[], reading_minutes=[0,0], specialty_minutes=[0,0])
         self.schedule.update(revision_basis=dict(essay_start_rule="after_course"),
@@ -338,7 +355,6 @@ class PlanTests(Fixtures):
         self.assertEqual(state["pending_parts"], ["B","A"])
         self.assertEqual(state["writing_date"], DAY)
         self.assertEqual(state["scheduled_writing"], makeup)
-
 
     def specialty(self, section="T", questions=None, sequence=None):
         self.row["readings"] = []
@@ -471,6 +487,22 @@ class PlanTests(Fixtures):
         with patch.object(plan, "current_plan", return_value=ready):
             self.assertIn("href", plan.screen_plan(self.repo)["cards"][-1])
 
+    def test_method_first_and_actual_bookmark_only(self):
+        self.specialty(sequence="before")
+        current = self.today()
+        self.assertEqual(current["current_task"]["kind"], "method")
+        self.assertNotIn("Prompt 46", json.dumps(current))
+        from english_pipeline import expression_receipts
+        message = dict(message_id="report", content="I finished this lesson.", created_at=DAY+"T08:00:00+08:00")
+        with patch.object(expression_receipts, "live_session", return_value="syn"), \
+             patch.object(expression_receipts, "Conversation") as conversation, \
+             patch.object(expression_receipts, "event_ref", return_value={"message_id":"report"}):
+            conversation.return_value.current_user.return_value = message
+            self.assertEqual(plan.record_bookmark(self.repo, "method:m", "watched", message["content"])["formal_write_count"], 0)
+            plan.record_bookmark(self.repo, "method:m", "watched", message["content"])
+        self.assertEqual(self.today()["current_task"]["kind"], "minor")
+        self.assertEqual(len(load_json(self.repo / plan.BOOKMARKS)["method_observations"]), 1)
+
 
     def test_before_method_requires_bound_observation_and_preserves_pause(self):
         self.specialty(sequence="before")
@@ -539,6 +571,357 @@ class PlanTests(Fixtures):
         self.assertEqual(self.today()["exercise_source"]["projection_status"],"unavailable")
 
 
+class ChartTests(Fixtures):
+    def setUp(self):
+        super().setUp()
+        self.proto = "EII-2020-B"
+        self.image = "questions/one.png"
+        self.sha = self.write(self.course / self.image, PAGE_PNG)
+        self.question = dict(id=self.proto, exam="II", year=2020, part="B", image=self.image, source_pdf_page=32)
+        self.model = dict(form="饼图", image=self.image, sha256=self.sha, source_pdf_page=32)
+        self.catalog()
+        atomic_write_json(self.course / "chart-prototype-hashes.json", {self.proto: self.sha})
+        self.target = dict(theme_items=[dict(id="L1", printed_form="private form", span="private term",
+                                            source_sha256="7"*64, pdf_page=4)],
+                           prediction_id="P1", vocabulary_check={"reference_en": "PRIVATE MODEL SENTENCE"})
+        self.request = dict(prototype=self.proto, purpose="p1", theme="Museums",
+                            panels=[dict(title="Visitors", unit="%", labels=["Adults","Others"],
+                                         series=[dict(name="Visitors", values=[30,70])],
+                                         denominator="All visitors", date="2025-05-01")])
+        render = patch.object(charts, "graphic", return_value="<svg></svg>")
+        render.start()
+        self.addCleanup(render.stop)
+
+    def catalog(self):
+        self.write(self.course / "questions.json", json.dumps([self.question]))
+        atomic_write_json(self.repo / FORECASTS, dict(exam_models={self.proto: self.model},
+                    predictions=[dict(id="P1", title="Public venues")]))
+
+    def prepare(self):
+        return charts.prepare(self.repo, self.root, KEY, self.request, None, reading_target=self.target)
+
+    def test_raw_figure_reuse_binds_terms_without_exposing_them(self):
+        source = dict(source_id=self.proto, purpose="p1")
+        chart = charts.prepare(self.repo, self.root, KEY, source, None, reading_target=self.target)
+        self.assertNotIn("private", json.dumps(charts.chart_card(chart)).lower())
+        self.assertNotIn("P1", charts.chart_card(chart)["body"])
+        target = deepcopy(self.target)
+        target["theme_items"][0]["pdf_page"] += 1
+        with self.assertRaises(ValidationError):
+            charts.prepare(self.repo, self.root, KEY, dict(reuse=chart["id"], purpose="p2"), chart, reading_target=target)
+
+    def test_imitation_requires_bound_lesson_and_forecast_on_guided_route(self):
+        for key in ["theme_items", "prediction_id"]:
+            absent = deepcopy(self.target)
+            del absent[key]
+            with self.assertRaises(ValidationError):
+                charts.prepare(self.repo, self.root, KEY, self.request, None, reading_target=absent)
+        self.target["prediction_id"] = "not-registered"
+        with self.assertRaises(ValidationError):
+            self.prepare()
+        self.assertFalse((self.root / "figures").exists())
+
+    def test_static_period_and_public_chart_provenance(self):
+        panel = self.request["panels"][0]
+        for bad in [None, "2025-02-30", "not reported", "0000"]:
+            panel["date"] = bad
+            with self.subTest(date=bad), self.assertRaises(ValidationError):
+                self.prepare()
+        panel["date"] = "2025-05-01"
+        chart = self.prepare()
+        card = charts.chart_card(chart)
+        self.assertTrue(all(s in card["body"] for s in ("L1", "P1", "Public venues", self.proto)))
+        self.assertNotIn("private", json.dumps(card).lower())
+        self.assertNotIn("private", json.dumps(chart).lower())
+        body = (self.root / "figures" / (chart["figure"] + ".html")).read_text()
+        self.assertTrue(all(s in body for s in ("2025-05-01", "All visitors", "%", "自拟练习数据")))
+        del panel["date"]
+        panel["title"] = "2024年博物馆访客"
+        self.prepare()
+        panel["title"] = "Undated"
+        with self.assertRaises(ValidationError):
+            self.prepare()
+        dynamic = dict(title="Visitors", unit="people", labels=["2020","2021"],
+                       series=[dict(name="Users", values=[1,2])])
+        charts.validate(dynamic, "line")
+
+    def test_reuse_preserves_chart_and_term_bindings(self):
+        original = self.prepare()
+        reuse = dict(reuse=original["id"], purpose="p2")
+        def again(target, current=original):
+            return charts.prepare(self.repo, self.root, KEY, reuse, current, reading_target=target)
+        self.assertEqual(again(self.target), {**original, "purpose":"p2"})
+        changed = deepcopy(self.target)
+        changed["prediction_id"] = "other"
+        with self.assertRaises(ValidationError):
+            again(changed)
+        for field in ("source_sha256", "span", "printed_form", "id", "pdf_page"):
+            candidate = deepcopy(self.target)
+            candidate["theme_items"][0][field] = "changed"
+            with self.subTest(field=field), self.assertRaises(ValidationError):
+                again(candidate)
+        with self.assertRaises(ValidationError):
+            again(self.target, {**original, "figure":"1"*64})
+        legacy = dict(id=original["id"], purpose="p1", figure=original["figure"])
+        self.assertEqual(again(self.target, legacy), {**legacy, "purpose":"p2"})
+
+
+class BundleTests(Fixtures):
+    def setUp(self):
+        super().setUp()
+        self.bundle = self.repo / "bundle"
+        self.edition = "test-edition"
+        atomic_write_json(self.repo / "raw/writing_reference/manifest.json", {"sources":[]})
+        atomic_write_json(self.course / "sources.json", {"sources":[]})
+        sha = self.write(self.bundle/"source.pdf", "original PDF")
+        source = dict(source_id="PDF01", sha256=sha, original_pdf_path="source.pdf", pages=1,
+                      role="prompt_collection_image_heavy", uploaded_filename="original.pdf",
+                      material_edition_label="year", version_label="v1")
+        self.manifest = dict(bundle_id=self.edition, source_count=1, total_pdf_pages=1, sources=[source],
+                             missing_materials=[], prompt_count=1)
+        page = dict(source_id="PDF01", source_sha256=sha, pdf_page=1, page_markdown_path="pages/p1.md",
+                    page_image_path="pages/p1.png", page_image_sha256=self.write(self.bundle/"pages/p1.png", PAGE_PNG))
+        self.write(self.bundle/"pages/p1.md", "page content")
+        self.write(self.bundle/"indexes/pages.jsonl", json.dumps(page))
+        self.issue = dict(id="issue-1", source_id="PDF01", affected_pages=[1], evidence_pages=[1],
+                          correction="Use the printed second label.", basis="Publisher note on the same physical page.")
+        self.write(self.bundle/"quality/known_errata.jsonl", json.dumps(self.issue))
+        self.prompt = dict(prompt_id="q1", source_id="PDF01", source_sha256=sha, pdf_page=1,
+                           page_image_path=page["page_image_path"], page_image_sha256=page["page_image_sha256"],
+                           crop_path="prompts/q1.png", crop_sha256=self.write(self.bundle/"prompts/q1.png", CROP_PNG),
+                           prompt_path="prompts/q1.md", prompt_sha256=self.write(self.bundle/"prompts/q1.md", "Write one essay."))
+        self.save()
+
+    def save(self):
+        atomic_write_json(self.bundle/"source_manifest.json", self.manifest)
+        self.write(self.bundle/"indexes/prompts.jsonl", json.dumps(self.prompt))
+
+    def test_prompt_version_and_artifacts(self):
+        result = materials.import_bundle(self.repo, self.bundle)
+        self.assertEqual(result["prompts"], 1)
+        self.assertEqual(materials.import_bundle(self.repo, self.bundle, True)["status"], "verified_existing")
+        located = materials.verified_page(self.repo, self.edition, "PDF01", 1)
+        self.assertEqual(located["prompt_refs"]["q1"]["crop"]["sha256"], self.prompt["crop_sha256"])
+        for field, invalid in [("source_sha256","b"*64), ("source_id","PDF02"), ("pdf_page",2),
+                               ("page_image_path","prompts/q1.png"), ("crop_sha256","7"*64),
+                               ("prompt_path","pages/p1.md"), ("crop_path","prompts/missing.png")]:
+            orig = self.prompt[field]
+            self.prompt[field] = invalid
+            self.save()
+            with self.subTest(field=field), self.assertRaises(ValidationError):
+                materials.import_bundle(self.repo, self.bundle, True)
+            self.prompt[field] = orig
+        self.save()
+        for name in ("pages/p1.png", "prompts/q1.png", "prompts/q1.md"):
+            path = self.bundle/name
+            original = path.read_bytes()
+            path.write_text("tampered")
+            with self.subTest(artifact=name), self.assertRaises(ValidationError):
+                materials.import_bundle(self.repo, self.bundle, True)
+            with self.subTest(lookup=name), self.assertRaises(ValidationError):
+                materials.verified_page(self.repo, self.edition, "PDF01", 1)
+            path.write_bytes(original)
+
+    def test_missing_or_duplicate_prompts_never_register_but_source_only_is_valid(self):
+        index = self.bundle/"indexes/prompts.jsonl"
+        for body in ["", json.dumps(self.prompt)+"\n"+json.dumps(self.prompt)]:
+            self.write(index, body)
+            with self.assertRaises(ValidationError):
+                materials.import_bundle(self.repo, self.bundle)
+        index.unlink()
+        with self.assertRaises(ValidationError):
+            materials.import_bundle(self.repo, self.bundle)
+        self.assertFalse(materials.edition_path(self.repo, self.edition).exists())
+        self.manifest["sources"][0]["role"] = "topic_vocabulary_candidates"
+        self.manifest.pop("prompt_count")
+        atomic_write_json(self.bundle/"source_manifest.json", self.manifest)
+        self.assertEqual(materials.import_bundle(self.repo, self.bundle)["prompts"], 0)
+
+    def test_corrupt_crop_matching_its_own_digest_is_not_an_image(self):
+        self.prompt["crop_sha256"] = self.write(self.bundle/"prompts/q1.png", "not an image")
+        self.save()
+        with self.assertRaises(ValidationError):
+            materials.import_bundle(self.repo, self.bundle)
+
+    def test_wrong_errata_edition_cannot_document_a_correction(self):
+        changed = {**self.issue, "source_sha256":"3"*64}
+        self.write(self.bundle/"quality/known_errata.jsonl", json.dumps(changed))
+        with self.assertRaises(ValidationError):
+            materials.import_bundle(self.repo, self.bundle)
+        unverified = {k:v for k,v in self.issue.items() if k not in {"correction","basis"}}
+        self.write(self.bundle/"quality/known_errata.jsonl", json.dumps(unverified))
+        materials.import_bundle(self.repo, self.bundle)
+        correction, = materials.verified_page(self.repo, self.edition, "PDF01", 1)["corrections"]
+        self.assertEqual(correction["status"], "incomplete")
+
+    def test_correction_is_bound_to_physical_page_and_evidence(self):
+        materials.import_bundle(self.repo, self.bundle)
+        result = materials.verified_page(self.repo, self.edition, "PDF01", 1)
+        self.assertEqual(result["issues"], ["issue-1"])
+        correction, = result["corrections"]
+        self.assertEqual(correction["pdf_page"], 1)
+        self.assertEqual(correction["correction"], self.issue["correction"])
+        self.assertEqual(correction["basis"], self.issue["basis"])
+        self.assertEqual(correction["evidence_pages"], [1])
+        self.assertEqual(correction["source_sha256"], self.prompt["source_sha256"])
+        with self.assertRaises(ValidationError):
+            materials.verified_page(self.repo, self.edition, "PDF01", 2)
+
+
+    def register_fixture(self, *, prompts=False):
+        # Use the existing registration path only to prepare legacy synthetic inputs.
+        materials.import_bundle(self.repo, self.bundle)
+        path = materials.edition_path(self.repo, self.edition)
+        if not prompts:
+            catalog = load_json(path)
+            catalog.pop("prompts", None)
+            catalog.pop("prompts_index_sha256", None)
+            atomic_write_json(path, catalog)
+        path.with_suffix(".lock").unlink(missing_ok=True)
+        return path
+
+    def verify(self):
+        return materials.import_bundle(self.repo, self.bundle, verify_only=True)
+
+    def test_preflight_never_creates_catalog_or_locks(self):
+        path = materials.edition_path(self.repo, self.edition)
+        with self.assertRaises(ValidationError):
+            self.verify()
+        self.assertFalse(path.parent.exists())
+        self.register_fixture()
+        before = {p:p.read_bytes() for p in self.repo.rglob("*") if p.is_file()}
+        with patch.object(materials, "exclusive_lock", side_effect=AssertionError("unexpected lock")), \
+             patch.object(materials, "atomic_write_json", side_effect=AssertionError("unexpected registration")), \
+             patch.object(cli, "REPO", self.repo):
+            report = self.verify()
+            self.assertEqual((report["prompts"],report["prompt_index_registered"]),(1,False))
+            result = cli.run(Namespace(action="page",edition=self.edition,source="PDF01",page=1))
+        self.assertNotIn("prompt_refs", result)
+        self.assertEqual(result["formal_write_count"], 0)
+        self.assertEqual(result["corrections"][0]["status"], "documented")
+        self.assertEqual(result["corrections"][0]["source_sha256"], self.prompt["source_sha256"])
+        self.assertEqual({p:p.read_bytes() for p in self.repo.rglob("*") if p.is_file()}, before)
+        self.assertNotIn("corrections", materials.locate(self.repo, self.edition, "PDF01", 1))
+
+    def test_registered_prompt_requires_matching_page_image_crop_and_text(self):
+        self.register_fixture(prompts=True)
+        ref = materials.verified_page(self.repo, self.edition, "PDF01", 1)
+        self.assertEqual(ref["prompt_refs"]["q1"]["crop"]["sha256"], self.prompt["crop_sha256"])
+        for name in ("source.pdf", "pages/p1.png", "prompts/q1.png", "prompts/q1.md", "indexes/prompts.jsonl"):
+            path = self.bundle / name
+            old = path.read_bytes()
+            path.write_bytes(old+b" ")
+            with self.subTest(name=name), self.assertRaises(ValidationError):
+                materials.verified_page(self.repo, self.edition, "PDF01", 1)
+            path.write_bytes(old)
+
+    def test_unregistered_index_is_rechecked_without_rewriting_history(self):
+        path = self.register_fixture()
+        prior = path.read_bytes()
+        for field, invalid in [("source_sha256","b"*64), ("source_id","PDF02"), ("pdf_page",2),
+                               ("page_image_path","prompts/q1.png"), ("crop_sha256","7"*64),
+                               ("prompt_path","pages/p1.md"), ("crop_path","prompts/missing.png")]:
+            original = self.prompt[field]
+            self.prompt[field] = invalid
+            self.save()
+            with self.subTest(field=field), self.assertRaises(ValidationError):
+                self.verify()
+            self.prompt[field] = original
+        self.prompt["crop_sha256"] = self.write(self.bundle/"prompts/q1.png", "not an image")
+        self.save()
+        with self.assertRaises(ValidationError):
+            self.verify()
+        self.assertEqual(prior, path.read_bytes())
+
+    def test_unconfirmed_correction_stays_incomplete(self):
+        del self.issue["correction"]
+        self.write(self.bundle/"quality/known_errata.jsonl", json.dumps(self.issue))
+        self.register_fixture()
+        page = materials.verified_page(self.repo, self.edition, "PDF01", 1)
+        self.assertEqual(page["corrections"][0]["status"], "incomplete")
+
+    def test_wrong_edition_cannot_document_an_erratum(self):
+        path = self.register_fixture()
+        self.issue["source_sha256"] = "3"*64
+        self.write(self.bundle/"quality/known_errata.jsonl", json.dumps(self.issue))
+        saved = load_json(path)
+        saved["sources"]["PDF01"]["issues"] = [self.issue]
+        atomic_write_json(path, saved)
+        with self.assertRaises(ValidationError):
+            self.verify()
+        with self.assertRaises(ValidationError):
+            materials.verified_page(self.repo, self.edition, "PDF01", 1)
+
+    def two_sources(self):
+        """Three questions across two PDFs, including another page of the requested PDF."""
+        pages_path = self.bundle / "indexes/pages.jsonl"
+        pages = materials.lines(pages_path)
+        prompts = [self.prompt]
+        source = self.manifest["sources"][0]
+        source["pages"] = 2
+        other = {**source, "source_id":"PDF02", "pages":1, "original_pdf_path":"other.pdf",
+                 "uploaded_filename":"other.pdf", "sha256":self.write(self.bundle / "other.pdf", "other PDF")}
+        self.manifest.update(sources=[source, other], source_count=2, total_pdf_pages=3, prompt_count=3)
+        for record, number, ident in ((source, 2, "q2"), (other, 1, "q3")):
+            page = dict(source_id=record["source_id"], source_sha256=record["sha256"], pdf_page=number,
+                        page_markdown_path=f"pages/{ident}.md", page_image_path=f"pages/{ident}.png",
+                        page_image_sha256=self.write(self.bundle / f"pages/{ident}.png", PAGE_PNG))
+            self.write(self.bundle / page["page_markdown_path"], "Unrelated lesson text")
+            pages.append(page)
+            prompts.append(dict(**page, prompt_id=ident, crop_path=f"prompts/{ident}.png",
+                                crop_sha256=self.write(self.bundle / f"prompts/{ident}.png", CROP_PNG),
+                                prompt_path=f"prompts/{ident}.md",
+                                prompt_sha256=self.write(self.bundle / f"prompts/{ident}.md", "Unrelated task")))
+        atomic_write_json(self.bundle / "source_manifest.json", self.manifest)
+        self.write(pages_path, "\n".join(map(json.dumps, pages)))
+        index = self.bundle / "indexes/prompts.jsonl"
+        self.write(index, "\n".join(map(json.dumps, prompts)))
+        return self.register_fixture(prompts=True)
+
+    def test_requested_page_survives_unavailable_other_source_and_other_page(self):
+        self.two_sources()
+        self.assertEqual(self.verify()["prompts"], 3)
+        with patch.object(cli, "REPO", self.repo):
+            request = Namespace(action="page", edition=self.edition, source="PDF01", page=1)
+            expected = cli.run(request)
+            self.assertEqual(set(expected["prompt_refs"]), {"q1"})
+            for name in ("other.pdf", "pages/q2.md", "pages/q3.png", "prompts/q2.png", "prompts/q3.md"):
+                with self.subTest(missing=name):
+                    path = self.bundle / name
+                    prior = path.read_bytes()
+                    path.unlink()
+                    with patch.object(materials, "import_bundle", side_effect=AssertionError("full audit")):
+                        self.assertEqual(cli.run(request), expected)
+                    with self.assertRaises((OSError, ValidationError)):
+                        self.verify()
+                    path.write_bytes(prior)
+        self.assertEqual(self.verify()["prompts"], 3)
+
+    def test_requested_page_file_opens_are_limited_to_its_assets_and_shared_indexes(self):
+        from collections import Counter
+        import builtins
+        import io
+        target = self.two_sources()
+        opened = Counter()
+
+        def count_calls(open_file):
+            def recording(file, *args, **kwargs):
+                if isinstance(file, (str, Path)) and Path(file).resolve().is_relative_to(self.repo.resolve()):
+                    opened[Path(file).resolve()] += 1
+                return open_file(file, *args, **kwargs)
+            return recording
+
+        with patch.object(io, "open", count_calls(io.open)), patch.object(builtins, "open", count_calls(builtins.open)):
+            result = materials.verified_page(self.repo, self.edition, "PDF01", 1)
+        self.assertEqual(result["pdf_page"], 1)
+        expected = Counter({target.resolve():2})  # Snapshot and final registration readback.
+        expected.update((self.bundle / name).resolve() for name in (
+            "source_manifest.json", "source.pdf", "indexes/pages.jsonl", "pages/p1.md",
+            "quality/known_errata.jsonl", "indexes/prompts.jsonl", "pages/p1.png", "prompts/q1.png", "prompts/q1.md"))
+        self.assertEqual(opened, expected)
+        self.assertEqual((len(opened), sum(opened.values())), (10, 11))
+
+
 class ReceiptAgendaTests(Fixtures):
     """Read the exact pair format through both CLI commands, without a submission writer."""
     def setUp(self):
@@ -596,7 +979,8 @@ class ReceiptAgendaTests(Fixtures):
             unit["stop"] = mid
             book["units"].append(unit)
         scope = sessions.scope_rows(book, transcript)
-        book["annotations"] = {mid:sessions.staged(scope, self.messages, "first_draft", mid)
+        book["annotations"] = {mid:sessions.staged(scope, self.messages,
+            {"stage":"first_draft", "hint_dependence":"none", "complete":True}, mid, transcript=transcript, marks={})
                                for mid in self.messages}
         sessions.persist(folder, book)
         self.enterContext(patch.object(cli, "REPO", self.repo))
@@ -618,9 +1002,13 @@ class ReceiptAgendaTests(Fixtures):
     def test_legacy_calendar_does_not_rewind_or_invent_completion_without_receipts(self):
         before = self.files()
         self.assertEqual(self.today()["writing_date"], DAY)
-        self.assertEqual(self.start()["current_prompt"]["question_id"], "EI-2025-B")
         self.assertEqual(self.files(), before)
         self.assertFalse((self.repo / ".writing-reader").exists())
+        self.assertEqual(self.start()["current_prompt"]["question_id"], "EI-2025-B")
+        after = self.files()
+        self.assertEqual({k:v for k,v in after.items() if k.parts[0] != ".writing-reader"}, before)
+        path = sessions.essay_pair_path(self.repo, DAY, plan.essay_parts(self.papers[1]))
+        self.assertEqual(load_json(path)["submissions"], {})
         atomic_write_json(self.repo / plan.BOOKMARKS, {"first_essay_day":"2026-11-28"})
         self.prompt.reset_mock()
         self.assertEqual(self.today()["essay_status"], "schedule_exhausted")
@@ -781,195 +1169,3 @@ class ReceiptAgendaTests(Fixtures):
                 self.assert_unverified(self.start())
                 self.assert_unverified(self.today())
                 self.assertEqual(self.files(), before)
-
-
-class ReadOnlyBundleTests(Fixtures):
-    def setUp(self):
-        super().setUp()
-        self.bundle = self.repo / "bundle"
-        self.edition = "test-edition"
-        atomic_write_json(self.repo / "raw/writing_reference/manifest.json", {"sources":[]})
-        atomic_write_json(self.course / "sources.json", {"sources":[]})
-        sha = self.write(self.bundle/"source.pdf", "original PDF")
-        source = dict(source_id="PDF01", sha256=sha, original_pdf_path="source.pdf", pages=1,
-                      role="prompt_collection_image_heavy", uploaded_filename="original.pdf",
-                      material_edition_label="year", version_label="v1")
-        self.manifest = dict(bundle_id=self.edition, source_count=1, total_pdf_pages=1, sources=[source],
-                             missing_materials=[], prompt_count=1)
-        page = dict(source_id="PDF01", source_sha256=sha, pdf_page=1, page_markdown_path="pages/p1.md",
-                    page_image_path="pages/p1.png", page_image_sha256=self.write(self.bundle/"pages/p1.png", PAGE_PNG))
-        self.write(self.bundle/"pages/p1.md", "page content")
-        self.write(self.bundle/"indexes/pages.jsonl", json.dumps(page))
-        self.issue = dict(id="issue-1", source_id="PDF01", affected_pages=[1], evidence_pages=[1],
-                          correction="Use the printed second label.", basis="Publisher note on the same physical page.")
-        self.write(self.bundle/"quality/known_errata.jsonl", json.dumps(self.issue))
-        self.prompt = dict(prompt_id="q1", source_id="PDF01", source_sha256=sha, pdf_page=1,
-                           page_image_path=page["page_image_path"], page_image_sha256=page["page_image_sha256"],
-                           crop_path="prompts/q1.png", crop_sha256=self.write(self.bundle/"prompts/q1.png", CROP_PNG),
-                           prompt_path="prompts/q1.md", prompt_sha256=self.write(self.bundle/"prompts/q1.md", "Write one essay."))
-        self.save()
-
-    def save(self):
-        atomic_write_json(self.bundle/"source_manifest.json", self.manifest)
-        self.write(self.bundle/"indexes/prompts.jsonl", json.dumps(self.prompt))
-
-    def register_fixture(self, *, prompts=False):
-        # Use the existing registration path only to prepare legacy synthetic inputs.
-        materials.import_bundle(self.repo, self.bundle)
-        path = materials.edition_path(self.repo, self.edition)
-        if prompts:
-            catalog = load_json(path)
-            item = self.prompt
-            catalog["prompts_index_sha256"] = file_sha256(self.bundle / "indexes/prompts.jsonl")
-            catalog["prompts"] = {"q1":dict(source_id="PDF01", pdf_page=1,
-                page_image_sha256=item["page_image_sha256"], page_image_path=item["page_image_path"],
-                crop=dict(path=item["crop_path"],sha256=item["crop_sha256"]),
-                prompt=dict(path=item["prompt_path"],sha256=item["prompt_sha256"]))}
-            atomic_write_json(path, catalog)
-        path.with_suffix(".lock").unlink(missing_ok=True)
-        return path
-
-    def verify(self):
-        return materials.import_bundle(self.repo, self.bundle, verify_only=True)
-
-    def test_preflight_never_creates_catalog_or_locks(self):
-        path = materials.edition_path(self.repo, self.edition)
-        with self.assertRaises(ValidationError):
-            self.verify()
-        self.assertFalse(path.parent.exists())
-        self.register_fixture()
-        before = {p:p.read_bytes() for p in self.repo.rglob("*") if p.is_file()}
-        with patch.object(materials, "exclusive_lock", side_effect=AssertionError("unexpected lock")), \
-             patch.object(materials, "atomic_write_json", side_effect=AssertionError("unexpected registration")), \
-             patch.object(cli, "REPO", self.repo):
-            report = self.verify()
-            self.assertEqual((report["prompts"],report["prompt_index_registered"]),(1,False))
-            result = cli.run(Namespace(action="page",edition=self.edition,source="PDF01",page=1))
-        self.assertNotIn("prompt_refs", result)
-        self.assertEqual(result["formal_write_count"], 0)
-        self.assertEqual(result["corrections"][0]["status"], "documented")
-        self.assertEqual(result["corrections"][0]["source_sha256"], self.prompt["source_sha256"])
-        self.assertEqual({p:p.read_bytes() for p in self.repo.rglob("*") if p.is_file()}, before)
-        self.assertNotIn("corrections", materials.locate(self.repo, self.edition, "PDF01", 1))
-
-    def test_registered_prompt_requires_matching_page_image_crop_and_text(self):
-        self.register_fixture(prompts=True)
-        ref = materials.verified_page(self.repo, self.edition, "PDF01", 1)
-        self.assertEqual(ref["prompt_refs"]["q1"]["crop"]["sha256"], self.prompt["crop_sha256"])
-        for name in ("source.pdf", "pages/p1.png", "prompts/q1.png", "prompts/q1.md", "indexes/prompts.jsonl"):
-            path = self.bundle / name
-            old = path.read_bytes()
-            path.write_bytes(old+b" ")
-            with self.subTest(name=name), self.assertRaises(ValidationError):
-                materials.verified_page(self.repo, self.edition, "PDF01", 1)
-            path.write_bytes(old)
-
-    def test_unregistered_index_is_rechecked_without_rewriting_history(self):
-        path = self.register_fixture()
-        prior = path.read_bytes()
-        for field, invalid in [("source_sha256","b"*64), ("source_id","PDF02"), ("pdf_page",2),
-                               ("page_image_path","prompts/q1.png"), ("crop_sha256","7"*64),
-                               ("prompt_path","pages/p1.md"), ("crop_path","prompts/missing.png")]:
-            original = self.prompt[field]
-            self.prompt[field] = invalid
-            self.save()
-            with self.subTest(field=field), self.assertRaises(ValidationError):
-                self.verify()
-            self.prompt[field] = original
-        self.prompt["crop_sha256"] = self.write(self.bundle/"prompts/q1.png", "not an image")
-        self.save()
-        with self.assertRaises(ValidationError):
-            self.verify()
-        self.assertEqual(prior, path.read_bytes())
-
-    def test_unconfirmed_correction_stays_incomplete(self):
-        del self.issue["correction"]
-        self.write(self.bundle/"quality/known_errata.jsonl", json.dumps(self.issue))
-        self.register_fixture()
-        page = materials.verified_page(self.repo, self.edition, "PDF01", 1)
-        self.assertEqual(page["corrections"][0]["status"], "incomplete")
-
-    def test_wrong_edition_cannot_document_an_erratum(self):
-        self.issue["source_sha256"] = "3"*64
-        self.write(self.bundle/"quality/known_errata.jsonl", json.dumps(self.issue))
-        self.register_fixture()
-        with self.assertRaises(ValidationError):
-            self.verify()
-
-    def two_sources(self):
-        """Three questions across two PDFs, including another page of the requested PDF."""
-        pages_path = self.bundle / "indexes/pages.jsonl"
-        pages = materials.lines(pages_path)
-        prompts = [self.prompt]
-        source = self.manifest["sources"][0]
-        source["pages"] = 2
-        other = {**source, "source_id":"PDF02", "pages":1, "original_pdf_path":"other.pdf",
-                 "uploaded_filename":"other.pdf", "sha256":self.write(self.bundle / "other.pdf", "other PDF")}
-        self.manifest.update(sources=[source, other], source_count=2, total_pdf_pages=3, prompt_count=3)
-        for record, number, ident in ((source, 2, "q2"), (other, 1, "q3")):
-            page = dict(source_id=record["source_id"], source_sha256=record["sha256"], pdf_page=number,
-                        page_markdown_path=f"pages/{ident}.md", page_image_path=f"pages/{ident}.png",
-                        page_image_sha256=self.write(self.bundle / f"pages/{ident}.png", PAGE_PNG))
-            self.write(self.bundle / page["page_markdown_path"], "Unrelated lesson text")
-            pages.append(page)
-            prompts.append(dict(**page, prompt_id=ident, crop_path=f"prompts/{ident}.png",
-                                crop_sha256=self.write(self.bundle / f"prompts/{ident}.png", CROP_PNG),
-                                prompt_path=f"prompts/{ident}.md",
-                                prompt_sha256=self.write(self.bundle / f"prompts/{ident}.md", "Unrelated task")))
-        atomic_write_json(self.bundle / "source_manifest.json", self.manifest)
-        self.write(pages_path, "\n".join(map(json.dumps, pages)))
-        index = self.bundle / "indexes/prompts.jsonl"
-        self.write(index, "\n".join(map(json.dumps, prompts)))
-        target = self.register_fixture()
-        catalog = load_json(target)
-        catalog["prompts_index_sha256"] = file_sha256(index)
-        catalog["prompts"] = {item["prompt_id"]:dict(
-            source_id=item["source_id"], pdf_page=item["pdf_page"],
-            page_image_sha256=item["page_image_sha256"], page_image_path=item["page_image_path"],
-            crop=dict(path=item["crop_path"], sha256=item["crop_sha256"]),
-            prompt=dict(path=item["prompt_path"], sha256=item["prompt_sha256"])) for item in prompts}
-        atomic_write_json(target, catalog)
-        return target
-
-    def test_requested_page_survives_unavailable_other_source_and_other_page(self):
-        self.two_sources()
-        self.assertEqual(self.verify()["prompts"], 3)
-        with patch.object(cli, "REPO", self.repo):
-            request = Namespace(action="page", edition=self.edition, source="PDF01", page=1)
-            expected = cli.run(request)
-            self.assertEqual(set(expected["prompt_refs"]), {"q1"})
-            for name in ("other.pdf", "pages/q2.md", "pages/q3.png", "prompts/q2.png", "prompts/q3.md"):
-                with self.subTest(missing=name):
-                    path = self.bundle / name
-                    prior = path.read_bytes()
-                    path.unlink()
-                    with patch.object(materials, "import_bundle", side_effect=AssertionError("full audit")):
-                        self.assertEqual(cli.run(request), expected)
-                    with self.assertRaises((OSError, ValidationError)):
-                        self.verify()
-                    path.write_bytes(prior)
-        self.assertEqual(self.verify()["prompts"], 3)
-
-    def test_requested_page_file_opens_are_limited_to_its_assets_and_shared_indexes(self):
-        from collections import Counter
-        import builtins
-        import io
-        target = self.two_sources()
-        opened = Counter()
-
-        def count_calls(open_file):
-            def recording(file, *args, **kwargs):
-                if isinstance(file, (str, Path)) and Path(file).resolve().is_relative_to(self.repo.resolve()):
-                    opened[Path(file).resolve()] += 1
-                return open_file(file, *args, **kwargs)
-            return recording
-
-        with patch.object(io, "open", count_calls(io.open)), patch.object(builtins, "open", count_calls(builtins.open)):
-            result = materials.verified_page(self.repo, self.edition, "PDF01", 1)
-        self.assertEqual(result["pdf_page"], 1)
-        expected = Counter({target.resolve():2})  # Snapshot and final registration readback.
-        expected.update((self.bundle / name).resolve() for name in (
-            "source_manifest.json", "source.pdf", "indexes/pages.jsonl", "pages/p1.md",
-            "quality/known_errata.jsonl", "indexes/prompts.jsonl", "pages/p1.png", "prompts/q1.png", "prompts/q1.md"))
-        self.assertEqual(opened, expected)
-        self.assertEqual((len(opened), sum(opened.values())), (10, 11))

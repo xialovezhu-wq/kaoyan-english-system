@@ -38,6 +38,7 @@ class LessonFixture(TestCase):
     def enter(self, request):
         return ws.enter(self.repo, self.root, self.key, request)
 
+
     def revision(self, rec, route):
         handler = SimpleNamespace(path=route, headers={"Host": "127.0.0.1:1"},
                                   server=SimpleNamespace(server_port=1, root=cli.RUNTIME, repo=self.repo))
@@ -70,6 +71,10 @@ class LessonTests(LessonFixture):
             self.assertEqual(self.current(), before)
             if status == "active":
                 ws.pause(self.root, self.key)
+        wrong = dict(self.request["video_material"], sha256="0"*64)
+        with self.assertRaises(ValidationError):
+            self.enter(dict(self.request, video_material=wrong))
+        self.assertEqual(self.current(), before)
 
     def test_incomplete_open_preserves_paused_standby_and_bad_hash_is_rejected(self):
         wrong = dict(self.request["video_material"], sha256="0" * 64)
@@ -95,7 +100,7 @@ class LessonTests(LessonFixture):
             "rows": [[["subject", subject, "他们", "主语"], ["verb", "make progress", "取得了进步", "谓语"]]],
             "edges": [["subject", "verb", "backbone", "主谓"]],
         }) for title, subject in (("One", "They"), ("Two", "We"))]
-        notes.insert(1, dict(title="Reminder", body="Check the time frame."))
+        notes.insert(1, dict(title="Reminder", body="Time frame"))
         request = json.dumps(dict(stage="review", notes=notes))
         with patch.object(cli.sys, "stdin", StringIO(request)), patch.object(cli, "deliver", return_value={}) as show:
             result = cli.run(Namespace(action="update", revision=first["revision"], synthetic=True, update_only=True))
@@ -113,7 +118,9 @@ class LessonTests(LessonFixture):
 class DisplayTests(LessonFixture):
     def setUp(self):
         super().setUp()
-        self.state = self.enter(self.request)
+        # Standby is the single-page mode. Active courses and short writing
+        # now both have an independently verified reference page.
+        self.state = self.enter({})
         self.layout = dict(entity_key=self.key, target_display_id=9, draft_display_id=8)
         self.receipt = dict(status="presented", errors=[], entity_key=self.key, observed_revision=self.state["revision"],
                             checks=dict(rendered="pass", placed="pass"), display_id=9, on_screen=True)
@@ -196,6 +203,7 @@ class DisplayTests(LessonFixture):
         self.assertEqual(self.current(), self.state)
 
     def test_unconfirmed_open_keeps_the_saved_lesson_even_if_the_link_is_unavailable(self):
+        self.state = self.enter(self.request)
         self.owner.return_value = {"layout": self.layout, "occupied_by": "other"}
         with patch.object(cli, "chat_link", side_effect=ValidationError("no link")), \
                 patch.object(cli.sys, "stdin", StringIO(json.dumps(self.request))):
@@ -207,10 +215,24 @@ class DisplayTests(LessonFixture):
         self.host.assert_not_called()
         self.assertEqual(self.current(), self.state)
 
+    def test_active_course_checks_both_pages_and_rejects_layout_change_between_them(self):
+        self.state = self.enter(self.request)
+        main = dict(self.receipt, observed_revision=self.state["revision"])
+        draft = dict(main, entity_key=self.key + "-DRAFT", display_id=8)
+        self.host.side_effect = [self.reply(draft), self.reply(main)]
+        self.assertEqual(self.show()["status"], "presented")
+        self.host.reset_mock()
+        self.owner.side_effect = [self.layout, dict(self.layout, draft_display_id=98)]
+        self.host.side_effect = [self.reply(draft)]
+        self.assertEqual(self.show()["status"], "pending")
+        self.assertEqual(self.host.call_count, 1)
+        self.assertNotIn("enter", self.owner_actions())
+
     def test_micro_both_pages_or_pending_and_quiet_is_passive(self):
+        self.state = self.enter(self.request)
         self.state = ws.commit(ws.folder(self.root, self.key),
-                               dict(self.state, revision=2, micro={"drafts": [], "task": {"mode": "training"}}))
-        main = dict(self.receipt, observed_revision=2)
+                               dict(self.state, revision=self.state["revision"]+1, micro={"drafts": [], "task": {"mode": "training"}}))
+        main = dict(self.receipt, observed_revision=self.state["revision"])
         draft = dict(main, entity_key=self.key + "-DRAFT", display_id=8)
         self.host.side_effect = [self.reply(draft), self.reply(main)]
         result = self.show()
@@ -218,6 +240,7 @@ class DisplayTests(LessonFixture):
         for page in (result, result["draft_reference"]):
             self.assertEqual(page["status"], "presented")
             self.assertEqual(page["content_hash"], object_sha256(self.state))
+            self.assertEqual(page["attempt_id"], self.state["attempt_id"])
         self.host.side_effect = [self.reply(dict(draft, on_screen=False)), self.reply(main)]
         self.assertEqual(self.show()["status"], "pending")
         self.owner.reset_mock()
@@ -241,6 +264,7 @@ class DisplayTests(LessonFixture):
         self.enterContext(patch.object(micro, "RUNTIME", self.root))
         self.enterContext(patch.object(cli, "RUNTIME", self.root))
         self.enterContext(patch.object(article_service, "ensure", return_value={}))
+        self.enterContext(patch.object(article_service, "read_http", side_effect=self.revision))
         self.enterContext(patch.object(article_present, "display_home", return_value=self.root))
         self.enterContext(patch.object(article_present, "manifest", return_value={}))
         self.enterContext(patch.object(article_present, "register"))
@@ -269,7 +293,7 @@ class InstalledOwnerContractTests(LessonFixture):
 
     def setUp(self):
         super().setUp()
-        self.state = self.enter(self.request)
+        self.state = self.enter({})
         self.url = "http://127.0.0.1:1/english/a/" + self.key
         self.active = dict(state="active", entity_key=self.key, url=self.url, pid=17,
                            page_id=41, window_id=42, native_id=43,
@@ -316,8 +340,9 @@ class InstalledOwnerContractTests(LessonFixture):
         return cli.deliver(self.root, self.key, self.state, True)
 
     def pair(self):
+        active = self.enter(self.request)
         self.state = ws.commit(ws.folder(self.root, self.key), dict(
-            self.state, revision=2, micro={"drafts": [], "task": {"mode": "training"}}))
+            active, revision=active["revision"] + 1, micro={"drafts": [], "task": {"mode": "training"}}))
 
     def test_active_lease_routes_lesson_to_reference_and_draft_to_reading(self):
         self.assertEqual(self.show()["status"], "presented")
@@ -330,6 +355,24 @@ class InstalledOwnerContractTests(LessonFixture):
         self.assertEqual(report["draft_reference"]["display_id"], "reading")
         self.assertEqual(report["draft_reference"]["content_hash"], report["content_hash"])
         self.assertEqual(self.calls, ["status", self.key + "-DRAFT", "status", self.key, "status"])
+
+    def test_installed_owner_covers_ordinary_course_pair_and_separate_review_tabs(self):
+        self.state = self.enter(self.request)
+        self.assertEqual(self.show()["status"], "presented")
+        self.assertEqual(self.calls, ["status", self.key + "-DRAFT", "status", self.key, "status"])
+        self.calls.clear()
+        # Review tabs have their own verified identities. They are not the
+        # registered course tab and do not carry its page_id or canonical_url.
+        self.key = self.key.removeprefix("SYN-")
+        self.layout = dict(self.active, entity_key=self.key, url=self.url.replace("SYN-", ""))
+        self.state = dict(self.state, entity_key=self.key, stage="review", notes=[{"title":"One"}])
+        pair = dict(status="presented", paired_verified=True, overview={"page_id":100}, detail={"page_id":101})
+        with patch.object(ws, "current", return_value=self.state), \
+             patch.object(cli, "read_http", return_value=cli.metadata(self.state)), \
+             patch.object(cli, "_review_pair", return_value=pair) as verify_pair:
+            self.assertEqual(self.show(), pair)
+            verify_pair.assert_called_once()
+        self.assertEqual(self.calls, ["status", "status"])
 
     def test_missing_or_inactive_ownership_cannot_present_or_retry(self):
         for lease in ({"status": "inactive"}, {}, dict(self.active, entity_key=None),
@@ -391,6 +434,7 @@ class DirectionTests(LessonFixture):
         args = Namespace(action="links", asset_id=None, source_id="S", unit="U")
         a, b = cli.run(args)["assets"]
         self.assertNotIn("Private", json.dumps(a))
+        self.assertNotIn("scheduled", json.dumps(a))
         self.assertEqual(ws.links(self.repo, asset_id="RW-a")["assets"], [a])
         self.assertEqual(a["directions"]["reading_recognition"], [row])
         receipts = a["direction_receipts"]
@@ -411,6 +455,7 @@ class DirectionTests(LessonFixture):
         planned, unplanned = cli.run(args)["assets"]
         self.assertEqual(planned["direction_receipts"]["reading_recognition"]["planned_dates"],
                          ["2026-12-04", "2026-12-07"])
+        self.assertEqual(planned["direction_receipts"]["reading_recognition"]["plan_status"], "scheduled")
         self.assertEqual(planned["direction_receipts"]["writing_production"]["plan_status"], "unverified")
         self.assertEqual(unplanned["direction_receipts"]["reading_recognition"]["plan_status"], "unverified")
         self.assertEqual(calendar.read_bytes(), snapshot)

@@ -102,7 +102,8 @@ class ChartSourceTests(TestCase):
             self.model.update(form="图画", chart_type="single_static")
             self.catalog()
             if year == 2019:
-                self.assertEqual(self.render(source_id=ident)["source_pdf_page"], 32)
+                chart = self.render(source_id=ident)
+                self.assertEqual((chart["source_pdf_page"], chart["prototype"]), (32, ident))
             self.assertEqual(self.recommend()["candidates"], [])
             with self.assertRaises(ValidationError):
                 self.render(prototype=ident, theme="Example", image_png=b64encode(PNG).decode())
@@ -155,17 +156,22 @@ class ChartSourceTests(TestCase):
         target = dict(image=self.question["image"], sha256=self.sha)
         other = dict(image="unassigned.png", sha256="0"*64)
         with patch.object(charts, "_illustration_bytes", return_value=b"jpeg") as cropped:
-            for images, number in (([other, target], 2), ([dict(other, number=1), dict(target, number=8)], 8)):
+            for images, number in (([other, target], 2), ([dict(other, number=1), dict(target, number=8)], 8),
+                                   ([dict(other, number=7), dict(target, number=1)], 1), ([dict(target, number=8)], 8)):
+                cropped.reset_mock()
                 chart = self.predict(images, number)
                 self.assertEqual(chart["source_sha256"], self.sha)
                 self.assertIn(f"截图 {number}", self.html(chart))
-                cropped.assert_called_with(self.image, [0, 0, 2, 2])
+                self.assertEqual(chart["source_label"], f"预测资料配图 · 截图 {number}")
+                cropped.assert_called_once_with(self.image, [0, 0, 2, 2])
 
     def test_unresolved_forecast_and_image_ids_fail_before_rendering(self):
         item = dict(image=self.question["image"], sha256=self.sha)
         one, two = dict(item, number=1), dict(item, number=2)
         for images, number in (([one, one], 1), ([one, two, two], 1), ([one, item], 1), ([two], 1),
-                               ([one], True), ([one], 1.0), ([one], None), ([item], 0), ([item], 2), (None, 1)):
+                               ([one], True), ([one], 1.0), ([one], None), ([item], 0), ([item], 2), (None, 1),
+                               ([dict(item, number=True)], 1), ([dict(item,number=1.0)], 1), ([one], 0),
+                               ([item], False), ([item], -1), ([None], 1)):
             with self.subTest(images=images, number=number), self.assertRaises(ValidationError):
                 self.predict(images, number)
         with self.assertRaises(ValidationError):
@@ -237,8 +243,11 @@ class ChartSourceTests(TestCase):
                            revision=state["revision"], **fields)
             practice.operate(self.repo, self.root, KEY, request, coach=native is not None, native=native)
 
-        question = points.current_question(current()["micro"]["guided"])
-        post("question_seen", question_id=question["id"], question_sha256=text_sha256(prompt))
+        question = points.displayed_question(current())
+        self.assertEqual(question["text"], workspace.CHART_TASKS["p1"])
+        with self.assertRaises(ValidationError):
+            post("question_seen", question_id=question["id"], question_sha256=text_sha256(prompt))
+        post("question_seen", question_id=question["id"], question_sha256=text_sha256(question["text"]))
         post("submit", question_id=question["id"], text="Adults made up 30%.", medium="typed")
         self.assertEqual(self.recommend()["chart_type"], "single_static")
         raw = current()["micro"]["guided"]["incoming"]

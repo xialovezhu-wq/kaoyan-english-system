@@ -1,10 +1,11 @@
 """Synthetic, offline checks of writing corrections and post-reading example selection."""
 from argparse import Namespace
 from copy import deepcopy
-from contextlib import redirect_stdout
+from contextlib import closing, redirect_stdout
 from io import StringIO
 import json
 import os
+import sqlite3
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
@@ -17,15 +18,20 @@ from english_pipeline.errors import ValidationError
 from english_pipeline.reading_writing_tasks import SURFACES
 from english_pipeline.util import atomic_write_json, file_sha256, object_sha256, text_sha256
 from scripts import english_writing as cli
-from tests.english_pipeline import test_lookup_practice as corpus, test_example_evidence as examples
+from tests.english_pipeline import test_reading_counts as corpus, test_example_evidence as examples
+from tests.english_pipeline.test_gap_wstudio import diagram
 
 
 class CorrectionBatchTests(TestCase):
     def setUp(self):
-        case = corpus.EvidenceTests()
+        case = corpus.ReadingEvidenceTests()
         self.addCleanup(case.doCleanups)
         case.setUp()
         self.repo, self.path = case.repo, case.path
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("UPDATE units SET text='We made progress. Work, today.'")
+            db.execute("UPDATE units SET text='Teams make progress. They make progress.' "
+                       "WHERE id='2010-I:p-section2-part-a-1-2'")
         self.root = self.repo / "reader"
         thread = str(uuid4())
         self.key = "SYN-WRITING-" + object_sha256(thread)[:24]
@@ -40,7 +46,7 @@ class CorrectionBatchTests(TestCase):
         correction = dict(label="phrase", original="move ahead", replacement="make progress on this", reason="Scope",
                           core="make progress", candidates=["made progress", "move ahead"])
         self.notes = [dict(title="Contrast", body="A phrase", original_text="Teams move ahead.",
-                           corrections=[correction]),
+                           diagram=diagram("Teams", "move ahead"), corrections=[correction]),
                       dict(title="Tense", body="Past", corrections=[
                           dict(label="tense", original="make progress", replacement="made progress",reason="Past"),
                           dict(label="editing", original="，", replacement="。", reason="Punctuation")])]
@@ -75,10 +81,16 @@ class CorrectionBatchTests(TestCase):
         saved = ws.current(self.root,self.key)
         self.assertEqual(result["saved"],ws.metadata(saved))
         self.assertEqual(saved["notes"][0]["corrections"][0]["offset"],6)
-        for view in (saved,ws.projection(self.repo,self.root,self.key)):
-            self.assertNotIn("correction_evidence",view)
-            self.assertNotIn('"candidates"',json.dumps(view))
-            self.assertNotIn('"core"',json.dumps(view))
+        self.assertEqual(saved["correction_evidence"], report)
+        view = ws.projection(self.repo,self.root,self.key)
+        self.assertNotIn("correction_evidence",view)
+        self.assertNotIn('"candidates"',json.dumps(view))
+        self.assertNotIn('"original_evidence"',json.dumps(view))
+        public = view["cards"][0]["corrections"][0]
+        self.assertNotIn("core", public)
+        self.assertEqual(public["reading_evidence"]["core"]["form"], "make progress")
+        self.assertEqual(public["replacement"], first["replacement"])
+        self.assertEqual(public["reading_evidence"]["exact"]["hits"], first["exact"]["hits"])
         next_report = self.update(2,self.notes,"review")["correction_evidence"]
         self.assertEqual(next_report["turn"],self.key+":3")
         self.assertNotEqual(next_report["receipt_sha256"],report["receipt_sha256"])
@@ -94,8 +106,10 @@ class CorrectionBatchTests(TestCase):
         self.assertEqual(proof["status"], "unavailable")
         self.assertIsNone(proof["items"][0]["exact"])
         self.assertIsNone(proof["items"][1]["source"])
-        with patch.object(common, "correction_evidence",side_effect=AssertionError("unrelated lookup")):
-            next_result = self.update(2,[dict(title="Reading", body="Continue.")])
+        # #110 preserves prior corrections on incremental updates. Refresh
+        # their internal proof without returning private candidates as new work.
+        next_result = self.update(2,[dict(title="Reading", body="Continue.")])
+        self.assertEqual(ws.current(self.root,self.key)["correction_evidence"]["turn"],self.key+":3")
         self.assertNotIn("correction_evidence", next_result)
         self.assertEqual(next_result["saved"]["revision"],3)
 
@@ -266,7 +280,9 @@ class ReadingSentenceTests(TestCase):
         self.assertEqual(self.feedback(example=examples.EXAMPLE, sentence_foundation=foundation)["status"], "saved")
         current = self.current()
         self.assertEqual(current["micro"]["drafts"],before["micro"]["drafts"])
-        self.assertNotIn("sentence_foundation",json.dumps(current))
+        self.assertNotIn("sentence_foundation", current["micro"]["task"])
+        self.assertEqual(current["micro"]["events"][-1]["sentence_foundation"]["proposal"], foundation["proposal"])
+        self.assertNotIn("sentence_foundation", json.dumps(self.command("read")))
         self.assertNotIn(examples.EXAMPLE, json.dumps(self.command("read")))
 
     def test_revoked_completion_and_changed_selector_do_not_release_a_new_example(self):

@@ -147,6 +147,40 @@ def _page_receipt(ready, rec, expected, target):
     return {**shown, **expected, "errors": []}
 
 
+def _review_pair(ready, key, state, projection):
+    """The review host verifies the exact marks and restores the learner's selection."""
+    from scripts.english_writing_review import start_review
+    opened = start_review(key)
+    binding = opened["binding"]
+    expected = {**metadata(state),"lesson_id":state["lesson_id"]}
+    if any(binding.get(k)!=v or projection.get(k)!=v for k,v in expected.items()):
+        raise ValidationError("writing_review_changed")
+    argv = ready.get("writing_review_argv")
+    if not argv:
+        return {"status":"pending","errors":["writing_review_display_unavailable"],"binding":binding,
+                "detail":"Both lesson pages are prepared. The display owner has no registered paired-review command. "
+                         "Placement and click-through remain unverified."}
+    reports = []
+    for operation in ("present","verify"):
+        run = subprocess.run(argv, input=json.dumps({"operation":operation,"entity_key":key}),
+                             text=True,capture_output=True,timeout=60)
+        report = json.loads(run.stdout)
+        if run.returncode or report.get("errors") or report.get("binding")!=binding:
+            raise ValidationError("writing_review_binding_unverified")
+        reports.append(report)
+    placed,verified = reports
+    marks = [row["id"] for card in projection["cards"] for row in card.get("corrections",[])]
+    checked = [item["mark"] for item in verified.get("checks",[])]
+    figures = [note["figure"] for note in state["notes"] if note.get("figure")]
+    if (verified.get("paired_verified") is not True
+            or not all((verified.get("document_sha256") or {}).get(k) for k in ("overview","detail"))
+            or placed.get("document_sha256")!=verified["document_sha256"]
+            or len(checked)!=len(marks) or set(marks)!=set(checked)
+            or figures!=[s["figure"] for s in verified.get("sentences",[]) if s.get("figure")]):
+        raise ValidationError("writing_review_pair_unverified")
+    return {**verified,**metadata(state),"status":"presented"}
+
+
 def deliver(root, key, state, explicit):
     try:
         rec = ensure(REPO, RUNTIME)
@@ -154,49 +188,59 @@ def deliver(root, key, state, explicit):
         register(rec, display_home(), ready)
         saved = metadata(state)
         if not explicit:
-            return present(rec, RUNTIME, saved, mode="update_only", operation_id="writing-" + uuid4().hex)
+            return present(rec,RUNTIME,saved,mode="update_only",operation_id="writing-"+uuid4().hex)
         if not ready:
             raise ValidationError("display_not_registered")
-        if saved["entity_key"] != key or ws.current(root, key) != state:
+        if saved["entity_key"]!=key or ws.current(root,key)!=state:
             raise ValidationError("writing_revision_changed")
-        # Only an active short-writing workspace has a reference route in this reader.
-        paired = state["status"] == "active" and bool(state.get("micro"))
-        targets = _layout(key, paired)
-
-        def show_pages():
-            draft = None
-            if paired:
-                mirror = key + "-DRAFT"
-                draft = _page_receipt(ready, rec, {**saved, "entity_key": mirror}, targets[mirror])
-                if _layout(key, paired) != targets:
+        review = (not key.startswith("SYN-") and state.get("stage") in {"guided","review"}
+                  and not state.get("micro") and bool(state.get("notes")))
+        paired = state["status"]=="active" and not review
+        targets = _layout(key,paired)
+        if review or state.get("training_chart") and state.get("reading_target"):
+            projection=read_http(rec,ROUTE.format(entity_key=key)+"/projection")
+        if state.get("training_chart") and state.get("reading_target"):
+            from english_pipeline.writing_practice_cli import verify_training_chart
+            verify_training_chart(root,state,projection)
+        if review:
+            _bound_page(rec,saved)
+            shown = _review_pair(ready,key,state,projection)
+            _bound_page(rec,saved)
+        else:
+            def show_pair():
+                draft = None
+                if paired:
+                    mirror = key+"-DRAFT"
+                    draft = _page_receipt(ready,rec,{**saved,"entity_key":mirror},targets[mirror])
+                    if _layout(key,paired) != targets:
+                        raise ValidationError("writing_layout_changed")
+                page = _page_receipt(ready,rec,saved,targets[key])
+                if draft is not None:
+                    page["draft_reference"] = draft
+                    if draft.get("errors"):
+                        page.update(status="pending",errors=[*page.get("errors",[]),*draft["errors"]])
+                return page
+            shown = show_pair()
+            errors = set(shown.get("errors",[]))
+            if (errors and errors <= {"writing_mode_inactive","tab_gone"}
+                    and not shown.get("draft_reference", {}).get("errors")):
+                # Only the lesson belongs to the writing owner. It cannot repair the ordinary draft tab.
+                if _layout(key,paired)!=targets or ws.current(root,key)!=state:
                     raise ValidationError("writing_layout_changed")
-            page = _page_receipt(ready, rec, saved, targets[key])
-            if draft is not None:
-                page["draft_reference"] = draft
-                if draft["errors"]:
-                    page.update(status="pending", errors=[*page.get("errors", []), *draft["errors"]])
-            return page
-
-        shown = show_pages()
-        errors = set(shown.get("errors", []))
-        # The writing lease cannot restore an ordinary reading tab. A failed draft
-        # receipt must not reopen a main lesson that is still in place.
-        if (errors and errors <= {"writing_mode_inactive", "tab_gone"}
-                and not shown.get("draft_reference", {}).get("errors")):
-            if _layout(key, paired) != targets or ws.current(root, key) != state:
-                raise ValidationError("writing_layout_changed")
-            _bound_page(rec, saved)
-            call_owner("enter", {"entity_key": key})
-            if _layout(key, paired) != targets:
-                raise ValidationError("writing_layout_changed")
-            shown = show_pages()
-        if ws.current(root, key) != state or _layout(key, paired, shown=shown) != targets:
+                _bound_page(rec, saved)
+                call_owner("enter",{"entity_key":key})
+                if _layout(key,paired)!=targets:
+                    raise ValidationError("writing_layout_changed")
+                shown = show_pair()
+        # A review has separate overview/detail tabs. Their identities are
+        # checked by the paired-review owner, not the ordinary lesson route.
+        if ws.current(root,key)!=state or _layout(key,paired,shown=None if review else shown) != targets:
             raise ValidationError("writing_layout_changed")
         if shown["status"] == "pending":
             shown["saved_revision"] = state["revision"]
         return shown
-    except (OSError, KeyError, TypeError, ValueError, PipelineError, subprocess.SubprocessError) as exc:
-        return {"status": "pending", "errors": [str(exc)[:250]], "saved_revision": state["revision"]}
+    except (OSError,KeyError,TypeError,ValueError,PipelineError,subprocess.SubprocessError) as exc:
+        return {"status":"pending","errors":[str(exc)[:250]],"saved_revision":state["revision"]}
 
 
 def close_unit(repo, root, key, args):
@@ -279,41 +323,66 @@ def readback(repo,root,key,path):
         result["display"]=deliver(root,key,display,False)
     return result
 
-def _correction_batch(repo, root, key, expected, request):
-    """Read one ordered corpus batch. Only the ordinary note fields enter the lesson."""
-    notes = request.get("notes", [])
-    if not isinstance(notes, list) or not all(isinstance(n, dict) for n in notes):
-        raise ValidationError("invalid writing notes")
-    if request["stage"] not in {"guided", "review"} or not any(n.get("corrections") for n in notes):
-        return notes, None
-    from english_pipeline import writing_common
-    current = ws.current(root, key)
-    if (current.get("entity_key") != key or current.get("status") != "active" or current.get("micro")
-            or type(expected) is not int or current["revision"] != expected):
-        raise ValidationError("revision_conflict")
-    public, changes = [], []
-    for note in notes:
-        if "corrections" not in note:
-            public.append(note)
-            continue
-        if not isinstance(note["corrections"], list):
-            raise ValidationError("invalid corrections")
-        visible = []
-        for row in note["corrections"]:
-            if not isinstance(row, dict) or not all(isinstance(row.get(k), str) and row[k].strip()
-                                                    for k in ("original", "replacement")):
-                raise ValidationError("invalid correction")
-            changes.append(row)
-            visible.append({k:v for k,v in row.items() if k not in {"core", "candidates"}})
-        public.append({**note, "corrections":visible})
-    turn = f"{key}:{expected + 1}"
-    report = writing_common.correction_evidence(repo, changes, turn=turn)
-    if (report.get("turn") != turn or report.get("scope") != writing_common.READING_SCOPE
-            or report.get("receipt_sha256") != object_sha256({k:v for k,v in report.items() if k != "receipt_sha256"})
-            or [(r["original"], r["replacement"]) for r in report["items"]] !=
-               [(r["original"], r["replacement"]) for r in changes]):
-        raise ValidationError("correction evidence does not match the requested revision")
-    return public, report
+def _present_lesson(repo,root,key,args,state,coaching):
+    if args.action in {"open","resume"} and state["status"]=="active" and not args.synthetic:
+        # Explicitly resuming another lesson leaves its history and the unfinished paper pair intact.
+        from english_pipeline.writing_sessions import essay_pointer
+        pointer=essay_pointer(repo,key)
+        if pointer.is_file():
+            atomic_write_json(pointer,{**load_json(pointer),"suspended":True})
+    layout_req = {}
+    if args.chat_id:layout_req["chat_id"]=args.chat_id
+    if args.chat_title:layout_req["chat_title"]=args.chat_title
+    try:
+        if args.video_id:
+            if state["status"] != "active" or not ws.spec_for(repo,state)["video"]:
+                raise ValidationError("video is not bound to this course unit")
+            layout_req["video_id"]=args.video_id
+        rec=ensure(REPO,RUNTIME)
+        ready=manifest(display_home())
+        register(rec,display_home(),ready)
+        layout=enter_layout(key, **layout_req)
+        return {**coaching,"saved":metadata(state),"layout":layout,"display":deliver(root,key,state,True)}
+    except (OSError,KeyError,TypeError,ValueError,PipelineError,subprocess.SubprocessError) as exc:
+        pending = {"status":"pending","reason":str(exc),"resume":"resume this same unit"}
+        try:
+            pending["chat_url"] = chat_link(RUNTIME,key,manifest(display_home()))
+        except (OSError,KeyError,TypeError,ValueError,PipelineError,subprocess.SubprocessError):
+            pass
+        return {**coaching,"saved":metadata(state),"display":pending}
+
+def _parts(writing):
+    from english_pipeline.writing_plan import essay_parts
+    return essay_parts(writing)
+
+
+def _resume_short_writing(repo,root,key,prior):
+    """Continue a disabled guided point in V2. Keep its evidence and drafts in the original attempt."""
+    from english_pipeline import writing_practice as practice
+    if prior["micro"]["task"].get("mode")!="training":
+        raise ValidationError("guided task version changed")
+    task=practice.continuation_task(prior)
+    result=practice.start(repo,root,key,dict(task=task,expected_revision=prior["revision"],
+                          reading_completed=bool(task.get("source_ref"))),continuation=prior)
+    if result["status"]!="offered":
+        return None,result
+    directory=ws.folder(root,key)
+    with exclusive_lock(directory/"display.lock"):
+        current=ws.current(root,key)
+        if current["attempt_id"]!=result["attempt_id"] or current["revision"]!=result["revision"]:
+            raise ValidationError("short writing continuation changed")
+        scratch=prior["micro"].get("unsubmitted","")
+        if scratch or prior.get("training_chart"):
+            current["micro"]["unsubmitted"]=scratch
+            if prior.get("training_chart"):
+                current["training_chart"]=prior["training_chart"]
+            current=ws.commit(directory,{**current,"revision":current["revision"]+1})
+    return current,{"status":"resume_short_writing","formal_write_count":0}
+
+
+def _due_essays(repo, plan):
+    from english_pipeline.writing_plan import due_essays
+    return due_essays(repo,plan)
 
 
 def run(args):
@@ -331,6 +400,18 @@ def run(args):
     if not thread:raise ValidationError("missing actual Codex session")
     key = ("SYN-" if args.synthetic else "")+"WRITING-"+object_sha256(thread)[:24]
     repo,root = context(REPO,RUNTIME,key)
+    if args.action=="submit":
+        from english_pipeline.writing_sessions import essay_progress
+        from english_pipeline.writing_workflow import active_context
+        request=json.load(sys.stdin)
+        if args.synthetic or not request.get("essay_submissions"):
+            raise ValidationError("actual essay submissions required")
+        # Both parts stay protected while the source messages are being verified.
+        lesson=active_context(repo,repo/"intake",phase="open_assessment",sentence_practice=False)
+        result=essay_progress(repo,key,request["essay_submissions"])
+        if result["status"] == "ready_for_feedback":
+            lesson=active_context(repo,repo/"intake",phase="after_attempt",sentence_practice=False)
+        return {**result,"lesson_context":lesson}
     if args.action in {"status","template"}:
         path = repo/"intake/writing-view/current.json"
         template = load_json(path) if path.exists() else {"template_revision":0,"modules":[],"status":"no_writing_observation"}
@@ -346,6 +427,8 @@ def run(args):
     plan=None
     paper_day=False
     resume_guided=False
+    resume_v2=False
+    open_task=False
     if args.action in {"start-today","resume"}:
         from english_pipeline.guided_point_cli import selected
         from english_pipeline.guided_points import enabled,state_view
@@ -354,26 +437,26 @@ def run(args):
         saved=load_json(current_path) if current_path.is_file() else {}
         guided=saved.get("micro",{}).get("guided")
         resume_guided=bool(guided and enabled(root))
-        if guided and not resume_guided and args.action=="resume":
-            args.action="start-today"
+        resume_v2=bool(guided and not resume_guided)
         if args.action=="start-today":
             from english_pipeline.writing_plan import PLAN, current_plan
             open_task=saved.get("status")=="active" and (
                 saved.get("micro",{}).get("task",{}).get("mode")=="open" or (saved.get("practice") or {}).get("phase")=="transfer")
-            if (repo/PLAN).is_file() or not (open_task or resume_guided):
+            if (repo/PLAN).is_file() or not (open_task or resume_guided or resume_v2):
                 plan=current_plan(repo)
                 if plan.get("essay_status") == "unverified":
                     return plan
                 paper_day=bool(plan.get("practice_parts") and (plan.get("essay_start_rule")=="fixed_date"
                                or (plan.get("essay_start_rule")=="after_course" and not plan.get("study_course"))))
                 if plan.get("essay_start_rule")=="after_course" and plan.get("study_course"):
-                    if saved.get("lesson_id") != "WC27-"+plan["study_course"]["unit"]:
+                    course_id=saved.get("micro",{}).get("task",{}).get("course_point",{}).get("lesson_id",saved.get("lesson_id"))
+                    if course_id != "WC27-"+plan["study_course"]["unit"]:
                         resume_guided=False
+                        resume_v2=False
                         open_task=False
-            if paper_day:
+            if paper_day or (plan and plan.get("status")=="post_course_complete"):
                 resume_guided=False
-            elif open_task:
-                return {"status":"open_assessment_active","entity_key":guided_key,"answer_view":"current_prompt_only","formal_write_count":0}
+                resume_v2=False
             elif resume_guided:
                 plan=None
     follow_course = bool(plan and plan["status"]=="planned" and (
@@ -393,23 +476,34 @@ def run(args):
             ws.current(root,key) if (ws.folder(root,key)/"current.json").is_file() else {})
         protected = (assignment is not None or paper_day or (current.get("micro") or {}).get("task",{}).get("mode")=="open"
                      or (current.get("practice") or {}).get("phase")=="transfer")
-        coaching["lesson_context"]=active_context(repo,repo/"intake",phase="open_assessment" if protected else "before_attempt",
+        phase="open_assessment" if protected else "before_attempt"
+        coaching["lesson_context"]=active_context(repo,repo/"intake",phase=phase,
             sentence_practice=plan is None or follow_course)
         coaching["capture_scope"]={"status":"after_class_import","formal_write_count":0}
+    if resume_v2:
+        state,report=_resume_short_writing(repo,root,guided_key,saved)
+        if state is None:return {**coaching,**report}
+        return _present_lesson(repo,root,guided_key,args,state,{**coaching,**report})
     if resume_guided:
         from english_pipeline.guided_points import read_scope
         read_scope(repo,root,saved["micro"]["task"])
-        return {**coaching,"status":"resume_guided_course_point","point":state_view(saved)}
+        state=ws.resume(root,guided_key)
+        return _present_lesson(repo,root,guided_key,args,state,{**coaching,"status":"resume_guided_course_point",
+                               "point":state_view(state)})
+    if open_task and not paper_day:
+        return _present_lesson(repo,root,guided_key,args,ws.resume(root,guided_key),
+            {**coaching,"status":"open_assessment_active","entity_key":guided_key,
+             "answer_view":"current_prompt_only","formal_write_count":0})
     if args.action=="start-today":
         if plan["status"]!="planned":return {**coaching,**plan}
         if not follow_course:
+            from english_pipeline.writing_sessions import open_essay
             day,writing,pending,essay_status=assignment
             if writing["mode"]=="complete":
                 # The last overdue pair may have been turned in between planning and opening.
                 return {**coaching,"status":"post_course_complete","date":plan["date"],
                         "essay_status":essay_status,"practice_parts":[],"formal_write_count":0}
-            from english_pipeline.writing_plan import essay_parts
-            tasks=essay_parts(writing)
+            tasks=_parts(writing)
             missing=[t["part"] for t in pending]
             coaching["assessment"]={"date":day,"missing_parts":missing,"feedback_allowed":False}
             coaching.update(date=plan["date"],writing_date=day,essay_status=essay_status)
@@ -421,6 +515,8 @@ def run(args):
                 from english_pipeline.evening_feedback import writing_prompt
                 task=next(t for t in tasks if t["part"]==first)
                 coaching["current_prompt"]=writing_prompt(repo,task["year"],first,"I")
+                if missing:
+                    open_essay(repo,key,day,tasks,first,coaching["current_prompt"])
                 if missing and plan.get("essay_start_rule")=="after_course" and not plan["practice_starts"]:
                     from english_pipeline.writing_plan import record_essay_open
                     record_essay_open(repo, plan["date"])
@@ -449,7 +545,7 @@ def run(args):
                      source_sha256=cursor["source_sha256"],pdf_page=cursor["reference_pages"][0],prompt="")
         # Full teaching pages are released separately as the learner reaches them.
         prev=ws.current(root,key) if (ws.folder(root,key)/"current.json").is_file() else None
-        if prev and prev["lesson_id"]==request["lesson_id"] and prev["status"] in ("active","suspended"):
+        if prev and not prev.get("micro") and prev["lesson_id"]==request["lesson_id"] and prev["status"] in ("active","suspended"):
             state=ws.resume(root,key)
         else:
             state=ws.enter(repo,root,key,request,expected=prev["revision"] if prev else None)
@@ -466,7 +562,8 @@ def run(args):
                     coaching["point_entry"]["start_request"]=first_point
                 else:
                     result=begin(repo,root,key,first_point,thread)
-                    return {**coaching,**result,"point":state_view(ws.current(root,key))}
+                    state=ws.current(root,key)
+                    return _present_lesson(repo,root,key,args,state,{**coaching,**result,"point":state_view(state)})
     elif args.action=="preview":
         state=ws.standby(repo,root,key)
     elif args.action=="open":
@@ -476,12 +573,34 @@ def run(args):
         state = ws.resume(root,key)
     elif args.action=="update":
         req=json.load(sys.stdin)
-        notes, evidence = _correction_batch(repo, root, key, args.revision, req)
-        state=ws.update(repo,root,key,args.revision,req["stage"],notes,page_permission=req.get("page_permission"),
-                        practice=req.get("practice"),reading_variant=req.get("reading_variant"),training_chart=req.get("training_chart"))
+        if not args.synthetic and (req.get("stage") in {"guided","review"} or req.get("essay_submissions")):
+            from english_pipeline.writing_sessions import essay_progress
+            from english_pipeline.writing_workflow import active_context
+            if req.get("essay_submissions"):
+                active_context(repo,repo/"intake",phase="open_assessment",sentence_practice=False)
+            progress=essay_progress(repo,key,req.get("essay_submissions",[]))
+            if progress and progress["status"] != "ready_for_feedback":
+                raise ValidationError("independent first drafts required: "+", ".join(progress["missing_parts"]))
+        optional = {k:req[k] for k in ("review_drafts","question_vocabulary","draft_source") if k in req}
+        basis = None
+        if not args.synthetic and any(n.get("corrections") for n in req.get("notes",[])):
+            from english_pipeline.writing_workflow import correction_context, checked_correction_basis
+            basis = correction_context(repo,repo/"intake",ws.current(root,key),args.revision,req["notes"])
+        elif not args.synthetic and any(d.get("id") in {"first","rewrite"} for d in req.get("review_drafts") or []):
+            from english_pipeline.writing_workflow import active_context
+            current=ws.current(root,key)
+            if current["revision"]!=args.revision:
+                raise ValidationError("revision_conflict")
+            coaching["lesson_context"]=active_context(repo,repo/"intake",phase="after_attempt",
+                source=source_id(ws.spec_for(repo,current)),unit=current["lesson_id"],sentence_practice=False)
+        state=ws.update(repo,root,key,args.revision,req["stage"],req.get("notes",[]),page_permission=req.get("page_permission"),
+                        practice=req.get("practice"),reading_variant=req.get("reading_variant"),training_chart=req.get("training_chart"),
+                        **optional)
+        if basis is not None:
+            coaching["correction_basis"] = checked_correction_basis(basis,state)
         result={**coaching,"saved":metadata(state),"display":deliver(root,key,state,not getattr(args,"update_only",False))}
-        if evidence is not None:
-            result["correction_evidence"] = evidence
+        if state.get("correction_evidence") and any(note.get("corrections") for note in req.get("notes", [])):
+            result["correction_evidence"] = state["correction_evidence"]
         result["figures"] = [{"sentence":n,"figure":note["figure"]} for n,note in enumerate(state.get("notes",[]),1)
                              if note.get("figure")]
         if state.get("reading_target"):
@@ -507,7 +626,7 @@ def run(args):
                 result["reading_variant_status"] = "小作文仿写从 themes day 取现行预测的 part_a 与贴题主题词，按收件人和题干任务写。用 reading_variant 绑定 prediction_id、theme_items 和备课句。"
         return result
     elif args.action in {"events","ack"}:
-        return {**coaching,**ws.actions(root,key,ack=getattr(args,"action_id",None))}
+        return {**coaching,**ws.actions(root,key,ack=getattr(args,"action_id",None),coach_read=args.action=="events")}
     elif args.action=="readback":
         return readback(repo,root,key,args.writer_receipt)
     elif args.action=="capture":
@@ -517,26 +636,8 @@ def run(args):
         return {**coaching,**call_owner("exit",{"entity_key":key})}
     else:
         raise ValidationError("unknown writing action")
-    layout_req = {}
-    if args.chat_id:layout_req["chat_id"]=args.chat_id
-    if args.chat_title:layout_req["chat_title"]=args.chat_title
-    try:
-        if args.video_id:
-            if state["status"] != "active" or not ws.spec_for(repo,state)["video"]:
-                raise ValidationError("video is not bound to this course unit")
-            layout_req["video_id"]=args.video_id
-        rec=ensure(REPO,RUNTIME)
-        ready=manifest(display_home())
-        register(rec,display_home(),ready)
-        layout=enter_layout(key, **layout_req)
-        return {**coaching,"saved":metadata(state),"layout":layout,"display":deliver(root,key,state,True)}
-    except (OSError,KeyError,TypeError,ValueError,PipelineError,subprocess.SubprocessError) as exc:
-        pending = {"status":"pending","reason":str(exc),"resume":"resume this same unit"}
-        try:
-            pending["chat_url"] = chat_link(RUNTIME,key,manifest(display_home()))
-        except (OSError,KeyError,TypeError,ValueError,PipelineError,subprocess.SubprocessError):
-            pass
-        return {**coaching,"saved":metadata(state),"display":pending}
+    return _present_lesson(repo,root,key,args,state,coaching)
+
 
 def main():
     if sys.argv[1:2]==["charts"]:
@@ -578,6 +679,10 @@ def main():
     u=sub.add_parser("update");u.add_argument("--revision",type=int,required=True)
     u.add_argument("--update-only",action="store_true",help="Update without selecting the writing page")
     for n in ("exit","status","events","template"):sub.add_parser(n)
+    sub.add_parser("submit",help="Bind complete first drafts to the opened daily papers",
+        description="stdin essay_submissions entries need part, message_id, original_sha256, complete=true, "
+                    "hint_dependence=none. Include quote + offset for separate drafts in one message, or "
+                    "attachment_sha256 and verification=checked_original for reviewed handwriting.")
     sub.add_parser("ack").add_argument("action_id")
     sub.add_parser("readback").add_argument("--writer-receipt",type=Path,required=True)
     c=sub.add_parser("capture");c.add_argument("--start-line",type=int,required=True);c.add_argument("--end-line",type=int,required=True)

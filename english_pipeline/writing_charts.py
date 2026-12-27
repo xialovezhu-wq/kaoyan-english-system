@@ -374,15 +374,63 @@ def practice_picture(repo, root, request):
             "source_sha256":record["sha256"], "figure":picture_asset(root, raw, "image/png", caption)}
 
 
-def prepare(repo,root,key,request,current):
+def _lesson_binding(repo, target):
+    from . import writing_forecast
+    from .writing_themes import FORECASTS
+    if target is None:
+        return {}
+    items = target.get("theme_items") or []
+    prediction = target.get("prediction_id")
+    require(items and label(prediction), "仿题须绑定本轮已核讲义词条和预测方向")
+    fields = ("id", "span", "source_sha256", "printed_form")
+    require(all(all(isinstance(i.get(k), str) and i[k].strip() for k in fields) for i in items),
+            "讲义词条缺少原版绑定")
+    forecast = writing_forecast.load(repo)
+    direction = (forecast or {}).get("directions", {}).get(prediction)
+    if not direction:
+        direction = next((r for r in load_json(repo / FORECASTS)["predictions"] if r["id"] == prediction), None)
+    require(direction and label(direction.get("title")), "预测方向无法回查")
+    return dict(theme_item_ids=[i["id"] for i in items], prediction_id=prediction,
+                prediction_title=direction["title"], lesson_sha256=_term_hash(items, prediction))
+
+
+def _term_hash(items, prediction):
+    # Bound forms stay on the tutor side. Only stable item IDs reach the chart card.
+    fields = ("id","span","source_sha256","printed_form","pdf_page")
+    return object_sha256([prediction, [[i.get(k) for k in fields] for i in items]])
+
+
+def _binding_hash(chart):
+    return object_sha256([chart[k] for k in ("id", "prototype", "figure", "lesson_sha256", "prediction_id",
+                                            "prediction_title", "theme_item_ids")])
+
+
+def _with_lesson(chart, binding):
+    if binding:
+        chart.update(binding)
+        chart["binding_sha256"] = _binding_hash(chart)
+    return chart
+
+
+def prepare(repo,root,key,request,current, *, reading_target=None):
     require(isinstance(request,dict) and request.get("purpose") in PURPOSES,"请选择词句、分段或整篇练习")
     if "reuse" in request:
         require(set(request)=={"reuse","purpose"} and current and current["id"]==request["reuse"],"续写须绑定当前原图")
+        if "binding_sha256" in current:
+            require(_binding_hash(current) == current["binding_sha256"], "原题图或讲义绑定已变化")
+            path = root / "figures" / (current["figure"] + ".html")
+            require(path.is_file() and file_sha256(path) == current["figure"], "续写原图版本有误")
+            if reading_target is not None:
+                signature = _term_hash(reading_target.get("theme_items", []), reading_target.get("prediction_id"))
+                require(signature == current["lesson_sha256"], "沿用原题时须保留原讲义词项与预测方向")
         return {**current,"purpose":request["purpose"]}
     if set(request) == {"source_id", "purpose"} and isinstance(request["source_id"], str):
-        return source_figure(repo, root, request["source_id"], request["purpose"])
+        target = reading_target or {}
+        binding = _lesson_binding(repo, target) if target.get("theme_items") and target.get("prediction_id") else {}
+        return _with_lesson(source_figure(repo, root, request["source_id"], request["purpose"]), binding)
+    binding = _lesson_binding(repo, reading_target)
     if "image_png" in request:
-        return practice_picture(repo, root, request)
+        return _with_lesson(practice_picture(repo, root, request), binding)
     require(set(request)=={"prototype","theme","purpose","panels"} and label(request["theme"]), "新图需给出真题图式、新主题和面板数据")
     desc,kinds=original(repo,request["prototype"]); panels=request["panels"]
     require(isinstance(panels,list) and len(kinds)==len(panels),"面板数须符合来源图式")
@@ -405,11 +453,17 @@ def prepare(repo,root,key,request,current):
     parts.append("<small>自拟练习数据 · 图式参照"+escape(desc)+"</small>")
     parts.append('<script>new ResizeObserver(()=>parent.postMessage({type:"english-figure-height",height:Math.ceil(document.body.getBoundingClientRect().height)+20},"*")).observe(document.body)</script></body></html>')
     asset=store_asset(root/"figures","".join(parts).encode())
-    return {**request,"id":object_sha256([request["prototype"],request["theme"],panels]),
-            "values_id":values_id,"figure":asset,"prototype_label":desc}
+    return _with_lesson({**request,"id":object_sha256([request["prototype"],request["theme"],panels]),
+                         "values_id":values_id,"figure":asset,"prototype_label":desc}, binding)
 
 def chart_card(chart):
-    return {"id":"training-chart","title":PURPOSES[chart["purpose"]],"body":chart.get("source_label") or "自拟练习图 · "+chart["theme"],
+    body = chart.get("source_label") or "自拟练习图 · "+chart["theme"]
+    if chart.get("binding_sha256"):
+        require(_binding_hash(chart) == chart["binding_sha256"], "课页图题与原绑定不符")
+    if chart.get("binding_sha256") and not chart.get("source_id"):
+        body += ("\n讲义目标 " + "、".join(chart["theme_item_ids"]) + " · 预测方向 " + chart["prediction_id"]
+                 + " " + chart["prediction_title"] + " · 真题原型 " + chart["prototype"])
+    return {"id":"training-chart","title":PURPOSES[chart["purpose"]],"body":body,
             "figure":chart["figure"]}
 
 

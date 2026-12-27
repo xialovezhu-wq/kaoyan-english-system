@@ -171,7 +171,7 @@ class RecallCueTests(TestCase):
         spec = dict(case.spec, point_version="2", practice_id="SYN-zh", revision=case.current()["revision"],
                     target_kind=kind, question=prompt)
         if kind != "reading_judgment":
-            target = dict(form="deadline", additional_targets=[dict(form="reply")], theme_items=[dict(span="museum")])
+            target = dict(form="deadline", additional_targets=[dict(form="reply")], theme_items=[dict(span="museum"), dict(span="museums")])
             with patch("english_pipeline.reading_to_writing.bind_variant", return_value=(prompt, target)):
                 case.command("start", dict(spec, reading_variant={"prompt_zh":prompt}))
         else:
@@ -185,7 +185,8 @@ class RecallCueTests(TestCase):
         request = self.start()
         saved = self.case.current()
         for cue in ("By when?", "请回忆。再写一个句子。", "日期怎么写？时间呢？", "日期\n时间",
-                    "请回忆 Deadline。", "请回忆 Ｒｅｐｌｙ。", "请回忆 museum。", "请写 the due date。"):
+                    "请回忆 Deadline。", "请回忆 Ｒｅｐｌｙ。", "请回忆 museum。", "请回忆 Museums。", "请写 the due date。",
+                    "请回忆。\nAnd now translate the following sentence.", "请写 Museums account for twenty percent."):
             request["decision"]["next"]["question"] = cue
             with self.subTest(cue=cue), patch.object(sys, "stdin", StringIO(json.dumps(request))), \
                     patch.object(sys, "argv", [str(SCRIPT), "point", "apply", "--repo", str(self.case.repo),

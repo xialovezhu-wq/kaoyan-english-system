@@ -27,7 +27,8 @@ def edition_path(repo, edition):
     return repo / COURSE / "editions" / (edition + ".json")
 
 def inside(root, relative):
-    path = (root / relative).resolve(strict=True)
+    require(isinstance(relative, (str, Path)) and bool(str(relative).strip()), "missing material locator")
+    path = (root / relative).resolve()
     require(path.is_relative_to(root) and path.is_file(), "missing or escaped material file")
     return path
 
@@ -154,24 +155,41 @@ def import_bundle(repo, bundle, verify_only=False):
             "issues": [i for i in issues if i["source_id"] == sid],
         }
     require(len(checked) == manifest["source_count"] and len(pages) == manifest["total_pdf_pages"], "manifest count mismatch")
+    for issue in issues:
+        row = checked.get(issue["source_id"])
+        require(row and issue.get("source_sha256", row["sha256"]) == row["sha256"]
+                and all(type(n) is int and str(n) in row["page_index"]
+                        for n in [*issue["affected_pages"], *issue["evidence_pages"]]),
+                "erratum refers to a different edition or physical page")
+    prompts = _prompt_index(bundle, manifest, pages, checked)
     catalog = dict(schema="english_writing_reference_edition_v1", edition=edition, bundle=str(bundle),
                    source_manifest_sha256=file_sha256(bundle / "source_manifest.json"), sources=checked,
                    missing_materials=manifest["missing_materials"], learner_evidence=False)
+    if prompts:
+        catalog.update(prompts=prompts, prompts_index_sha256=file_sha256(bundle / "indexes/prompts.jsonl"))
+    registered_prompts = bool(prompts)
     with exclusive_lock(target.with_suffix(".lock")):
         if target.exists():
             prior=load_json(target)
+            registered_prompts = bool(prior.get("prompts"))
             for sid,row in checked.items():
                 if sid in prior["sources"]:
                     row["aliases"]=prior["sources"][sid]["aliases"]
-            require(prior == catalog, "edition already registered with different identity or location")
+            # Existing v1 registrations predate prompt fingerprints. Check the supplied edition without
+            # claiming a historical comparison or changing the registered catalog during verification.
+            comparison = catalog if "prompts" in prior else {
+                k:v for k,v in catalog.items() if k not in {"prompts", "prompts_index_sha256"}}
+            require(prior == comparison, "edition already registered with different identity or location")
             status = "verified_existing"
         else:
             require(not verify_only, "edition has not been registered")
             atomic_write_json(target, catalog)
             status = "registered"
-    return dict(status=status, edition=edition, sources=len(checked), pages=len(pages),
+    return dict(status=status, edition=edition, sources=len(checked), pages=len(pages), prompts=len(prompts),
+                prompt_index_registered=registered_prompts,
                 matched_content={k:r["aliases"] for k,r in checked.items() if r["aliases"]},
                 formal_write_count=0)
+
 
 def locate(repo, edition, source, page):
     catalog = load_json(edition_path(repo, edition))
