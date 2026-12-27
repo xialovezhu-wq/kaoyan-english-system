@@ -359,9 +359,8 @@ def handbook(bank):
     return "\n".join(lines)
 
 
-def refresh_locked(repo, state, projection):
-    """Use the writer's habit lock for both the materialized bank and its readable view."""
-    from .writing_coach import managed
+def _bank(repo, state, projection, *, persist):
+    """Build the same source-bound bank for the writer and the read-only daily view."""
     path = state / BANK
     reviewed = vocabulary.load_review(repo)
     with closing(connect(repo / LEXICON_DB)) as source:
@@ -381,7 +380,8 @@ def refresh_locked(repo, state, projection):
                 revision = bank.pop("revision")
                 if bank["version"] == VERSION and bank["sources"] == sources and revision == object_sha256(bank):
                     bank["revision"] = revision
-                    if not (repo / READER).is_file():
+                    if persist and not (repo / READER).is_file():
+                        from .writing_coach import managed
                         managed(repo / READER, handbook(bank))
                     return bank
             except (KeyError, TypeError, ValueError, AttributeError):
@@ -395,8 +395,33 @@ def refresh_locked(repo, state, projection):
     bank.update(version=VERSION, sources=sources, scope=READING_SCOPE,
                 minimum_hits=MIN_HITS, minimum_texts=MIN_TEXTS)
     bank["revision"] = object_sha256(bank)
-    managed(repo / READER, handbook(bank))
-    atomic_write_json(path, bank)
+    if persist:
+        from .writing_coach import managed
+        managed(repo / READER, handbook(bank))
+        atomic_write_json(path, bank)
+    return bank
+
+
+def refresh_locked(repo, state, projection):
+    """The caller holds the writer's habit lock while publishing both views."""
+    return _bank(repo, state, projection, persist=True)
+
+
+def preview(repo, state):
+    """Read a consistent day projection without creating a lock, bank or handbook."""
+    from .writing_habits import CURRENT, source_stamp
+
+    sources = [repo / name for name in (BOOK, FORECASTS, GUIDE, ARGUMENTS, FIRST_PASS, LEXICON_DB, vocabulary.VOCAB)]
+    sources.extend(state / name for name in (CURRENT, EVIDENCE, BANK))
+    before = [source_stamp(p) for p in sources]
+    projection = current_projection(state)
+    if projection is None:
+        if (state / EVIDENCE).exists() or (repo / SUMMARY).exists():
+            raise ValidationError("个人作文习惯摘要待同步，请沿原入库回执验回")
+        projection = {"items": [], "items_sha256": object_sha256([])}
+    bank = _bank(repo, state, projection, persist=False)
+    if [source_stamp(p) for p in sources] != before:
+        raise ValidationError("本次读取期间模板材料有更新，请重读")
     return bank
 
 
@@ -410,12 +435,12 @@ def prepare(repo, state):
         return refresh_locked(repo, state, projection)
 
 
-def overview(repo, state, bank):
+def overview(repo, state, bank, *, include_forecast=True):
     summary = {"revision": bank["revision"], "path": str(state / BANK), "reader": str(repo / READER),
                "habits": len(bank["habits"]), "theme_groups": len(bank["groups"]), "theme_items": len(bank["themes"]),
                "angles": len(bank["predictions"]), "blocks": sum(len(a["blocks"]) for a in bank["predictions"].values()),
                "coach_entry": "themes day 或 themes bank --query 原词或场景"}
-    catalog = writing_forecast.load(repo)
+    catalog = writing_forecast.load(repo) if include_forecast else None
     if catalog:
         summary.update(legacy_angles=summary["angles"], angles=len(catalog["directions"]),
                        forecast_edition=catalog["edition"], forecast_counts=catalog["counts"])
@@ -425,7 +450,8 @@ def overview(repo, state, bank):
             "star_counts": {str(n): sum(r["stars"] == n for a in aspects for r in a["items"]) for n in (3, 2, 1)}}
     if bank.get("vocabulary"):
         summary["vocabulary"] = bank["vocabulary"]
-        summary["argument_catalog"]["total"] = sum(len(a["items"]) for a in aspects)
+        if "argument_catalog" in summary:
+            summary["argument_catalog"]["total"] = sum(len(a["items"]) for a in aspects)
     return summary
 
 
