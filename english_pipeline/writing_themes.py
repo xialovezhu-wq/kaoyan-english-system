@@ -2,6 +2,7 @@
 from collections import defaultdict
 from contextlib import closing
 from datetime import date, datetime, timedelta
+from pathlib import Path
 import argparse
 import json
 import re
@@ -9,8 +10,8 @@ import sqlite3
 
 from .errors import PipelineError, ValidationError
 from .answer_safety import contains_answer_signal
-from .util import LOCAL_ZONE, load_json
-from .writing_materials import COURSE
+from .util import LOCAL_ZONE, bytes_sha256, file_sha256, load_json
+from .writing_materials import COURSE, EDITION, edition_path, inside, lines, verified_page
 from . import writing_theme_vocab as vocabulary
 from . import writing_forecast
 
@@ -35,19 +36,88 @@ def tokens(text):
     return [key(m.group()) for m in WORD.finditer(text)]
 
 
-def reference_targets(repo, db, reference, requested):
-    """Bind the current writing form or the historical printed form to its actual English span."""
+def _literal_matches(text, phrase):
+    """Allow sentence capitalization while retaining US/us and WHO/who distinctions."""
+    expected = tokens(phrase)
+    pattern = r"(?<![\w'’-])" + re.escape(phrase) + r"(?![\w'’-])"
+    for match in re.finditer(pattern, text, re.I):
+        if expected and tokens(match.group()) == expected:
+            yield match
+
+
+def _native_page(repo, digest, page):
+    """A catalog entry alone never grants a common-word exemption."""
+    if type(page) is not int or page < 1 or not isinstance(digest, str) or not digest:
+        raise ValidationError("主题词缺少可定位的原页或版次")
+    path = edition_path(repo, EDITION)
+    if not path.is_file():
+        return None
+    catalog = load_json(path)
+    if catalog.get("schema") != "english_writing_reference_edition_v1":
+        return None
+    sources = [k for k, row in catalog["sources"].items() if row["sha256"] == digest]
+    if not sources:
+        return None
+    if len(sources) != 1:
+        raise ValidationError("主题词的讲义来源不唯一")
+    source, = sources
+    try:
+        bundle = Path(catalog["bundle"]).resolve(strict=True)
+        index = inside(bundle, "indexes/pages.jsonl")
+        before = file_sha256(index)
+        checked = verified_page(repo, EDITION, source, page)
+        pages = [row for row in lines(index) if row.get("source_id") == source and row.get("pdf_page") == page]
+        if (len(pages) != 1 or checked["sha256"] != digest or pages[0].get("source_sha256") != digest
+                or load_json(path) != catalog or file_sha256(index) != before):
+            raise ValidationError("讲义原页与已核版本不符")
+        row, = pages
+        if not row.get("native_text_path") or not row.get("native_text_sha256"):
+            return None
+        raw = inside(bundle, row["native_text_path"]).read_bytes()
+        if bytes_sha256(raw) != row["native_text_sha256"]:
+            raise ValidationError("讲义原页文字已变")
+        return " ".join(raw.decode("utf-8").split())
+    except FileNotFoundError:
+        return None
+
+
+def validate_prediction_targets(repo, current, checked):
+    """Check one current prompt. Evidence is transient and is not a learner result."""
+    from .exam_lexicon import LEXICON_DB, connect, key
+    from .writing_common import reading_counts, source_version
+    terms = [row for row in checked if "layer" in row]
+    core = [row for row in terms if row["layer"] == "core"]
+    if (not 2 <= len(core) <= 3 or any(row["id"] not in current["term_ids"] for row in terms)
+            or len({row["id"] for row in core}) != len(core)
+            or len({key(row["span"]) for row in core}) != len(core)
+            or any(not isinstance(row.get(k), str) or not row[k].strip() for row in core for k in ("en","zh"))):
+        raise ValidationError("新仿题须核本方向两至三个不同的核心词及其双语原写")
+    with closing(connect(repo / LEXICON_DB)) as source:
+        version = source_version(source)
+        counts = reading_counts(source, [key(row["span"]) for row in terms], exact=True)
+    return [{**row, "reading_exact":counts[key(row["span"])], "corpus_version":version} for row in terms]
+
+
+def reference_targets(repo, db, reference, requested, *, checks=None):
+    """Bind actual spans, returning the original saved fields and only verified exemptions."""
+    from .exam_lexicon import key
     if not isinstance(requested, list) or not isinstance(reference, str):
         raise ValidationError("讲义练句需提供词条清单及备课英文")
     book = vocabulary.apply_book(load_json(repo / BOOK), vocabulary.load_review(repo))
     catalog = items_by_id(book)
     forecast = writing_forecast.load(repo)
+    ambiguous = set()
     if forecast:
-        catalog.update(writing_forecast.vocabulary(forecast))
-    bound, spans, seen = [], [], set()
+        current = writing_forecast.vocabulary(forecast)
+        ambiguous = set(current).intersection(catalog)
+        catalog.update(current)
+    bound, spans, seen, pages = [], [], set(), {}
     for entry in requested:
-        if not isinstance(entry, dict) or set(entry) != {"id", "span"}:
+        if (not isinstance(entry, dict) or set(entry) != {"id", "span"}
+                or not isinstance(entry["id"], str)):
             raise ValidationError("讲义目标须含词条 ID 和本句实际英文片段")
+        if entry["id"] in ambiguous:
+            raise ValidationError("讲义与预测词条标识冲突")
         target = catalog.get(entry["id"])
         span = entry["span"]
         if not target or entry["id"] in seen or not isinstance(span, str) or not span.strip():
@@ -55,20 +125,37 @@ def reference_targets(repo, db, reference, requested):
         seen.add(entry["id"])
         printed = target.get("printed_form", target["en"])
         b = tokens(span)
+        if not b or (target.get("kind") != "S" and (len(span) > 200 or " ".join(b) != key(span))):
+            raise ValidationError("预测词频需绑定连续的英文词块")
         matched = next((form for form in (target["en"], printed, *target.get("production_forms", []))
                         if len(tokens(form)) == len(b)
                         and all(same_form(db, x, y) for x, y in zip(tokens(form), b))), None)
         if matched is None:
             raise ValidationError("所引英文与讲义词条不符：" + entry["id"])
-        matches = list(re.finditer(r"(?<![\w'’-])" + re.escape(span) + r"(?![\w'’-])", reference, re.I))
+        matches = list(_literal_matches(reference, span))
         if not matches:
             raise ValidationError("备课英文里缺少所引词条：" + entry["id"])
-        spans.extend(m.span() for m in matches)
+        digest = target.get("source_sha256") or book["sha256"]
+        locator = digest, target["page"]
+        if locator not in pages:
+            pages[locator] = _native_page(repo, *locator)
+        page = pages[locator]
+        printed_form = " ".join(printed.split())
+        verified = bool(page and any(_literal_matches(page, printed_form))
+                        and len(tokens(printed)) == len(b)
+                        and all(same_form(db, x, y) for x, y in zip(tokens(printed), b)))
+        if verified:
+            spans.extend(m.span() for m in matches)
         binding = {"id": entry["id"], "span": span, "printed_form": printed,
-                   "pdf_page": target["page"], "source_sha256": target.get("source_sha256", book["sha256"])}
+                   "pdf_page": target["page"], "source_sha256": digest}
         if "reading_review" in target:
             binding.update(current_form=target["en"], matched_form=matched, reading_review=target["reading_review"])
         bound.append(binding)
+        if checks is not None:
+            row = {**binding, "source_check":"verified_page" if verified else "catalog_only"}
+            if target.get("kind") == "forecast_word":
+                row.update(en=target["en"], zh=target.get("zh"), layer=target.get("layer"))
+            checks.append(row)
     return bound, spans
 
 
@@ -371,6 +458,7 @@ def coach_day(repo, state, day, *, detailed=False, group_id=None):
             a["themes"] = [t for t in a["themes"] if form_keys[t["id"]].isdisjoint(used_forms)]
             if "theme_words" in a:
                 a["theme_words"] = a["themes"]
+            a["question_vocabulary"] = templates.question_vocabulary(a, handout=targets.values())
         overview = templates.overview(repo, state, bank, include_forecast=bool(latest))
         out["template_bank"] = {**{k:v for k,v in overview.items() if k not in ("path", "reader")},
                                 "selections": selections, "storage":"preview"}
@@ -390,6 +478,8 @@ def coach_day(repo, state, day, *, detailed=False, group_id=None):
             out["prediction_materials"] = writing_forecast.selections(repo, forecast, angles, observed)
         for item in out["prediction_materials"]:
             item["theme_words"] = [t for t in item["theme_words"] if form_keys[t["id"]].isdisjoint(used_forms)]
+            if "template_bank" not in out:
+                item["question_vocabulary"] = templates.question_vocabulary(item, handout=targets.values())
             item["practice"] = observed.get(item["id"])
             item.update(_materials(item, materials))
         _prior_materials(out, rotation, introduced, legacy, materials, observed, status)
