@@ -109,7 +109,7 @@ def resolve_article_source(repo_root: Path, source_article: str, *, corpus_loade
     handoff = _metadata(text, "pipeline_handoff")
     if handoff:
         # Keep the exact prior normalization and hash contract, including fixtures.
-        from .cli import _validate_capture_source_object
+        from .source_identity import _validate_capture_source_object
         source_id = _metadata(text, "source_id")
         source_hash = str(_metadata(text, "source_hash") or "").removeprefix("sha256:")
         wrapper = {"article": {"source_id": source_id, "source_hash": source_hash,
@@ -124,7 +124,7 @@ def resolve_article_source(repo_root: Path, source_article: str, *, corpus_loade
                     watch_source(handoff_file)
         _validate_capture_source_object(repo, wrapper, allow_library_fallback=False)
         handoff_path = _inside(repo, handoff)
-        from .cli import _resolve_canonical_payload
+        from .source_identity import _resolve_canonical_payload
         document = load_json(handoff_path)
         canonical = _resolve_canonical_payload(repo, handoff_path, document["canonical_payload"]["path"])
         return {"schema_version": "english_source_binding_v1", "source_id": source_id,
