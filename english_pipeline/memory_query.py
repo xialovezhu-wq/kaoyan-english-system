@@ -6,6 +6,7 @@ import re
 import sqlite3
 import unicodedata
 from collections import Counter
+from contextlib import closing
 from datetime import datetime, time, timezone
 from pathlib import Path
 from typing import Any
@@ -262,6 +263,42 @@ def _public_ref(audit: dict[str, Any], repo: Path, *, check_access: bool = True)
     if audit.get("article_check"):
         result.update(verification=audit["article_check"], observed_file_sha256=audit["observed_sha256"])
     return result
+
+
+def _refresh_diagram_access(repo: Path, state: Path, memory: dict[str, Any]) -> dict[str, Any]:
+    """Refresh file availability from the selected audits, without reopening any original."""
+    if not memory or not any(point.get("sources") for point in memory.get("matched", [])):
+        return memory
+    db, manifest = open_memory_projection(state)
+    with closing(db):
+        if any(memory.get(field) != manifest[field] for field in ("generation", "summary_index_sha256")):
+            raise ValidationError("personal memory changed during diagram reuse")
+        points = []
+        for point in memory["matched"]:
+            if not point.get("sources"):
+                points.append(point)
+                continue
+            episode = point["latest_observation"]["episode_id"]
+            # Use the audited location, which can differ from the public reference
+            # for an archived package or a link. No episode body is needed.
+            access = {}
+            for encoded in _episode_audits(db, point["key"], episode):
+                ref = _public_ref(json.loads(encoded), repo, check_access=False)
+                ref.pop("source_key")
+                current = ref.pop("current_access")
+                access[object_sha256(ref)] = current
+            sources = []
+            for source in point["sources"]:
+                common = {k: v for k, v in source.items() if k not in ("current_access", "references")}
+                for locator in source.get("references", [{}]):
+                    ref = {**common, **locator}
+                    current = access.get(object_sha256(ref))
+                    if current is None:
+                        raise ValidationError("diagram source reference no longer matches its audit")
+                    sources.append({**ref, "current_access": current})
+            points.append({**point, "sources": sources})
+    # Restore the same compact document grouping as a fresh native query.
+    return _public_payload({**memory, "matched": points})
 
 
 def _load_claims(state: Path) -> dict[str, Any]:

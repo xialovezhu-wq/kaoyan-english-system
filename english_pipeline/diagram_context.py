@@ -5,7 +5,7 @@ import re
 
 from .errors import ValidationError
 from .exam_lexicon import LEXICON_DB, contains_form, vocabulary_key, vocabulary_references
-from .memory_query import _fit, _state_identity, query_memory_context
+from .memory_query import _fit, _refresh_diagram_access, _state_identity, query_memory_context
 from .personal_summary import normalize_key
 from .reading_preparation import DEFAULT_OUTPUT, query as read_unit
 from .util import atomic_write_bytes, canonical_bytes, load_json, object_sha256, text_sha256
@@ -84,7 +84,7 @@ def _source_scope(repo, source_id, unit_id, *, source_hash=None, record_sha256=N
     return scope, unit["text"], unit.get("paragraph_id")
 
 
-def _reuse_points(previous, keys, query, budget):
+def _reuse_points(previous, keys, query, budget, *, refresh=None):
     """Reuse only complete exact-key results from the same verified teaching generation."""
     keys = list(dict.fromkeys(normalize_key(key) for key in keys))
     if (not 1 <= len(keys) <= 8 or not 512 <= budget <= 16384
@@ -106,6 +106,9 @@ def _reuse_points(previous, keys, query, budget):
         return query(keys)
     if any(result.get(k) != previous.get(k) for k in ("generation", "summary_index_sha256")):
         raise ValidationError("personal memory changed during diagram reuse")
+    if refresh is not None:
+        refreshed = refresh({**previous, "matched": list(saved.values())})
+        saved = {point["key"]: point for point in refreshed["matched"]}
     if missing:
         saved.update({point["key"]: point for point in result["matched"]})
     points = [saved[key] for key in keys]
@@ -175,7 +178,8 @@ def prepare_diagram_context(repo, state, path, *, source_id=None, unit_id=None, 
                 max_bytes=max_bytes, diagram=True, article_container_id=container, include_evidence=include_evidence)
         if (previous and previous["memory_state"] == memory_state
                 and previous.get("projection_state") == _projection_identity(state, previous["memory"])):
-            history = _reuse_points(previous["memory"], ordered, read_points, max_bytes)
+            history = _reuse_points(previous["memory"], ordered, read_points, max_bytes,
+                                    refresh=lambda cached: _refresh_diagram_access(repo, state, cached))
         else:
             history = read_points(ordered)
     cached = {}
@@ -244,6 +248,10 @@ def load_diagram_context(repo, state, path, *, lexicon_db=None, article_receipt=
             raise ValidationError("reading source changed since this diagram context was prepared")
     if text_sha256(payload["sentence"]) != scope["text_sha256"]:
         raise ValidationError("diagram context sentence differs from its source identity")
+    if payload["memory"] is not None:
+        payload["memory"] = _refresh_diagram_access(repo, state, payload["memory"])
+        if payload["memory_state"] != _memory_identity(state):
+            raise ValidationError("personal memory changed since this diagram context was prepared")
     if "article_receipt" in payload:
         _check_article_owner(repo, scope, payload["article_receipt"], article_root)
     return payload

@@ -175,16 +175,25 @@ class SyntheticReader(unittest.TestCase):
             self.assertEqual(diagram_context.load_diagram_context(self.repo, state, legacy)["sentence"], checked["text"])
         self.assertEqual([p.read_bytes() for p in (bound, legacy)], before)
 
-    def test_lost_projection_never_serves_the_previous_exact_key_from_cache(self):
+    def build_context_memory(self, *, grouped=False, linked=False):
         fixture = MemoryFixture()
         self.addCleanup(fixture.doCleanups)
         fixture.setUp()
-        (self.repo / "articles/record.md").write_bytes(fixture.source.read_bytes())
+        source = self.repo / "articles/record.md"
+        if linked:
+            source.symlink_to(self.repo / "articles/audited-record.md")
+        source.write_bytes(fixture.source.read_bytes())
         fixture.repo, fixture.state = self.repo, self.repo / "intake"
-        fixture.record["episodes"][0].update(source_id=demo.KEY, first_attempt="OLD_OBSERVATION")
+        episode = fixture.record["episodes"][0]
+        episode.update(source_id=demo.KEY, first_attempt="OLD_OBSERVATION")
+        if grouped:
+            episode["evidence"] = [dict(episode["evidence"][0], locator=f"lines/{n}-{n}") for n in (1, 2)]
         fixture.publish()
         projection = build_memory_projection(self.repo, fixture.state)
-        keys = [fixture.record["key"]]
+        return fixture, projection, [fixture.record["key"]]
+
+    def test_lost_projection_never_serves_the_previous_exact_key_from_cache(self):
+        fixture, projection, keys = self.build_context_memory()
         first = self.prepare(keys)
         self.assertIn("OLD_OBSERVATION", str(first))
         database = Path(projection["database_path"])
@@ -272,3 +281,89 @@ class SyntheticReader(unittest.TestCase):
                 else:
                     diagram_context.load_diagram_context(self.repo, state, path, article_receipt=receipt)
             self.assertEqual(path.read_bytes(), before)
+
+    def test_reuse_refreshes_moved_and_restored_evidence_without_reopening_originals(self):
+        fixture, _, keys = self.build_context_memory(grouped=True)
+        source = self.repo / "articles/record.md"
+        moved = source.with_suffix(".moved")
+        first = self.prepare(keys)
+        context = Path(first["context_path"])
+        original = source.read_bytes()
+        path_open = Path.open
+
+        def no_evidence_read(path, *args, **kwargs):
+            if path in (source, moved):
+                self.fail("source availability must not reopen the original")
+            return path_open(path, *args, **kwargs)
+
+        for old, new, expected in ((source, moved, "source_unavailable_now"),
+                                   (moved, source, "available_not_reopened")):
+            old.rename(new)
+            before = context.read_bytes()
+            with self.subTest(expected=expected), patch.object(Path, "open", new=no_evidence_read):
+                loaded = diagram_context.load_diagram_context(self.repo, fixture.state, context)
+                self.assertEqual(context.read_bytes(), before)
+                with patch.object(diagram_context, "query_memory_context", side_effect=AssertionError("duplicate lookup")):
+                    reused = self.prepare(keys, reuse=True)
+                fresh = self.prepare(keys)
+                self.assertEqual(reused, fresh)
+                self.assertEqual(loaded["memory"], fresh["memory"])
+                self.assertFalse(fresh["memory"]["coverage"]["original_sources_reopened"])
+                point, = reused["memory"]["matched"]
+                self.assertEqual(point["source_format"], "shared_documents_exact_references")
+                ref, = point["sources"]
+                self.assertEqual((ref["current_access"], ref["verification"]), (expected, "verified_at_build"))
+                self.assertCountEqual([r["locator"] for r in ref["references"]], ["lines/1-1", "lines/2-2"])
+        self.assertEqual(original, source.read_bytes())
+
+    def test_reuse_keeps_the_build_time_audit_until_revision_or_withdrawal_is_published(self):
+        fixture, _, keys = self.build_context_memory()
+        source = self.repo / "articles/record.md"
+        original = source.read_bytes()
+        first = self.prepare(keys)
+        context = Path(first["context_path"])
+        source.write_text("Revised synthetic answer.\nNew follow-up.\n")
+        # Availability alone is not a new claim that the contents were verified.
+        self.assertEqual(self.prepare(keys, reuse=True), self.prepare(keys))
+        self.assertEqual(first["memory"], self.prepare(keys)["memory"])
+        build_memory_projection(self.repo, fixture.state)
+        with self.assertRaisesRegex(ValidationError, "memory changed"):
+            diagram_context.load_diagram_context(self.repo, fixture.state, context)
+        changed = self.prepare(keys, reuse=True)
+        self.assertEqual(changed, self.prepare(keys))
+        self.assertEqual(changed["memory"]["matched"], [])
+        self.assertNotIn("OLD_OBSERVATION", str(changed))
+        source.write_bytes(original)
+        build_memory_projection(self.repo, fixture.state)
+        self.assertIn("OLD_OBSERVATION", str(self.prepare(keys, reuse=True)))
+        atomic_write_json(fixture.state / "memory/lifecycle.json", {"invalidated_episode_ids": ["E-OLD"]})
+        with self.assertRaisesRegex(ValidationError, "memory changed"):
+            diagram_context.load_diagram_context(self.repo, fixture.state, context)
+        withdrawn = self.prepare(keys, reuse=True)
+        self.assertEqual(withdrawn, self.prepare(keys))
+        self.assertNotIn("OLD_OBSERVATION", str(withdrawn))
+        self.assertEqual(source.read_bytes(), original)
+
+    def test_reuse_checks_the_audited_target_even_if_the_public_path_still_exists(self):
+        fixture, _, keys = self.build_context_memory(linked=True)
+        source = self.repo / "articles/record.md"
+        target = source.resolve()
+        self.prepare(keys)
+        standalone = self.root / "standalone.context.json"
+        diagram_context.prepare_diagram_context(self.repo, fixture.state, standalone, keys=keys,
+                                                source_id=demo.KEY, unit_id="S01")
+        old_context = standalone.read_bytes()
+        target.rename(self.repo / "relocated.md")
+        source.unlink()
+        source.write_text("Unrelated replacement.\nA second line.\n")
+        self.assertTrue(source.is_file())
+        self.assertFalse(target.is_file())
+        reused = self.prepare(keys, reuse=True)
+        self.assertEqual(reused, self.prepare(keys))
+        loaded = diagram_context.load_diagram_context(self.repo, fixture.state, standalone)
+        self.assertEqual(loaded["memory"], reused["memory"])
+        self.assertEqual(standalone.read_bytes(), old_context)
+        ref, = reused["memory"]["matched"][0]["sources"]
+        self.assertEqual(ref["current_access"], "source_unavailable_now")
+        self.assertEqual(ref["path"], "articles/record.md")
+        self.assertNotIn(str(target), str(reused))
