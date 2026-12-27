@@ -10,11 +10,21 @@ from .review_status import exact_item_occurrences
 from .util import normalize_item
 
 
-class Reference(TypedDict):
+class _LearnerReference(TypedDict):
     item: str
     package_id: str
     message: int
     quote: str
+
+
+class SupportCitation(TypedDict):
+    """The ready record key and one complete binding from its vocabulary candidate."""
+    support_key: str
+    evidence_ref: dict[str, str]
+
+
+class Reference(_LearnerReference, total=False):
+    support: SupportCitation
 
 
 class _RankChoice(TypedDict):
