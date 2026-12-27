@@ -164,7 +164,7 @@ def compile_figure(ctx, binding, uid, src, change, *, reading=None, reading_poin
             if not cases or any(c["source_id"] != binding["source_id"] or c["unit_id"] != uid or
                                 c["sentence"] != original for c in cases):
                 raise ValidationError("timeline_source_mismatch")
-            result = render(ctx.repo, cases, path, None)
+            result = render(ctx.repo, cases, path, None, language_context=ctx, language_request=reading)
             if result["status"] != "rendered":
                 raise ValidationError("timeline_unavailable")
             data = path.read_bytes()
@@ -335,7 +335,7 @@ def article_inline(repo, root, receipt, directory, *, unit=None, tab=None, block
         review = next((b for b in figures if b["id"] == block_id and b["role"] == "review_figure"), None)
         if review:
             data = read_figure(root, review["figure"]) + link.encode()
-            return inline_revision(directory, data, title=uid + " · 原文定位")
+            return {**inline_revision(directory, data, title=uid + " · 原文定位"), "reading_feedback_required": False}
         # This is the language view. Answer and review blocks have separate grants.
         per_tab = {b["tab"]: b for b in figures if b["role"] == "question_language"}
         if not per_tab:
@@ -394,4 +394,4 @@ def article_inline(repo, root, receipt, directory, *, unit=None, tab=None, block
             if not body or not end:
                 raise ValidationError("inline_document_body_unavailable")
             data = content
-    return inline_revision(directory, data, title=uid + " · 双语讲解")
+    return {**inline_revision(directory, data, title=uid + " · 双语讲解"), "reading_feedback_required": False}
