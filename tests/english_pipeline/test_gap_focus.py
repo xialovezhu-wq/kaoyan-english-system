@@ -152,6 +152,70 @@ class Lesson(unittest.TestCase):
         payload, = figures.SENTENCE_PAYLOAD.findall(figures.read_figure(self.root, block["figure"]).decode())
         self.assertEqual(json.loads(payload)["sentence"], self.tabs["A"])
 
+    def test_word_only_question_delivery_keeps_the_full_correction_private_until_reopened(self):
+        from english_pipeline.article_present import fallback_text
+        first = ("user", "reading", "A. 主席")
+        self.ctx = demo.conversation(self.root, 0, [first])
+        full = self.panel("A", first[2])
+        full["evidence"] = cite(first[2], first[1])
+        full["diagram"]["translation"] = "FULL-OPTION"
+        full["diagram"]["rows"][0][0].append({"vocabulary": [
+            dict(item="chair", source_form="chair", user_translation="主席", context_meaning="椅子",
+                 issue="sense", sense_cue="Furniture here.")]})
+        self.save(full)
+        previous = self.state
+        prior_digest = self.section("Q21")["blocks"][0]["figure"]
+        point = ("user", "local", "What does chair mean in option A?")
+        self.ctx = demo.conversation(self.root, 0, [first, point])
+        self.save(dict(self.panel("A", point[2]), text="chair = 椅子", diagram=diagram("chair", "椅子"),
+                       evidence=cite(point[2], point[1])))
+        page = self.page()
+        block, = self.section("Q21")["blocks"]
+        self.assertEqual(block["extent"], "point")
+        self.assertFalse(self.section("Q21").get("words"))
+        self.assertNotIn(prior_digest, str(page))
+        self.assertNotIn("prior_full_figure", str(page))
+        chat = self.root / "chat"
+        with self.assertRaisesRegex(ValidationError, "inline_revision_changed"):
+            figures.article_inline(self.repo, self.root, previous, chat)
+        receipt = figures.article_inline(self.repo, self.root, self.state, chat, unit="Q21", tab="A")
+        inline = (chat / REVISION_DIR / (receipt["revision_sha256"] + ".html")).read_text()
+        payload, = figures.SENTENCE_PAYLOAD.findall(inline)
+        self.assertEqual(json.loads(payload)["sentence"], "chair")
+        fallback = fallback_text(self.state, page, "Q21", "A", root=self.root)
+        self.assertEqual(fallback["details"], [{"role": "question_language", "text": "chair = 椅子"}])
+        for hidden in ("FULL-OPTION", "主席", "Furniture here.", prior_digest):
+            self.assertNotIn(hidden, str(page) + inline + str(fallback))
+        self.assertIsNone(fallback_text(previous, page, "Q21", "A", root=self.root))
+        request = "Please explain option A."
+        self.turn(request, first, point)
+        # Reopening the full tab must not erase an existing, evidenced correction.
+        self.denied(self.panel("A", request))
+        self.save(dict(full, evidence=cite(request), reading_evidence=cite(first[2], first[1])))
+        restored = figures.article_inline(self.repo, self.root, self.state, chat, unit="Q21", tab="A")
+        self.assertEqual(restored["reading_feedback_check"]["covered"], 1)
+        restored_html = (chat / REVISION_DIR / (restored["revision_sha256"] + ".html")).read_text()
+        self.assertIn("FULL-OPTION", restored_html)
+        self.assertIn("主席", restored_html)
+        self.save(dict(unit="Q21", role="protect"))
+        with self.assertRaisesRegex(ValidationError, "inline_revision_changed"):
+            figures.article_inline(self.repo, self.root, previous, chat)
+        self.assertNotIn(prior_digest, str(self.page()))
+
+    def test_another_word_request_cannot_reuse_a_prior_gloss_or_expand_a_sentence(self):
+        for index, (word, meaning) in enumerate((("placed", "放置"), ("notebook", "笔记本"))):
+            message = ("user", f"local-{index}", f"What does {word} mean in this sentence?")
+            self.ctx = demo.conversation(self.root, 0, [message])
+            self.save(dict(unit="S01", role="direct_request", extent="point", evidence=cite(message[2], message[1])),
+                      dict(unit="S01", role="vocabulary", text=meaning, diagram=diagram(word, meaning)))
+            block, = self.section("S01")["blocks"]
+            self.assertEqual(block["text"], meaning)
+            receipt = figures.article_inline(self.repo, self.root, self.state, self.root / "chat", unit="S01")
+            html = (self.root / "chat" / REVISION_DIR / (receipt["revision_sha256"] + ".html")).read_text()
+            payload, = figures.SENTENCE_PAYLOAD.findall(html)
+            self.assertEqual(json.loads(payload)["sentence"], word)
+            self.assertNotIn(self.sentence, payload)
+
     def test_tentative_reason_then_first_choice_verdict_review_and_reset(self):
         reason = "I think it mentions a chair, but I am unsure."
         self.ctx = demo.conversation(self.root, 0, [("user", "thinking", reason)])
@@ -599,6 +663,29 @@ class Lesson(unittest.TestCase):
         blocks = workspace.public_blocks(section, self.article["binding"], "S01")
         self.assertEqual([b["text"] for b in blocks], [cue["text"]])
 
+    def test_repair_adds_one_correction_without_losing_the_other(self):
+        quote = "米拉摆弄一把小椅子。"
+        self.turn(quote)
+        first = dict(unit="S01", role="first_attempt", evidence=cite(quote))
+        one = dict(item="place", source_form="placed", context_meaning="放置", user_translation="摆弄",
+                   issue="sense", sense_cue="A verb of position.")
+        two = dict(item="notebook", source_form="notebook", context_meaning="笔记本", user_translation="椅子",
+                   issue="sense", sense_cue="An object for writing.")
+
+        def change(*words):
+            model = diagram(self.sentence, "米拉把笔记本放在窗边。")
+            model["rows"][0][0].append({"vocabulary": list(words)})
+            return dict(unit="S01", role="figure", data=model)
+
+        self.save(first, change(one))
+        self.denied(change(two))
+        self.denied(change(dict(one, sense_cue="Unrelated rewrite."), two))
+        self.save(change(one, two))
+        block = self.section("S01")["blocks"][-1]
+        payload, = figures.SENTENCE_PAYLOAD.findall(figures.read_figure(self.root, block["figure"]).decode())
+        self.assertEqual([(p["quote"], p["cue"]) for p in json.loads(payload)["reading_feedback"]],
+                         [(w["user_translation"], w["sense_cue"]) for w in (one, two)])
+
     def review(self):
         text = f"{self.key} Q21 给我答案和解析"
         self.turn(text)
@@ -634,6 +721,49 @@ class Lesson(unittest.TestCase):
         self.assertEqual(workspace.public_blocks(section, binding, "Q22"), [])
         self.assertEqual(workspace.public_blocks(section, dict(binding, source_id=demo.OTHER), "Q21"), [])
         self.assertEqual(workspace.public_blocks(dict(section, grant=None), binding, "Q21"), [])
+
+    def test_withdrawal_invalidates_standalone_diagram_and_memory_for_this_question(self):
+        from tests.english_pipeline.test_memory_query import MemoryQueryTests
+        fixture = MemoryQueryTests()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        (self.repo / "articles/record.md").write_bytes(fixture.source.read_bytes())
+        fixture.repo, fixture.state = self.repo, self.repo / "intake"
+        fixture.record["visibility"] = "protected"
+        path = "articles/synthetic-1.md"
+        fixture.record["episodes"][0].update(source_id=self.key, source_article=path,
+                                             source_hash=self.article["binding"]["source_hash"],
+                                             question_id="Q21", first_attempt="PRIVATE-READING")
+        fixture.build()
+        kwargs = dict(keys=[fixture.record["key"]], question_id="Q21", source_id=self.key,
+                      unlocked_question_ids=["Q21"])
+        grant = self.review()
+        renderer = figures.native_renderer(self.repo)
+        data = dict(schema="english-question-diagram-v2", mode="review", source_id=self.key,
+                    question_id="Q21", unlocked_question=self.key + "/Q21",
+                    options=[dict(label=label) for label in "ABCD"], review=dict(tab="stem", summary="LOOK-HERE"))
+        self.assertIn("PRIVATE-READING", str(fixture.query(**kwargs)))
+        self.assertIn("PRIVATE-READING", str(fixture.query(**dict(kwargs, source_id=path))))
+        self.assertIn("LOOK-HERE", renderer.question_fragment(data, self.root / "q.html")[1])
+        self.save(dict(unit="Q21", role="protect"))
+        self.denied(grant)
+        self.assertTrue(review_withdrawn(self.key, "Q21", repo=self.repo))
+        for alias in (path, str(self.repo / path), "EXAM-READING-2098-T1",
+                      "raw/articles/exam-reading-corpus/2098/text-1.json"):
+            self.assertTrue(review_withdrawn(alias, "Q21", repo=self.repo))
+        self.assertFalse(review_withdrawn(demo.OTHER, "Q21", repo=self.repo))
+        self.assertFalse(review_withdrawn(self.key, "Q22", repo=self.repo))
+        self.assertFalse(self.section("Q21")["blocks"])
+        for view in ("teaching", "history", "audit"):
+            self.assertNotIn("PRIVATE-READING", str(fixture.query(**kwargs, view=view)))
+            self.assertNotIn("PRIVATE-READING", str(fixture.query(**dict(kwargs, source_id=path), view=view)))
+        with self.assertRaisesRegex(ValueError, "withdrawn"):
+            renderer.question_fragment(data, self.root / "q.html")
+        self.turn(grant["evidence"]["quote"], ("user", "hold", "先撤回。"))
+        self.save(grant)
+        self.assertFalse(review_withdrawn(self.key, "Q21", repo=self.repo))
+        self.assertIn("PRIVATE-READING", str(fixture.query(**kwargs)))
+        self.assertIn("PRIVATE-READING", str(fixture.query(**dict(kwargs, source_id=path))))
 
     def test_withdrawal_closes_aliases_and_survives_an_independent_reset(self):
         grant = self.review()

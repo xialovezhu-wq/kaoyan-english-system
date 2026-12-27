@@ -8,13 +8,13 @@ import sqlite3
 import time
 from uuid import uuid4
 
-from .article_sections import LABELS, new_section, prepare_block, validate_patch, visible_block
+from .article_sections import LABELS, _complete_panel, new_section, prepare_block, text_only_lesson, validate_patch, visible_block
 from .article_source import checked_key, originals, read_article
 from .errors import PipelineError, ValidationError
 from .util import object_sha256
 
 PROTOCOL = "study-display/v1"
-SERVICE_VERSION = "english-article/1.9.6"
+SERVICE_VERSION = "english-article/1.9.7"
 RUNTIME = Path.home() / "Library/Application Support/KaoyanEnglishArticle"
 SCOPE = ("source_version", "attempt_id", "access_epoch")
 SCHEMA = """
@@ -156,6 +156,101 @@ def initialize(article, ctx, data, previous=None):
             "revision":previous["revision"] + 1 if previous else 1}
 
 
+def _figure_model(root, digest):
+    from .article_figures import SENTENCE_PAYLOAD, read_figure
+    if not digest:
+        return None
+    models = SENTENCE_PAYLOAD.findall(read_figure(root, digest).decode())
+    return json.loads(models[0]) if len(models) == 1 else None
+
+
+def _prepare_change(ctx, state, section, change, article):
+    """Check an amendment against the exact block it replaces, never a sibling tab."""
+    from .article_figures import validate_sentence_revision
+    role = change["role"]
+    if role not in {"figure", "question_language", "vocabulary", "refresh_figure"}:
+        if "confirmed_mistakes" in change:
+            raise ValidationError("confirmed_mistakes_require_diagram")
+        return prepare_block(ctx, state, section, change, article)
+    key = change.get("block_id", role)
+    if role == "question_language":
+        key = f"{change.get('tab')}-{key}"
+    before = next((b for b in section["blocks"] if b["id"] == key), {})
+    previous = before.get("figure")
+    prepare_block(ctx, state, section, change, article)
+    block = next(b for b in section["blocks"] if b["id"] == key)
+    current = block.get("figure")
+    # A requested word is a separate teaching surface, not an amendment to
+    # the full tab. Keep only the prior full digest privately so a later full
+    # amendment still has to retain its earlier verified corrections.
+    if role == "question_language" and block.get("point_request"):
+        full = before.get("prior_full_figure") if before.get("point_request") else previous
+        if full:
+            block["prior_full_figure"] = full
+        previous = None
+    elif role == "question_language" and before.get("point_request"):
+        previous = before.get("prior_full_figure")
+    elif role == "vocabulary" and block.get("point_request") != before.get("point_request"):
+        previous = None
+    if not current and (previous or "confirmed_mistakes" in change):
+        raise ValidationError("cannot_drop_current_diagram")
+    if not current:
+        return
+    kind = ("vocabulary" if block["role"] == "vocabulary" else
+            "diagram" if block["role"] == "question_language" else
+            before.get("figure_kind", "diagram") if role == "refresh_figure" else change.get("kind", "diagram"))
+    block["figure_kind"] = kind
+    if previous == current and "confirmed_mistakes" not in change:
+        return
+    prior = _figure_model(ctx.root, previous)
+    model = _figure_model(ctx.root, current)
+    if model is not None:
+        validate_sentence_revision(prior, model, change.get("confirmed_mistakes"), kind=kind)
+    elif prior is not None or "confirmed_mistakes" in change or kind in {"diagram", "vocabulary", "word"}:
+        raise ValidationError("current_sentence_figure_required")
+
+
+def _check_sentence_lesson(ctx, article, changes, changed):
+    """A full explanation must be usable in the same commit as its grant."""
+    from .article_figures import reading_feedback_check
+    for uid, section in changed.items():
+        if not uid.startswith("S") or section["stage"] == "before_translation":
+            continue
+        local = [change for change in changes if change["unit"] == uid]
+        requested = any(c["role"] == "translation" or (c["role"] == "direct_request" and
+                        c.get("extent", section.get("extent")) == "sentence") for c in local)
+        if requested and text_only_lesson(ctx, uid, local):
+            continue
+        first = next((b["message_id"] for b in section["blocks"] if b["role"] == "first_attempt"), None)
+        known = [w for w in section.get("words", []) if first and w["message_id"] == first]
+        multiple = len({w["source_form"] for w in known if w["issue"] != "uncertain"}) > 1
+        word_blocks = {c.get("block_id", "figure") for c in local
+                       if c["role"] == "figure" and c.get("kind") == "word"}
+        if multiple and word_blocks:
+            for block in section["blocks"]:
+                if block["id"] in word_blocks:
+                    word_model = _figure_model(ctx.root, block["figure"])
+                    if any(w["evidence_kind"] == "current_translation" for n in word_model["nodes"]
+                           for w in n.get("vocabulary", ())):
+                        requested = True
+        if not requested:
+            continue
+        original = article["sections"][uid]["text"]
+        submitted = {c.get("block_id", "figure") for c in local
+                     if c["role"] == "figure" and c.get("kind", "diagram") == "diagram"}
+        for block in reversed(section["blocks"]):
+            if (block["role"] != "figure" or block.get("figure_kind", "diagram") != "diagram"
+                    or (submitted and block["id"] not in submitted)
+                    or not visible_block(section, block, root=ctx.root)):
+                continue
+            model = _figure_model(ctx.root, block.get("figure"))
+            if (model and model.get("sentence") == original and _complete_panel(model)
+                    and not reading_feedback_check(model, known)["missing"]):
+                break
+        else:
+            raise ValidationError("complete_sentence_diagram_required")
+
+
 def _check_context_grants(changes):
     """A permission change invalidates the old receipt regardless of block order."""
     if not any(isinstance(c, dict) and c.get("role") in ("protect", "question_request") for c in changes):
@@ -264,8 +359,9 @@ def apply(repo, root, ctx, data):
                             raise ValidationError("original_outside_scope")
                         if uid not in changed:
                             changed[uid] = saved_section(db, state, uid)
-                        prepare_block(ctx, state, changed[uid], change, article)
+                        _prepare_change(ctx, state, changed[uid], change, article)
                     validate_patch(ctx, state, article, changes, changed)
+                    _check_sentence_lesson(ctx, article, changes, changed)
                     state["originals"] = released
                     tabs = [c["tab"] for c in changes if c["unit"] == next_unit and c["role"] == "question_language"]
                     if tabs:
@@ -305,6 +401,8 @@ def public_blocks(section, binding, uid, *, root=None):
                 continue
         safe = {k:block[k] for k in ("id","role","actor","text","tab","hint_dependence","transcribed","reason","figure")
                 if k in block}
+        if role == "question_language" and block.get("point_request"):
+            safe["extent"] = "point"
         safe["label"] = ("Initial reasoning" if role == "question_attempt" and not block.get("choice")
                          else LABELS[role])
         if role == "comparison":
