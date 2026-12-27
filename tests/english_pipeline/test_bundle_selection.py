@@ -5,9 +5,10 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from english_pipeline import web_review as web
 from english_pipeline.errors import ValidationError
 from english_pipeline.packages import create_conversation_package
-from english_pipeline.util import object_sha256
+from english_pipeline.util import bytes_sha256, canonical_bytes, object_sha256
 from english_pipeline.web_review import bundle, bundle_parts, checked_zip, package_files
 from tests.english_pipeline import test_web_review as fixtures
 
@@ -117,6 +118,51 @@ class BundleSelectionTests(unittest.TestCase):
         self.assertEqual(Path(part["zip_path"]).read_bytes(), frozen)
         self.assertEqual(Path(part["prompt_path"]).read_text(), prompt)
         self.assertEqual(bundle_parts(self.repo, self.state, date=DAY, snapshot=self.snapshot), result)
+
+    def test_reopen_all_parts_after_the_last_collection_write(self):
+        self.captured_ids()
+        save = web.immutable
+        for limit, member in enumerate(("part-001.zip", "part-002.zip", "part-001-prompt.txt", "manifest.json"), 10):
+            def change_after_manifest(path, data):
+                save(path, data)
+                if path.name == "manifest.json" and path.parent.name.startswith("EN-PARTS-"):
+                    target = path.parent / member
+                    # ZIP readers tolerate trailing bytes. The handed-off copy must still be exact.
+                    target.write_bytes(target.read_bytes() + b" ")
+
+            with self.subTest(member=member), patch.object(web, "immutable", side_effect=change_after_manifest):
+                with self.assertRaisesRegex(ValidationError, "readback differs"):
+                    bundle_parts(self.repo, self.state, date=DAY, snapshot=self.snapshot,
+                                 max_packages=2, max_attachments=limit)
+
+    def test_valid_zip_inventory_cannot_replace_the_expected_selection_or_prompt(self):
+        self.captured_ids()
+        for limit, changed in enumerate(("order", "hash", "date", "snapshot", "bundle", "prompt"), 20):
+            def changed_part(*args, **kwargs):
+                receipt = bundle(*args, **kwargs)
+                manifest, files = checked_zip(Path(receipt["zip_path"]))
+                del files["manifest.json"]
+                if changed == "order":
+                    manifest["packages"].reverse()
+                elif changed == "hash":
+                    manifest["packages"][0]["package_sha256"] = "b" * 64
+                elif changed == "date":
+                    manifest["packages"][0]["study_date"] = "2099-01-01"
+                elif changed == "snapshot":
+                    manifest["snapshot"]["source_commit"] = "b" * 40
+                elif changed == "bundle":
+                    manifest["bundle_id"] = "EN-BUNDLE-" + "A" * 24
+                else:
+                    files["PART_PROMPT.txt"] += b" "
+                files["manifest.json"] = canonical_bytes({**manifest, "files": web.inventory(files)})
+                payload = web.zipped(files)
+                candidate = self.fixture.root / (changed + ".zip")
+                candidate.write_bytes(payload)
+                return {**receipt, "zip_path": str(candidate), "zip_sha256": bytes_sha256(payload)}
+
+            with self.subTest(changed=changed), patch.object(web, "bundle", side_effect=changed_part):
+                with self.assertRaisesRegex(ValidationError, "part identity, coverage or paired prompt"):
+                    bundle_parts(self.repo, self.state, date=DAY, snapshot=self.snapshot, max_attachments=limit)
 
     def test_project_url_is_local_receipt_data_and_can_change_on_retry(self):
         self.fixture.capture("routing", date=DAY)
