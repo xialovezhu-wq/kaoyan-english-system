@@ -108,6 +108,19 @@ class WritingEvidenceTests(unittest.TestCase):
         self.assertEqual(span["quote"], "air quality")
         self.assertIsNotNone(scene["reading_review"]["usage"])
 
+    def test_counts_only_index_never_fabricates_or_certifies_reading_examples(self):
+        with self.db:
+            self.db.execute("ALTER TABLE units RENAME COLUMN text TO missing_original")
+        current, = self.select("F27-A")
+        self.assertEqual(current["reading_scenes"], [])
+        term = current["scene_words"][0]
+        self.assertEqual(term["reading_exact"]["air quality"]["hits"], 1)
+        self.assertEqual(term["reading_source_status"]["air quality"], "unverified_source")
+        ref = {"form":"air quality", "year":2010, "text":4, "paragraph":1}
+        with self.assertRaises(ValidationError):
+            vocab._verify_sources(self.db, {"entries":{"S":{"en":"air quality","source":ref}},
+                                           "frequencies":{"air quality":[1,1,1,1]}})
+
     def test_review_and_forecast_require_a_literal_span_in_the_cited_paragraph(self):
         ident = uid(2010, 4)
         review = {"form": "air quality", "year": 2010, "text": 4, "paragraph": 1}

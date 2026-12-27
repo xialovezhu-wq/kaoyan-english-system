@@ -364,7 +364,24 @@ def _validate_candidate_structure(
     }
 
 
-def _matching_handoff_selector(checked, args, data):
+def _selector_failure(checked):
+    """Only an explicit failure status may carry errors into a card or handoff."""
+    if contains_answer_signal(checked):
+        return {"status": "reference_gap", "errors": ["invalid_or_protected_example"]}
+    invalid = {"status": "reference_gap", "errors": ["unverified_selector_result"]}
+    if (not isinstance(checked, dict) or not isinstance(checked.get("errors"), list)
+            or not all(isinstance(error, str) and error.strip() for error in checked["errors"])
+            or not isinstance(checked.get("degradation_path"), list)):
+        return invalid
+    if not checked["errors"]:
+        return None
+    if checked.get("status") not in ("reference_gap", "needs_context", "needs_user_evidence",
+                                     "needs_reference_graph", "mastered_excluded"):
+        return invalid
+    return {k: checked[k] for k in ("status", "errors", "degradation_path")}
+
+
+def _matching_selector_receipt(checked, args, data):
     """A successful check must describe this proposal, not another item from the same batch."""
     refs = {"writing_pattern_ref", "writing_vocab_ref", "syllabus_ref"}
     if "sp_ref" in data:
@@ -377,14 +394,21 @@ def _matching_handoff_selector(checked, args, data):
                 and checked["example_sha256"] == text_sha256(data["example"])
                 and all(checked["target"][k] == getattr(args, k) for k in
                         ("item", "meaning", "pos", "source_article", "source_sentence", "mode"))
-                and evidence["source"] == "conversation_package" and evidence["wording"] == args.user_wording
-                and isinstance(evidence["evidence_ref"], dict)
+                and isinstance(evidence, dict)
                 and set(checked["evidence"]) == refs
                 and all(checked["evidence"][k]["ref"] == data[k] for k in refs)
                 and all(isinstance(row["item"], str) and row["item"].strip() for row in checked["old_word_sources"])
                 and [row["id"] for row in checked["old_word_sources"]] == data.get("old_word_refs", []))
     except (KeyError, TypeError, ValueError, AttributeError):
         return False
+
+
+def _matching_handoff_selector(checked, args, data):
+    if not _matching_selector_receipt(checked, args, data):
+        return False
+    evidence, = checked["user_evidence"]
+    return (evidence.get("source") == "conversation_package" and evidence.get("wording") == args.user_wording
+            and isinstance(evidence.get("evidence_ref"), dict))
 
 
 def check_handoff_example(repo, state, doc, observation, choice, *, source_article):
@@ -415,16 +439,9 @@ def check_handoff_example(repo, state, doc, observation, choice, *, source_artic
         checked = selector.check_example(args, {k: data[k] for k in refs if k in data})
     except (OSError, ValueError, KeyError, TypeError, PipelineError, SystemExit):
         return gap("local_selector_inputs_unavailable", "needs_reference_graph")
-    if contains_answer_signal(checked):
-        return gap("invalid_or_protected_example")
-    if (not isinstance(checked, dict) or not isinstance(checked.get("errors"), list)
-            or not isinstance(checked.get("degradation_path"), list) or not isinstance(checked.get("status"), str)):
-        return gap("unverified_selector_result")
-    if checked["errors"]:
-        if checked["status"] not in ("reference_gap", "needs_context", "needs_user_evidence",
-                                     "needs_reference_graph", "mastered_excluded"):
-            return gap("unverified_selector_result")
-        return {k: checked[k] for k in ("status", "errors", "degradation_path")}
+    failure = _selector_failure(checked)
+    if failure:
+        return failure
     if not _matching_handoff_selector(checked, args, data):
         return gap("unverified_selector_result")
     review = data.get("naturalness_check")
@@ -529,10 +546,20 @@ def _check_card_example(candidate, item, record, root, state):
     old = grounding.get("old_word_sources", [])
     proposal["old_word_refs"] = [s["id"] for s in old]
     checked = selector.check_example(args, proposal)
-    if contains_answer_signal(checked):
-        return gap("invalid_or_protected_example")
-    if checked["errors"]:
-        return {k: checked[k] for k in ("status", "errors", "degradation_path")}
+    failure = _selector_failure(checked)
+    if failure:
+        return failure
+    if not _matching_selector_receipt(checked, args, proposal):
+        return gap("unverified_selector_result")
+    evidence, = checked["user_evidence"]
+    # A historical mistake may refer to an earlier capture of the same word.
+    # Verify that capture separately from the current card's source sentence.
+    origin = event if evidence_id == event_id else selector.capture_event_for_example(state, evidence_id)
+    if (not origin or evidence.get("source") != "capture_event" or evidence.get("event_id") != evidence_id
+            or evidence.get("event_sha256") != object_sha256(origin)
+            or evidence.get("wording") != wording.strip()
+            or evidence.get("evidence_kind") != ("user_wording" if wording.strip() else args.user_evidence)):
+        return gap("unverified_selector_result")
     for field, selected in checked["evidence"].items():
         row = grounding[fields[field][0]]
         status = selected.get("status") or selected.get("verification_status") or selected.get("graph_status")

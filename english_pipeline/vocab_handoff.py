@@ -248,7 +248,7 @@ def _episode_versions(state: Path, docs: dict) -> dict:
 
     lifecycle = read_lifecycle(state)
     if lifecycle.get("global_pending"):
-        raise ValidationError("sentence-support evidence is pending review")
+        raise ValidationError("learner evidence is pending review")
     withdrawn = withdrawn_packages(lifecycle)
     versions, latest = {}, {}
     for pid, doc in docs.items():
@@ -403,6 +403,7 @@ def rank_handoff(repo: Path, state: Path, handoff_path: Path, submission: Submis
         raise ValidationError("missing vocabulary observations")
     evidence, observations, provenance, records = {}, {}, {}, {}
     versions = None
+    support_index = None
     for name, ref in refs.items():
         if (not isinstance(name, str) or not name.strip() or not isinstance(ref, dict)
                 or not Reference.__required_keys__ <= ref.keys() <= Reference.__annotations__.keys()
@@ -433,7 +434,8 @@ def rank_handoff(repo: Path, state: Path, handoff_path: Path, submission: Submis
         observations[name] = obs
         if "support" in ref:
             if versions is None:
-                initial = current_index_sha256(state), _state_identity(state)
+                support_index = current_index_sha256(state)
+                initial = _state_identity(state)
                 versions = _episode_versions(state, docs)
             provenance[name] = _support_provenance(state, ref["support"], obs, docs, versions, records)
     result = rank(observations, submission["choices"], current)
@@ -442,7 +444,7 @@ def rank_handoff(repo: Path, state: Path, handoff_path: Path, submission: Submis
         from .candidates import check_handoff_example
 
         if versions is None:
-            initial = current_index_sha256(state), _state_identity(state)
+            initial = _state_identity(state)
             versions = _episode_versions(state, docs)
         rows_by_id = {row["id"]: row for item in result["items"] for row in item["occurrences"]}
         checks = {}
@@ -462,8 +464,12 @@ def rank_handoff(repo: Path, state: Path, handoff_path: Path, submission: Submis
             rows_by_id[name]["generated_example"] = card
             provenance.setdefault(name, {})["example"] = proof
         result["example_checks"] = checks
-    if versions is not None and (current_index_sha256(state), _state_identity(state)) != initial:
+    # Direct examples use the frozen message and lifecycle. Only an explicit
+    # support citation also depends on the sentence-support projection.
+    if records and current_index_sha256(state) != support_index:
         raise ValidationError("sentence support changed during vocabulary validation")
+    if versions is not None and _state_identity(state) != initial:
+        raise ValidationError("learner evidence changed during vocabulary validation")
     if provenance:
         _separate_provenance(result, provenance)
     validate_binding(repo, binding)

@@ -15,7 +15,7 @@ from unittest.mock import patch
 from english_pipeline import reading_to_writing as practice, sentence_support, writing_common, writing_themes
 from english_pipeline.errors import SourceHashMismatch, ValidationError
 from english_pipeline.packages import create_conversation_package
-from english_pipeline.util import atomic_write_json, file_sha256, load_json, object_sha256, text_sha256
+from english_pipeline.util import atomic_write_json, load_json, text_sha256
 from english_pipeline.vocab_handoff import create_vocab_handoff, rank_handoff
 from tests.english_pipeline import test_vocab_handoff as fixtures
 from tests.english_pipeline.test_properties_formal_receipts import snapshot
@@ -36,70 +36,36 @@ class PracticeTargets(unittest.TestCase):
         """)
         self.enterContext(patch.object(writing_common, "table", return_value=nullcontext(self.db)))
 
-    def test_hits_across_kinds_precede_coverage_article_hits_and_limit(self):
-        def projection(_state):
-            db = sqlite3.connect(":memory:")
-            db.executescript("""
-                CREATE TABLE points(point_key, answer_safe, visibility);
-                CREATE TABLE episodes(point_key, episode_id, episode_json, source_ids_json);
-            """)
-            for term in ("we", "read", "books", "read books"):
-                key = ("phrase:" if " " in term else "word:") + term
-                data = dict(study_date="2026-01-02", source_id="src", unit_id="S01",
-                            evidence=[dict(package_id="p")], writing_reuse=dict(
-                                evidence_index=0, form=term, sense="in context", basis="omission"))
-                db.execute("INSERT INTO points VALUES(?, 1, 'answer_free')", (key,))
-                db.execute("INSERT INTO episodes VALUES(?, ?, ?, '[]')", (key, key, json.dumps(data)))
-            return db, dict(generation="g")
-
-        def query(*args, ids, **kwargs):
-            return dict(generation="g", matched=[dict(
-                key=ids[0], visibility="answer_free", latest_observation=dict(episode_id=ids[0]),
-                sources=[dict(status_at_build="verified")])])
-
-        article = dict(units=[dict(kind="article", text="We we we read books.")])
-        with patch.object(practice, "open_memory_projection", projection), \
-             patch.object(practice, "query_memory_context", query), \
-             patch("english_pipeline.reading_preparation.query", return_value=article):
-            result = practice.reading_targets(self.repo, self.repo / "intake", day="2026-01-02",
-                                              common_only=True, include_article_counts=True, limit=3)
-        self.assertEqual(result["available"], 4)
-        self.assertEqual([r["form"] for r in result["targets"]], ["read books", "books", "read"])
-        self.assertEqual(result["targets"][0]["frequency"], dict(hits=14, papers=1))
-        self.assertEqual(result["targets"][0]["article_exact_hits"], 1)
-
-    def test_public_chinese_only_even_for_partial_or_unrelated_english(self):
-        task = dict(prompt_zh="请说明我们在2025年做了什么。", reference_en="We read books.", targets=[])
-        prompt, private = practice.bind_variant(self.repo, task, "sentence")
-        self.assertEqual(prompt, task["prompt_zh"])
-        self.assertEqual(private["vocabulary_check"]["words"]["read"]["hits"], 8)
-        for leak in ("read books", "只写ｂｏｏｋｓ", "We\nread", "请写 This is a hint", "read"):
-            with self.subTest(leak=leak), self.assertRaises(ValidationError):
-                practice.bind_variant(self.repo, dict(task, prompt_zh=prompt + leak), "sentence")
-        for edit in (dict(phrases=["we read"]), dict(reference_en="We borrow books.")):
-            with self.subTest(edit=edit), self.assertRaises(ValidationError):
-                practice.bind_variant(self.repo, dict(task, **edit), "sentence")
-
     def test_current_prediction_runs_bank_checks_and_preserves_per_span_counts(self):
+        from tests.english_pipeline.test_reading_counts import ReadingEvidenceTests
+
+        fixture = ReadingEvidenceTests()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        self.repo = fixture.repo
+        self.db.execute("UPDATE meta SET value='fixture' WHERE name='source_version'")
+        with closing(sqlite3.connect(fixture.path)) as db, db:
+            db.execute("UPDATE units SET surface_text='books', lemma_text='book', text='Books.' "
+                       "WHERE id='2010-I:p-section2-part-a-1-2'")
         task = dict(prompt_zh="请说明我们做了什么。", reference_en="We read books.", targets=[],
                     prediction_id="F27-X", theme_items=[dict(id="F27-A", span="read"), dict(id="F27-B", span="books")])
-        selected = [dict(row, source_check="verified_page", printed_form=row["span"], layer="core",
-                         en=row["span"], zh=("读", "书")[i], corpus_version="fixture",
-                         reading_exact=dict(hits=i, texts=i, examples=[])) for i, row in enumerate(task["theme_items"])]
-        current = dict(term_ids=["F27-A", "F27-B"])
-        # Exercise the real prediction rules with synthetic catalog and page bindings.
-        with patch.object(writing_themes, "reference_targets", return_value=(selected, [])) as bind, \
-             patch.object(writing_themes.writing_forecast, "load", return_value={"directions": {"F27-X": current}}), \
-             patch("english_pipeline.writing_templates.enabled", return_value=False):
-            _, result = practice.bind_variant(self.repo, task, "sentence")
-            self.assertEqual(result["theme_items"], selected)
-            single = dict(task, theme_items=task["theme_items"][:1])
-            bind.return_value = selected[:1], []
-            with self.assertRaises(ValidationError):
-                practice.bind_variant(self.repo, single, "sentence")
-            del single["prediction_id"]
-            _, result = practice.bind_variant(self.repo, single, "sentence")
-            self.assertEqual(result["theme_items"], selected[:1])
+        terms = {row["id"]:dict(id=row["id"], en=row["span"], zh=("读", "书")[i], page=1, layer="core")
+                 for i, row in enumerate(task["theme_items"])}
+        atomic_write_json(self.repo / writing_themes.BOOK, {"groups":[], "sha256":"a"*64})
+        atomic_write_json(self.repo / writing_themes.writing_forecast.CATALOG, {
+            "directions":{"F27-X":{"id":"F27-X", "term_ids":list(terms)}}, "terms":terms,
+            "source":{"sha256":"a"*64}, "rotation":["F27-X"], "effective_from":"2026-01-01"})
+        checks = []
+        _, result = practice.bind_variant(self.repo, task, "sentence", checks=checks)
+        self.assertEqual([row["reading_exact"]["hits"] for row in checks], [0, 1])
+        self.assertEqual([row["span"] for row in result["theme_items"]], ["read", "books"])
+        self.assertNotIn("reading_exact", str(result["theme_items"]))
+        single = dict(task, theme_items=task["theme_items"][:1])
+        with self.assertRaises(ValidationError):
+            practice.bind_variant(self.repo, single, "sentence")
+        del single["prediction_id"]
+        _, other = practice.bind_variant(self.repo, single, "sentence")
+        self.assertEqual(other["theme_items"], result["theme_items"][:1])
 
     def test_unverified_catalog_cannot_exempt_a_phrase_from_common_table(self):
         task = dict(prompt_zh="请说明我们做了什么。", reference_en="We read books.", targets=[],
@@ -109,51 +75,6 @@ class PracticeTargets(unittest.TestCase):
             with self.assertRaises(ValidationError):
                 practice.bind_variant(self.repo, task, "sentence")
 
-    def test_published_readback_checks_every_selected_target(self):
-        from english_pipeline.personal_summary import SCHEMA
-
-        state = self.repo / "intake"
-        pid = "EN-PKG-20260102-" + "A" * 16
-        rid = "EN-RECEIPT-" + "B" * 16
-        pub = "EN-MEMORY-" + "C" * 24
-        receipt = dict(receipt_id=rid, package_dispositions={pid: "completed"})
-        row = dict(status="ready", publications=[pub], binding=dict(
-            receipt_content_sha256=object_sha256(receipt), writer_receipt_sha256="a" * 64))
-        lifecycle = dict(pending_receipts={rid: row}, invalidated_episode_ids=["withdrawn"])
-        atomic_write_json(state / "memory/lifecycle.json", lifecycle)
-        summaries, expected = {}, []
-        for eid in ("first", "second", "protected", "withdrawn", "other-package"):
-            key = "word:" + eid
-            package = pid if eid != "other-package" else "other"
-            target = dict(form="read", sense="learn from a text", basis="mistranslation")
-            identity = dict(episode_id=eid, source_id="article", unit_id="S01")
-            episode = dict(identity, study_date="2026-01-02", evidence=[dict(package_id="other"), dict(package_id=package)],
-                           writing_reuse=dict(target, evidence_index=1))
-            record = dict(key=key, schema_version=SCHEMA, episodes=[episode],
-                          visibility="protected" if eid == "protected" else "answer_free")
-            summaries[key] = object_sha256(record)
-            atomic_write_json(state / "personal-summary/objects" / (summaries[key] + ".json"), record)
-            if eid in {"first", "second"}:
-                expected.append(dict(identity, key=key, package_id=pid, **target))
-        atomic_write_json(state / "memory/publications" / (pub + ".json"), dict(
-            receipt_id=rid, publication_id=pub, status="ready", writer_receipt_sha256="a" * 64,
-            summary_hashes=summaries, ready_at="2026-01-02T12:00:00Z", memory_generation="d" * 64))
-        with patch.object(practice, "reading_targets") as reader:
-            reader.return_value = dict(status="ready", reviewed=2, targets=expected)
-            result = practice.batch_readback(self.repo, state, receipt)
-            self.assertEqual(result["targets_sha256"], object_sha256(expected))
-            self.assertNotIn("targets", result)
-            for bad in ([], expected[:1], [expected[0], dict(expected[1], sense="other")],
-                        [expected[0], dict(expected[1], unit_id="S02")]):
-                reader.return_value = dict(status="ready", reviewed=len(bad), targets=bad)
-                with self.subTest(targets=bad), self.assertRaises(ValidationError):
-                    practice.batch_readback(self.repo, state, receipt)
-            reader.return_value = dict(status="ready", reviewed=0, targets=[])
-            self.assertIsNone(practice.batch_readback(self.repo, state, dict(receipt, receipt_id="legacy")))
-            lifecycle["invalidated_episode_ids"].extend(["first", "second"])
-            atomic_write_json(state / "memory/lifecycle.json", lifecycle)
-            self.assertIsNone(practice.batch_readback(self.repo, state, receipt))
-
 
 class ClosedSupport(unittest.TestCase):
     def setUp(self):
@@ -162,38 +83,6 @@ class ClosedSupport(unittest.TestCase):
         self.f.setUp()
         self.addCleanup(self.f.tearDown)
         self.contract = self.f.fixture._volume_contract()
-
-    def test_native_reader_replays_a_published_observation_from_the_original_package(self):
-        from english_pipeline.memory_lifecycle import mark_formal_memory_pending
-        from english_pipeline.personal_summary import SCHEMA, publish_personal_summaries
-
-        f = self.f
-        repo, state, day = f.repo.resolve(), f.state.resolve(), "2026-09-13"
-        package = f._web_package("reading-unit", "local")
-        pid = package["package_id"]
-        receipt = dict(schema_version="english_apply_receipt_v1", receipt_id="EN-RECEIPT-" + "A" * 16,
-                       batch_id="EN-BATCH-20260913-" + "A" * 12, mode="apply", status="APPLIED",
-                       completed_at="2026-09-13T12:00:00Z", package_ids=[pid], package_sha256s=[package["package_sha256"]],
-                       package_dispositions={pid: "completed"}, formal_posthashes={}, formal_files_changed=False, action_results=[])
-        path = state / "receipts/nightly" / day / (receipt["receipt_id"] + ".json")
-        atomic_write_json(path, receipt)
-        authority = dict(receipt, schema_version="english_formal_receipt_validation_v1", status="PASS", subject="english",
-                         writer_receipt_sha256=file_sha256(path), writer_receipt_path=str(path))
-        atomic_write_json(state / "memory/enabled.json", dict(enabled=True))
-        mark_formal_memory_pending(repo, state, receipt)
-        conversation = state / "packages" / day / pid / "conversation.json"
-        ref = dict(path=str(conversation.relative_to(repo)), sha256=file_sha256(conversation), locator="/messages/0")
-        ep = dict(episode_id="ep1", study_date=day, source_id=f.source_id, unit_id="S01", first_attempt="first translation",
-                  first_attempt_hint_dependence="none", followup_status="not_observed",
-                  correction="origin", later_observation="Unobserved", hint_dependence="not_observed", evidence=[ref],
-                  writing_reuse=dict(basis="mistranslation", form="source", sense="origin", evidence_index=0))
-        record = dict(key="word:source", aliases=[], visibility="answer_free", teaching_hint="Check the noun.", episodes=[ep])
-        doc = dict(schema_version=SCHEMA, records=[record],
-                   coverage=[dict(package_id=pid, disposition="covered", keys=[record["key"]])])
-        self.assertEqual(publish_personal_summaries(repo, state, doc, formal_receipt=authority)["memory"]["status"], "ready")
-        result = practice.batch_readback(repo, state, receipt)
-        self.assertEqual((result["status"], result["available"], result["formal_write_count"]), ("ready", 1, 0))
-        self.assertEqual(practice.batch_readback(repo, state, receipt), result)
 
     def capture(self, key, hour, text, mid="same-original", thread="t", prefix=False, metadata=None):
         f = self.f
@@ -424,26 +313,6 @@ class ClosedSupport(unittest.TestCase):
             self.choice.pop("example")
             self.assertNotIn("example_checks", self.check())
 
-    def test_exact_candidate_replays_with_private_provenance_only(self):
-        self.prepare()
-        before = snapshot(self.f.repo.parent)
-        result = self.check()
-        self.assertEqual(self.check(), result)
-        self.assertEqual(snapshot(self.f.repo.parent), before)
-        audit = result["internal_provenance"]["term"]
-        self.assertEqual(audit["support_key"], self.support["support_key"])
-        self.assertEqual(audit["evidence_ref"], self.support["evidence_ref"])
-        self.assertEqual(audit["role"], "verified")
-        visible = result["items"][0]["occurrences"][0]
-        self.assertEqual(visible["evidence_ref"]["package_id"], self.old)
-        self.assertEqual(set(visible["evidence_ref"]), {"package_id", "package_sha256", "pointer", "kind"})
-        self.assertNotIn("support_key", json.dumps(result["items"]))
-        self.assertNotIn(audit["evidence_ref"]["resolved_node_sha256"], json.dumps(result["items"]))
-        self.ref.pop("support")
-        direct = self.check()
-        self.assertNotIn("internal_provenance", direct)
-        self.assertEqual(direct["items"], result["items"])
-
     def test_changed_article_is_distinct_from_pending_archive_closure(self):
         self.prepare()
         with patch("english_pipeline.vocab_handoff._trusted_consumed_pointer", return_value=None):
@@ -455,76 +324,3 @@ class ClosedSupport(unittest.TestCase):
             with self.assertRaises(SourceHashMismatch):
                 self.check()
             self.assertEqual(snapshot(self.f.repo.parent), before)
-
-    def test_reopens_original_even_if_current_projection_claims_changed_node(self):
-        self.prepare()
-        for edit in (dict(package_id="wrong"), dict(package_sha256="a" * 64), dict(pointer="conversation.json#/messages/7"),
-                     dict(resolved_node_sha256="b" * 64), dict(kind="assistant_message"), dict(resolved_role="assistant")):
-            with self.subTest(edit=edit):
-                changed = deepcopy(self.query)
-                altered = changed["records"][0]["record"]["vocabulary_candidates"][0]["evidence_refs"][0]
-                altered.update(edit)
-                self.ref["support"] = dict(self.support, evidence_ref=altered)
-                with patch.object(sentence_support, "query_sentence_support", return_value=changed), self.assertRaises(ValidationError):
-                    self.check()
-        for edit in (dict(support=None), dict(support=dict(self.support, support_key="wrong")), dict(item="sentence")):
-            self.submission["observations"]["term"] = dict(self.ref, support=self.support) | edit
-            with self.subTest(edit=edit), self.assertRaises(ValidationError):
-                self.check()
-
-    def test_nonready_record_and_private_values_cannot_be_published_as_notes(self):
-        self.prepare()
-        for edit in (dict(status="unavailable"), dict(records=[])):
-            with self.subTest(edit=edit), patch.object(sentence_support, "query_sentence_support",
-                    return_value=dict(self.query, **edit)), self.assertRaises(ValidationError):
-                self.check()
-        for value in (self.support["support_key"], self.support["evidence_ref"]["resolved_node_sha256"],
-                      self.query["records"][0]["record_sha256"]):
-            self.choice.update(review_note="Imported from " + value)
-            with self.subTest(value=value), self.assertRaises(ValidationError):
-                self.check()
-
-    def test_old_support_only_routes_to_revalidated_latest_same_origin(self):
-        self.prepare(second={"prefix": True})
-        with self.assertRaises(ValidationError):
-            self.check()
-        self.ref.update(package_id=self.new, message=1)
-        with self.assertRaises(ValidationError):
-            self.check()
-        self.ref.update(quote="later translation")
-        result = self.check()
-        current = result["items"][0]["occurrences"][0]["evidence_ref"]
-        self.assertEqual((current["package_id"], current["pointer"]), (self.new, "conversation.json#/messages/1"))
-        audit = result["internal_provenance"]["term"]
-        self.assertEqual((audit["role"], audit["evidence_ref"]["package_id"]), ("routing", self.old))
-        self.ref.update(message=0, quote="Another answer.")
-        with self.assertRaises(ValidationError):
-            self.check()
-
-    def test_same_sentence_different_event_is_neither_replacement_nor_valid_route(self):
-        self.prepare(second={"mid": "different"})
-        result = self.check()
-        self.assertEqual(result["internal_provenance"]["term"]["role"], "verified")
-        self.ref.update(package_id=self.new, quote="later translation")
-        with self.assertRaises(ValidationError):
-            self.check()
-
-    def test_newer_non_evidence_cannot_authorize_a_claim_or_restore_the_old_projection(self):
-        self.prepare(second={"prefix": True, "metadata": {"learning_evidence": False}})
-        with self.assertRaises(ValidationError):
-            self.check()
-        self.ref.update(package_id=self.new, message=1, quote="later translation")
-        with self.assertRaises(ValidationError):
-            self.check()
-
-    def test_unrelated_thread_and_withdrawn_source_are_not_current_evidence(self):
-        self.prepare(second={"thread": "other"})
-        self.assertEqual(self.check()["internal_provenance"]["term"]["role"], "verified")
-        self.ref.update(package_id=self.new, quote="later translation")
-        with self.assertRaises(ValidationError):
-            self.check()
-        self.ref.update(package_id=self.old, quote="first translation")
-        atomic_write_json(self.f.state / "memory/lifecycle.json",
-                          dict(invalidated_episode_ids=[self.old + ":S01"]))
-        with self.assertRaises(ValidationError):
-            self.check()

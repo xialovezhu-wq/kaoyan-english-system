@@ -1,6 +1,7 @@
-"""Keep capture metadata immutable. Recheck available local media and timed text at writer admission."""
+"""Immutable media metadata, read-only package checks and writer admission."""
 from __future__ import annotations
 
+import json
 import re
 from datetime import date
 from decimal import Decimal
@@ -8,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from .errors import ValidationError
-from .util import file_sha256, load_json, sentence_sha256
+from .util import bytes_sha256, file_sha256, load_json, normalize_sentence, sentence_sha256
 
 
 _ORIGINALS = {"video": {"video"}, "audio": {"audio"}, "podcast": {"audio"},
@@ -124,54 +125,108 @@ def _times(source: dict, inline: re.Match | None) -> list[tuple[Decimal, ...] | 
     return times
 
 
-def _check_local_media(source: dict, repo_root: Path | None, require_assets: bool) -> None:
-    """A point is inside [start,end). A quoted interval must fit the same subtitle cue."""
+_CUE_CLOCK = r"(?:[0-9]+:)?[0-5][0-9]:[0-5][0-9][.,][0-9]{3}"
+_CUE_TIMING = re.compile(rf"({_CUE_CLOCK})\s*-->\s*({_CUE_CLOCK})(?:\s+[a-zA-Z0-9_-]+:\S+)*")
+
+
+def _matching_cue(track: str, quote: str, stamp: tuple[Decimal, ...]) -> tuple[Decimal, Decimal]:
+    """Match one contiguous quote in one cue. Point timestamps use a half-open interval."""
+    quote = normalize_sentence(quote)
+    # Subtitle line wrapping can vary. Do not match a fragment inside another word.
+    pattern = re.compile((r"(?<!\w)" if quote[0].isalnum() else "") + re.escape(quote)
+                         + (r"(?!\w)" if quote[-1].isalnum() else ""))
+    track = track.replace("\r\n", "\n").replace("\r", "\n")
+    for block in re.split(r"\n[ \t]*\n+", track.strip()):
+        lines = block.split("\n")
+        if re.match(r"^(?:WEBVTT|NOTE|STYLE|REGION)(?:\s|$)", lines[0]):
+            continue
+        if "-->" not in lines[0]:
+            lines = lines[1:]  # SRT index or WebVTT cue identifier.
+        # A missing separator must not lend a later cue's text to an earlier timestamp.
+        if len(lines) < 2 or any("-->" in line for line in lines[1:]):
+            continue
+        timing = _CUE_TIMING.fullmatch(lines[0].strip())
+        cue = _time(list(timing.groups()), interval=True) if timing else None
+        if (cue and cue[0] <= stamp[0] < cue[1] and stamp[-1] <= cue[1]
+                and pattern.search(normalize_sentence(" ".join(lines[1:])))):
+            return cue[0], cue[1]
+    raise ValidationError("media quote does not match the cited subtitle time")
+
+
+def check_package_media(repo_root: Path, package_root: Path, manifest: dict) -> dict:
+    """Optional read-only check after the native package and receipt have passed."""
+    data = (package_root / "source.json").read_bytes()
+    if bytes_sha256(data) != manifest["files"]["source.json"]["sha256"]:
+        raise ValidationError("media source changed after package validation")
+    source = json.loads(data).get("identity")
+    if not isinstance(source, dict) or source != manifest.get("source_identity", source):
+        raise ValidationError("media identity differs from the packaged source")
+    gaps = media_gaps(source)
+    if gaps is None:
+        raise ValidationError("package does not contain a media source")
+    kind = _text(source.get("source_kind")).casefold()
+    if kind in _NOTEBOOK and (
+            not _text(source.get("source_id")).startswith("RAW-NBLM-")
+            or not _path(source.get("raw_path"), "raw/notebooklm")):
+        raise ValidationError("NotebookLM notes need their own source ID and raw collection")
+    if gaps - {"source.title", "source.platform"}:
+        raise ValidationError("media check needs the original source, quoted text, hash and consistent timestamps")
+
+    result = _check_local_media(source, repo_root, require_assets=True)
+    if result is None:
+        raise ValidationError("media file is missing or unreadable")
+    return result
+
+
+def _check_local_media(source: dict, repo_root: Path | None, require_assets: bool) -> dict | None:
+    """Both readers verify the same bytes. Only portable proposals can omit the raw collection."""
     if repo_root is None:
-        return
+        if require_assets:
+            raise ValidationError("media check needs a local repository root")
+        return None
     raw = source["raw_path"]
+    folder = "/".join(raw.split("/")[:2])
     assets = [(raw, source["source_hash"])]
-    if "subtitle_path" in source:
-        subtitle = source["subtitle_path"]
-        if (not _path(subtitle, "/".join(raw.split("/")[:2]))
-                or Path(subtitle).suffix.lower() not in {".srt", ".vtt"}):
-            raise ValidationError("media subtitle path is invalid")
-        assets.append((subtitle, source.get("subtitle_sha256")))
+    if "subtitle_path" in source or "subtitle_sha256" in source:
+        subtitle = source.get("subtitle_path")
+        if (not _path(subtitle, folder) or Path(subtitle).suffix.lower() not in {".srt", ".vtt"}
+                or not re.fullmatch(r"[0-9a-f]{64}", _text(source.get("subtitle_sha256")))):
+            raise ValidationError("media subtitle needs a local SRT/VTT path and its own SHA-256")
+        assets.append((subtitle, source["subtitle_sha256"]))
+
+    text = source["source_sentence"].strip()
+    inline = _INLINE.fullmatch(text)
+    quote = inline[2] if inline else text
+    stamp = max(_times(source, inline), key=len)  # media_gaps checked each clock and their agreement.
+    repo = repo_root.resolve()
+    cue = None
     for name, expected in assets:
-        root = repo_root.resolve()
-        path = (root / name).resolve()
-        if not path.is_relative_to(root / Path(*name.split("/")[:2])):
-            raise ValidationError("media path is outside its raw collection")
-        timed_text = path.suffix.lower() in {".srt", ".vtt"}
-        if not path.exists() and not require_assets and len(assets) == 1:
-            # A portable proposal may be inspected without mounting the raw collection.
-            continue
-        if not path.is_file() or file_sha256(path) != expected:
-            raise ValidationError("media raw file is missing or differs from the frozen hash")
-        if not timed_text:
-            # The writer can verify these bytes. Listening to a recording is a separate judgment.
-            continue
         try:
-            track = path.read_text(encoding="utf-8-sig")
+            path = (repo / name).resolve()
+            if not path.is_relative_to(repo / folder):
+                raise ValidationError("media file is outside its raw collection")
+            if not path.exists() and not require_assets and len(assets) == 1:
+                return None
+            if not path.is_file():
+                raise ValidationError("media file is missing or unreadable")
+            if {Path(name).suffix.lower(), path.suffix.lower()} & {".srt", ".vtt"}:
+                # Hash and inspect the same bytes, even if the path changes during the check.
+                payload = path.read_bytes()
+                if bytes_sha256(payload) != expected:
+                    raise ValidationError("media subtitle differs from its frozen hash")
+                cue = _matching_cue(payload.decode("utf-8-sig"), quote, stamp)
+            elif file_sha256(path) != expected:
+                raise ValidationError("media file differs from its frozen hash")
         except UnicodeDecodeError as exc:
             raise ValidationError("media timed text is not UTF-8") from exc
-        text = source["source_sentence"]
-        inline = _INLINE.fullmatch(text.strip())
-        quote = inline[2] if inline else text
-        stamp = max(_times(source, inline), key=len)  # media_gaps already validated every clock
-        for block in re.split(r"\n[ \t]*\n+", track.strip()):
-            lines = block.split("\n")
-            if len(lines) > 1 and "-->" not in lines[0]:
-                lines = lines[1:]  # SRT index or WebVTT cue identifier
-            if len(lines) < 2 or "-->" not in lines[0]:
-                continue
-            start, end = lines[0].split("-->", 1)
-            end = end.strip().split()
-            cue = _time([start.strip(), end[0]], interval=True) if end else None
-            if (cue and cue[0] <= stamp[0] < cue[1] and stamp[-1] <= cue[1]
-                    and quote in "\n".join(lines[1:])):
-                break
-        else:
-            raise ValidationError("media quote does not match the cited subtitle time")
+        except (OSError, RuntimeError) as exc:
+            raise ValidationError("media file is missing or unreadable") from exc
+    if cue is None and _text(source.get("source_kind")).casefold() in {"subtitle", "subtitles"}:
+        raise ValidationError("subtitle source needs a timed text file")
+    return {"status": "CUE_MATCHED" if cue else "RAW_BYTES_ONLY",
+            "raw_bytes_verified": True, "quote_matched": bool(cue),
+            "timestamp_seconds": [str(t) for t in stamp],
+            "cue_seconds": [str(t) for t in cue] if cue else None}
 
 
 def validate_media_sentences(

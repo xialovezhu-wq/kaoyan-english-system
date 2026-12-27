@@ -811,10 +811,13 @@ def build_packet(args: argparse.Namespace) -> dict[str, Any]:
     patterns, writing_vocab_rows, syllabus_unique, syllabus_entries, cards = [], [], [], [], []
     graph_public, graph_nodes, graph_lookup = {"status": "not_requested"}, {}, {}
     if not stop:
-        other_inputs = [paths["sp"], root / "review/daily_review_log.md", root / "review/weekly_review.md"]
+        # The graph verifies an edition of these tables. Bind that edition
+        # through the later JSONL reads, even if both versions match the example.
+        required = ("patterns", "writing_vocab", "syllabus_unique", "syllabus_entries")
+        other_inputs = [paths["sp"], root / "review/daily_review_log.md", root / "review/weekly_review.md",
+                        *(paths[name] for name in required)]
         watched.extend(other_inputs)
         before_hashes.update(formal_hashes(other_inputs))
-        required = ("patterns", "writing_vocab", "syllabus_unique", "syllabus_entries")
         missing = [name for name in required if not paths[name].is_file()]
         if missing:
             graph_public = {"status": "missing", "missing_inputs": missing}

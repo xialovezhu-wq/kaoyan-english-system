@@ -14,11 +14,7 @@ CATALOG = COURSE / "27考研英语作文主题词预测.json"
 
 def load(repo):
     path = repo / CATALOG
-    if not path.is_file():
-        return None
-    catalog = load_json(path)
-    _rotation(catalog)
-    return catalog
+    return load_json(path) if path.is_file() else None
 
 
 def _rotation(catalog):

@@ -120,7 +120,7 @@ def version_readback(repo, state, pid, comparison_id=None):
     from .web_review import PACKAGE_ID
     from .writing_author import reviewed, verified_writer
     from .writing_feedback import comparison, resolve_anchor, reviewed_first_source
-    from .writing_habits import EVIDENCE, current_entries, from_package, source_stamp, state_events
+    from .writing_habits import EVIDENCE, from_package, selection_history, source_stamp, state_events
 
     valid(isinstance(pid, str) and PACKAGE_ID.fullmatch(pid), "需要本次作文的封存包号")
     day = f"{pid[7:11]}-{pid[11:13]}-{pid[13:15]}"
@@ -235,10 +235,9 @@ def version_readback(repo, state, pid, comparison_id=None):
             predecessors.setdefault(span(pair["revision"]), {})[span(parent)] = parent
 
     choices = {}
-    journal = state_events(state)
-    current = {row["choice"]["event_id"] for row in current_entries(journal)}
-    for wrapper in sorted(journal.values(), key=lambda r:(r["choice"]["at"], r["choice"]["event_id"])):
-        sel = wrapper["choice"]
+    history = selection_history(state_events(state))
+    current = {rows[-1]["event_id"] for rows in history.values()}
+    for sel in (row for rows in history.values() for row in rows):
         ref, confirmed = sel["reference"], sel["confirmation"]
         if (sel["kind"] in {"coached","practiced"} or sel["action"] != "select"
                 or sel["host"] != task["host"] or sel["session_id"] != task["session_id"] or not ref

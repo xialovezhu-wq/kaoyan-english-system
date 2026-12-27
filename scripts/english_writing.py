@@ -25,12 +25,12 @@ if __name__ == "__main__" and sys.argv[1:2] == ["memory"]:
 
 from english_pipeline import writing_workspace as ws
 from english_pipeline.article_present import display_home, manifest, register, present, chat_link
-from english_pipeline.article_service import context, ensure
+from english_pipeline.article_service import ROUTE, context, ensure, read_http
 from english_pipeline.article_workspace import RUNTIME, metadata
 from english_pipeline.errors import PipelineError, ValidationError
 from english_pipeline.util import load_json, object_sha256, atomic_write_json, exclusive_lock
 from english_pipeline.writing_contract import source_id
-from english_pipeline.writing_materials import locate, EDITION
+from english_pipeline.writing_materials import verified_page, EDITION
 
 def call_owner(action, payload):
     ready = manifest(display_home()) or {}
@@ -42,30 +42,162 @@ def call_owner(action, payload):
         result = json.loads(run.stdout)
     except ValueError as exc:
         raise ValidationError("writing layout did not return a receipt") from exc
-    if run.returncode or result.get("errors"):
+    if not isinstance(result, dict) or run.returncode or result.get("errors"):
         raise ValidationError("writing layout: "+str(result))
     return result
 
+def _owner_layout(key, *, opening=False):
+    status = call_owner("status", {"entity_key": key})
+    layout = status if status.get("layout") is None else status["layout"]
+    if not isinstance(layout, dict) or any(
+        record.get(field) not in (None, key)
+        for record in (status, layout)
+        for field in ("entity_key", "occupied_by", "owner_entity_key")
+    ):
+        raise ValidationError("writing_layout_owned_elsewhere")
+    # Only an explicit first entry may acquire an unoccupied layout. A display retry never does.
+    if opening and layout.get("status") == "inactive" and not layout.get("state") and not layout.get("entity_key"):
+        return layout
+    if layout.get("entity_key") != key:
+        raise ValidationError("writing_layout_owned_elsewhere")
+    if (layout.get("status") == "inactive" or "state" in layout and layout["state"] != "active"
+            or "targets" in layout and layout.get("state") != "active"):
+        raise ValidationError("writing_mode_inactive")
+    return layout
+
+
+def enter_layout(key, **options):
+    _owner_layout(key, opening=True)
+    return call_owner("enter", {**options, "entity_key": key})
+
+
+def _layout(key, paired, *, shown=None):
+    layout = _owner_layout(key)
+    if "targets" in layout:
+        # The writing lease owns the portrait reference window. The -DRAFT route uses the
+        # ordinary reading display, recorded as the video target when the layout is bound.
+        bound = layout["targets"]
+        if not isinstance(bound, dict) or any(
+            field in layout and not layout[field] for field in ("page_id", "window_id", "native_id", "url")
+        ):
+            raise ValidationError("writing_target_display_unverified")
+        main, draft = bound.get("reference"), bound.get("video")
+        placements = layout.get("placements", {})
+        if not isinstance(placements, dict):
+            raise ValidationError("writing_target_display_unverified")
+        placement = placements.get("reference")
+        if placement is not None and (not isinstance(placement, dict)
+                or placement.get("status") != "verified" or placement.get("screen") != main):
+            raise ValidationError("writing_target_display_unverified")
+        if shown is not None and shown.get("status") == "presented":
+            # Only the main page belongs to this lease. The ordinary tab has its own window.
+            for field, receipt in (("page_id", "page_id"), ("window_id", "window_id"),
+                                   ("native_id", "native_id"), ("url", "canonical_url")):
+                if field in layout and (type(shown.get(receipt)) is not type(layout[field])
+                                        or shown[receipt] != layout[field]):
+                    raise ValidationError("writing_layout_changed")
+    else:
+        main = layout.get("target_display_id", layout.get("display_id"))
+        draft = layout.get("draft_display_id")
+    targets = {key: main}
+    if paired:
+        targets[key + "-DRAFT"] = draft
+    if any(type(t) not in (str, int) or not t for t in targets.values()) or paired and main == draft:
+        raise ValidationError("writing_target_display_unverified")
+    return targets
+
+
+def _bound_page(rec, expected):
+    path = ROUTE.format(entity_key=expected["entity_key"]) + "/revision"
+    page = read_http(rec, path)
+    if (not isinstance(page, dict) or type(page.get("revision")) is not int
+            or any(page.get(k) != v for k, v in expected.items())):
+        raise ValidationError("writing_projection_changed")
+
+
+def _page_receipt(ready, rec, expected, target):
+    key = expected["entity_key"]
+    _bound_page(rec, expected)
+    run = subprocess.run(ready["html_argv"], input=json.dumps({"subject": "english", "entity_key": key}),
+                         text=True, capture_output=True, timeout=40)
+    shown = json.loads(run.stdout)
+    if not isinstance(shown, dict) or not isinstance(shown.get("errors", []), list):
+        raise ValidationError("invalid_writing_receipt")
+    # An error for a different page or version cannot authorize a retry.
+    binding = {**expected, "subject": "english", "requested_revision": expected["revision"],
+               "browser_revision": expected["revision"]}
+    if any(k in shown and (type(shown[k]) is not type(v) or shown[k] != v) for k, v in binding.items()):
+        raise ValidationError("writing_page_unverified")
+    if shown.get("errors"):
+        return {**shown, "status": "pending"}
+    checks = shown.get("checks")
+    window = shown.get("window", shown)
+    observed = shown.get("observed_revision", shown.get("revision"))
+    points = window.get("visible_points") if isinstance(window, dict) else None
+    if (run.returncode or shown.get("status") != "presented" or shown.get("entity_key") != key
+            or type(observed) is not int or observed != expected["revision"]
+            or not isinstance(checks, dict)
+            or any(checks.get(k) != "pass" and checks.get(k) is not True for k in ("rendered", "placed"))
+            or any(checks.get(k) == "fail" for k in ("saved", "served"))
+            or not isinstance(window, dict) or window.get("on_screen") is not True
+            or "visible_points" in window and (type(points) is not int or points < 3)
+            or type(window.get("display_id")) is not type(target) or window["display_id"] != target):
+        return {**shown, "status": "pending", "errors": ["writing_page_unverified"]}
+    _bound_page(rec, expected)
+    return {**shown, **expected, "errors": []}
+
+
 def deliver(root, key, state, explicit):
-    rec = ensure(REPO, RUNTIME)
-    ready = manifest(display_home())
-    register(rec, display_home(), ready)
-    if explicit:
+    try:
+        rec = ensure(REPO, RUNTIME)
+        ready = manifest(display_home())
+        register(rec, display_home(), ready)
+        saved = metadata(state)
+        if not explicit:
+            return present(rec, RUNTIME, saved, mode="update_only", operation_id="writing-" + uuid4().hex)
         if not ready:
             raise ValidationError("display_not_registered")
-        request = json.dumps({"subject":"english","entity_key":key})
-        def show_page():
-            run = subprocess.run(ready["html_argv"],input=request,text=True,capture_output=True,timeout=40)
-            return json.loads(run.stdout)
-        shown=show_page()
-        if set(shown.get("errors",[])) & {"writing_mode_inactive","tab_gone"}:
-            try:
-                call_owner("enter",{"entity_key":key})
-                shown=show_page()
-            except (OSError,ValueError,PipelineError,subprocess.SubprocessError) as exc:
-                shown["detail"] = str(exc)[:250]
+        if saved["entity_key"] != key or ws.current(root, key) != state:
+            raise ValidationError("writing_revision_changed")
+        # Only an active short-writing workspace has a reference route in this reader.
+        paired = state["status"] == "active" and bool(state.get("micro"))
+        targets = _layout(key, paired)
+
+        def show_pages():
+            draft = None
+            if paired:
+                mirror = key + "-DRAFT"
+                draft = _page_receipt(ready, rec, {**saved, "entity_key": mirror}, targets[mirror])
+                if _layout(key, paired) != targets:
+                    raise ValidationError("writing_layout_changed")
+            page = _page_receipt(ready, rec, saved, targets[key])
+            if draft is not None:
+                page["draft_reference"] = draft
+                if draft["errors"]:
+                    page.update(status="pending", errors=[*page.get("errors", []), *draft["errors"]])
+            return page
+
+        shown = show_pages()
+        errors = set(shown.get("errors", []))
+        # The writing lease cannot restore an ordinary reading tab. A failed draft
+        # receipt must not reopen a main lesson that is still in place.
+        if (errors and errors <= {"writing_mode_inactive", "tab_gone"}
+                and not shown.get("draft_reference", {}).get("errors")):
+            if _layout(key, paired) != targets or ws.current(root, key) != state:
+                raise ValidationError("writing_layout_changed")
+            _bound_page(rec, saved)
+            call_owner("enter", {"entity_key": key})
+            if _layout(key, paired) != targets:
+                raise ValidationError("writing_layout_changed")
+            shown = show_pages()
+        if ws.current(root, key) != state or _layout(key, paired, shown=shown) != targets:
+            raise ValidationError("writing_layout_changed")
+        if shown["status"] == "pending":
+            shown["saved_revision"] = state["revision"]
         return shown
-    return present(rec,RUNTIME,metadata(state),mode="update_only",operation_id="writing-"+uuid4().hex)
+    except (OSError, KeyError, TypeError, ValueError, PipelineError, subprocess.SubprocessError) as exc:
+        return {"status": "pending", "errors": [str(exc)[:250]], "saved_revision": state["revision"]}
+
 
 def close_unit(repo, root, key, args):
     """Capture once, then hand the exact package to existing scoped formal authoring."""
@@ -147,6 +279,43 @@ def readback(repo,root,key,path):
         result["display"]=deliver(root,key,display,False)
     return result
 
+def _correction_batch(repo, root, key, expected, request):
+    """Read one ordered corpus batch. Only the ordinary note fields enter the lesson."""
+    notes = request.get("notes", [])
+    if not isinstance(notes, list) or not all(isinstance(n, dict) for n in notes):
+        raise ValidationError("invalid writing notes")
+    if request["stage"] not in {"guided", "review"} or not any(n.get("corrections") for n in notes):
+        return notes, None
+    from english_pipeline import writing_common
+    current = ws.current(root, key)
+    if (current.get("entity_key") != key or current.get("status") != "active" or current.get("micro")
+            or type(expected) is not int or current["revision"] != expected):
+        raise ValidationError("revision_conflict")
+    public, changes = [], []
+    for note in notes:
+        if "corrections" not in note:
+            public.append(note)
+            continue
+        if not isinstance(note["corrections"], list):
+            raise ValidationError("invalid corrections")
+        visible = []
+        for row in note["corrections"]:
+            if not isinstance(row, dict) or not all(isinstance(row.get(k), str) and row[k].strip()
+                                                    for k in ("original", "replacement")):
+                raise ValidationError("invalid correction")
+            changes.append(row)
+            visible.append({k:v for k,v in row.items() if k not in {"core", "candidates"}})
+        public.append({**note, "corrections":visible})
+    turn = f"{key}:{expected + 1}"
+    report = writing_common.correction_evidence(repo, changes, turn=turn)
+    if (report.get("turn") != turn or report.get("scope") != writing_common.READING_SCOPE
+            or report.get("receipt_sha256") != object_sha256({k:v for k,v in report.items() if k != "receipt_sha256"})
+            or [(r["original"], r["replacement"]) for r in report["items"]] !=
+               [(r["original"], r["replacement"]) for r in changes]):
+        raise ValidationError("correction evidence does not match the requested revision")
+    return public, report
+
+
 def run(args):
     if args.action == "today":
         from english_pipeline.writing_plan import current_plan
@@ -157,7 +326,7 @@ def run(args):
     if args.action == "links":
         return ws.links(REPO,asset_id=args.asset_id,source=args.source_id,unit=args.unit)
     if args.action == "page":
-        return locate(REPO,args.edition,args.source,args.page)
+        return verified_page(REPO,args.edition,args.source,args.page)
     thread = os.getenv("CODEX_THREAD_ID")
     if not thread:raise ValidationError("missing actual Codex session")
     key = ("SYN-" if args.synthetic else "")+"WRITING-"+object_sha256(thread)[:24]
@@ -193,6 +362,8 @@ def run(args):
                 saved.get("micro",{}).get("task",{}).get("mode")=="open" or (saved.get("practice") or {}).get("phase")=="transfer")
             if (repo/PLAN).is_file() or not (open_task or resume_guided):
                 plan=current_plan(repo)
+                if plan.get("essay_status") == "unverified":
+                    return plan
                 paper_day=bool(plan.get("practice_parts") and (plan.get("essay_start_rule")=="fixed_date"
                                or (plan.get("essay_start_rule")=="after_course" and not plan.get("study_course"))))
                 if plan.get("essay_start_rule")=="after_course" and plan.get("study_course"):
@@ -208,11 +379,19 @@ def run(args):
     follow_course = bool(plan and plan["status"]=="planned" and (
         plan["writing"]["mode"]=="course" or (
             plan.get("essay_start_rule")=="after_course" and plan["study_course"])))
+    assignment=None
+    if plan and plan["status"]=="planned" and not follow_course:
+        from english_pipeline.writing_plan import due_essay_progress
+        from english_pipeline.writing_sessions import EssayEvidenceUnavailable
+        try:
+            assignment=due_essay_progress(repo,plan)
+        except EssayEvidenceUnavailable:
+            return dict(status="pending", date=plan["date"], essay_status="unverified", formal_write_count=0)
     if native_lesson:
         from english_pipeline.writing_workflow import active_context
         current = saved if args.action in {"start-today","resume"} else (
             ws.current(root,key) if (ws.folder(root,key)/"current.json").is_file() else {})
-        protected = (paper_day or (current.get("micro") or {}).get("task",{}).get("mode")=="open"
+        protected = (assignment is not None or paper_day or (current.get("micro") or {}).get("task",{}).get("mode")=="open"
                      or (current.get("practice") or {}).get("phase")=="transfer")
         coaching["lesson_context"]=active_context(repo,repo/"intake",phase="open_assessment" if protected else "before_attempt",
             sentence_practice=plan is None or follow_course)
@@ -224,14 +403,25 @@ def run(args):
     if args.action=="start-today":
         if plan["status"]!="planned":return {**coaching,**plan}
         if not follow_course:
-            writing=plan["writing"]
-            tasks=writing.get("tasks") or [{"part":part,"year":writing["year"]} for part in ("B","A")]
-            first=args.part or "B"
+            day,writing,pending,essay_status=assignment
+            if writing["mode"]=="complete":
+                # The last overdue pair may have been turned in between planning and opening.
+                return {**coaching,"status":"post_course_complete","date":plan["date"],
+                        "essay_status":essay_status,"practice_parts":[],"formal_write_count":0}
+            from english_pipeline.writing_plan import essay_parts
+            tasks=essay_parts(writing)
+            missing=[t["part"] for t in pending]
+            coaching["assessment"]={"date":day,"missing_parts":missing,"feedback_allowed":False}
+            coaching.update(date=plan["date"],writing_date=day,essay_status=essay_status)
+            requested=getattr(args,"part",None)
+            if not missing and not requested:
+                return {**coaching,"status":"drafts_submitted","writing":writing,"formal_write_count":0}
+            first=requested or missing[0]
             if native_lesson:
                 from english_pipeline.evening_feedback import writing_prompt
                 task=next(t for t in tasks if t["part"]==first)
                 coaching["current_prompt"]=writing_prompt(repo,task["year"],first,"I")
-                if plan.get("essay_start_rule")=="after_course" and not plan["practice_starts"]:
+                if missing and plan.get("essay_start_rule")=="after_course" and not plan["practice_starts"]:
                     from english_pipeline.writing_plan import record_essay_open
                     record_essay_open(repo, plan["date"])
             if plan.get("large_essay_themes"):
@@ -286,9 +476,14 @@ def run(args):
         state = ws.resume(root,key)
     elif args.action=="update":
         req=json.load(sys.stdin)
-        state=ws.update(repo,root,key,args.revision,req["stage"],req.get("notes",[]),page_permission=req.get("page_permission"),
+        notes, evidence = _correction_batch(repo, root, key, args.revision, req)
+        state=ws.update(repo,root,key,args.revision,req["stage"],notes,page_permission=req.get("page_permission"),
                         practice=req.get("practice"),reading_variant=req.get("reading_variant"),training_chart=req.get("training_chart"))
         result={**coaching,"saved":metadata(state),"display":deliver(root,key,state,not getattr(args,"update_only",False))}
+        if evidence is not None:
+            result["correction_evidence"] = evidence
+        result["figures"] = [{"sentence":n,"figure":note["figure"]} for n,note in enumerate(state.get("notes",[]),1)
+                             if note.get("figure")]
         if state.get("reading_target"):
             result["prompt_zh"]=state["practice"]["prompt"]
             target = state["reading_target"]
@@ -322,21 +517,26 @@ def run(args):
         return {**coaching,**call_owner("exit",{"entity_key":key})}
     else:
         raise ValidationError("unknown writing action")
-    rec=ensure(REPO,RUNTIME)
-    ready=manifest(display_home())
-    register(rec,display_home(),ready)
-    layout_req = {"entity_key":key}
+    layout_req = {}
     if args.chat_id:layout_req["chat_id"]=args.chat_id
     if args.chat_title:layout_req["chat_title"]=args.chat_title
-    if args.video_id:
-        if not ws.spec_for(repo,state)["video"]:raise ValidationError("video is not bound to this course unit")
-        layout_req["video_id"]=args.video_id
     try:
-        layout=call_owner("enter",layout_req)
+        if args.video_id:
+            if state["status"] != "active" or not ws.spec_for(repo,state)["video"]:
+                raise ValidationError("video is not bound to this course unit")
+            layout_req["video_id"]=args.video_id
+        rec=ensure(REPO,RUNTIME)
+        ready=manifest(display_home())
+        register(rec,display_home(),ready)
+        layout=enter_layout(key, **layout_req)
         return {**coaching,"saved":metadata(state),"layout":layout,"display":deliver(root,key,state,True)}
-    except (OSError,ValueError,PipelineError,subprocess.SubprocessError) as exc:
-        return {**coaching,"saved":metadata(state),"display":{"status":"pending","reason":str(exc),
-                "resume":"resume this same unit","chat_url":chat_link(RUNTIME,key,ready)}}
+    except (OSError,KeyError,TypeError,ValueError,PipelineError,subprocess.SubprocessError) as exc:
+        pending = {"status":"pending","reason":str(exc),"resume":"resume this same unit"}
+        try:
+            pending["chat_url"] = chat_link(RUNTIME,key,manifest(display_home()))
+        except (OSError,KeyError,TypeError,ValueError,PipelineError,subprocess.SubprocessError):
+            pass
+        return {**coaching,"saved":metadata(state),"display":pending}
 
 def main():
     if sys.argv[1:2]==["charts"]:

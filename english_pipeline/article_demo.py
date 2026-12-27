@@ -79,7 +79,8 @@ def conversation(root, number, extra=()):
 
 
 def round_changes(number):
-    r = load_json(FIXTURE)["rounds"][number-1]
+    fixture = load_json(FIXTURE)
+    r = fixture["rounds"][number-1]
     uid, msg = r["unit"], "u"+str(number)
     def user(unit,role,quote):
         return dict(unit=unit, role=role, evidence=dict(message_id=msg,quote=quote))
@@ -90,6 +91,17 @@ def round_changes(number):
         changes.append(user("S02","acknowledgment","第二句懂了。"))
     changes += [user(uid,"first_attempt",r["first"]), dict(unit=uid,role="explanation",text=r["explanation"]),
                 dict(unit=uid,role="translation",text=r["translation"])]
+    left, right, relation = (
+        (["Mira placed a small notebook beside the window", "米拉把一本小笔记本放在窗边", "主句"],
+         ["so that she could record the birds she noticed", "以便记下她看到的鸟", "目的状语"], "目的"),
+        (["Although the garden looked quiet", "虽然花园看起来很安静", "让步状语"],
+         ["several birds were moving behind the leaves", "有几只鸟正在树叶后面活动", "主句"], "让步"),
+        (["By the time her tea had cooled", "等茶凉下来时", "时间状语"],
+         ["she had filled two pages without leaving her chair", "她一直坐在椅子上，已经写满了两页", "主句"], "时间"),
+    )[number - 1]
+    changes.append(dict(unit=uid, role="figure", data=dict(
+        sentence=fixture["sentences"][number - 1], translation=r["translation"],
+        rows=[[["left", *left], ["right", *right]]], edges=[["left", "right", "logic", relation]])))
     if number == 1:
         changes.append(dict(unit=uid,role="comparison",suggestions=[
             dict(style="简洁",text="Mira kept a notebook by the window to record the birds she saw.",

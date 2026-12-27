@@ -278,8 +278,8 @@ def batch_readback(repo, state, receipt):
     return None
 
 
-def bind_variant(repo, variant, focus):
-    """Bind the visible Chinese cues to today's reviewed observations. Keep single-target callers compatible."""
+def bind_variant(repo, variant, focus, *, checks=None):
+    """Bind the visible Chinese cue. Optional coach checks stay outside the saved exercise."""
     if focus == "reading_judgment" or not isinstance(variant, dict):
         raise ValidationError("reading substitutions apply to sentence production")
     from .writing_common import table, check_language, MIN_HITS
@@ -334,33 +334,38 @@ def bind_variant(repo, variant, focus):
         from . import writing_forecast, writing_themes
         if not isinstance(material, list):
             raise ValidationError("讲义词条须为列表")
-        selected, spans = writing_themes.reference_targets(repo, db, reference, material) if material else ([], [])
+        audit = []
+        selected, spans = writing_themes.reference_targets(repo, db, reference, material, checks=audit) if material else ([], [])
+        version = db.execute("SELECT value FROM meta WHERE name='source_version'").fetchone()[0]
         if prediction is not None:
             if not isinstance(prediction, str) or not prediction.strip():
                 raise ValidationError("invalid writing prediction identity")
             forecast = writing_forecast.load(repo)
             current = forecast and forecast["directions"].get(prediction)
             if current:
-                writing_themes.validate_prediction_targets(current, selected)
-            elif prediction not in {p["id"] for p in load_json(repo / writing_themes.FORECASTS)["predictions"]}:
+                verified = writing_themes.validate_prediction_targets(repo, current, audit)
+                if not version or any(row["corpus_version"] != version for row in verified):
+                    raise ValidationError("预测词与写作常考表的阅读语料版次不同")
+                by_id = {row["id"]:row for row in verified}
+                audit = [by_id.get(row["id"], row) for row in audit]
+            elif (not (repo / writing_themes.FORECASTS).is_file() or prediction not in
+                  {p["id"] for p in load_json(repo / writing_themes.FORECASTS)["predictions"]}):
                 raise ValidationError("预测题须对应现行讲义或已登记的旧题方向")
         if any(re.search(r"(?<![a-z])" + re.escape(item["span"]) + r"(?![a-z])", prompt, re.I) for item in selected):
             raise ValidationError("中文任务提前给出了待写的讲义表达")
         check_forms = [*phrases, *focus_forms]
-        covered = {v.casefold() for t in selected if t["id"].startswith("F27-") and t.get("source_check") == "verified_page"
-                   for v in (t["span"], t["printed_form"])}
-        check_forms = [f for f in check_forms if not isinstance(f, str) or f.strip().casefold() not in covered]
         if prediction and isinstance(reference, str):
             from . import writing_templates as templates
-            if templates.enabled(repo, repo / "intake"):
-                extra, template_sources = templates.reference_blocks(repo, db, reference, prediction, check_forms)
-                spans.extend(extra)
-                checked = {s[k].casefold() for s in template_sources for k in ("form", "span")}
-                check_forms = [f for f in check_forms if not isinstance(f, str) or f.strip().casefold() not in checked]
+            if (all((repo / p).is_file() for p in (templates.GUIDE, templates.FORECASTS, templates.FIRST_PASS))
+                    and load_json(repo / templates.FIRST_PASS).get("large_essay_themes")):
+                # A stored template can explain a phrase, but only a checked
+                # printed page can exempt it from the ordinary vocabulary test.
+                _, template_sources = templates.reference_blocks(repo, db, reference, prediction, check_forms)
         proof = check_language(db,reference,check_forms,lemmas,source_spans=spans)
         if not proof["ok"]:
             raise ValidationError("参考写法含未达常考门槛、未用到或须辨义的词项："+json.dumps(proof["rejected"],ensure_ascii=False))
-        version = db.execute("SELECT value FROM meta WHERE name='source_version'").fetchone()[0]
+    if checks is not None:
+        checks.extend(audit)
     primary = bound[0] if bound else {"study_date":pool["study_date"]}
     if len(bound)>1:
         primary["additional_targets"] = bound[1:]
