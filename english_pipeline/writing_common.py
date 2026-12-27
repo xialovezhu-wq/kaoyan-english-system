@@ -53,7 +53,7 @@ def _reading_index(paragraphs, *, exact):
     return runs, lemmas
 
 
-def _count_matches(runs, lemmas, forms, *, exact, all_contexts, by_year=False, witnesses=None):
+def _count_matches(runs, lemmas, forms, *, exact, all_contexts, by_year=False, witnesses=None, positions=None):
     starts = defaultdict(set)
     patterns, evidence = {}, {}
     for form in sorted(set(forms)):
@@ -67,7 +67,11 @@ def _count_matches(runs, lemmas, forms, *, exact, all_contexts, by_year=False, w
         for first in pattern[0]:
             starts[first].add(form)
         evidence[form] = [0, set(), [], Counter() if by_year else None]
+    offsets = defaultdict(int) if positions is not None else None
     for passage, uid, pairs in runs:
+        if offsets is not None:
+            start = offsets[uid]
+            offsets[uid] += len(pairs)
         for i, (word, root) in enumerate(pairs):
             for form in (starts[word] if exact else starts[word] | starts[root]):
                 pattern = patterns[form]
@@ -77,6 +81,8 @@ def _count_matches(runs, lemmas, forms, *, exact, all_contexts, by_year=False, w
                        for allowed, (s, l) in zip(pattern, pairs[i:i+len(pattern)])):
                     row = evidence[form]
                     row[0] += 1
+                    if positions is not None and form in positions:
+                        positions[form].append((uid, start + i))
                     if by_year:
                         row[3][passage[0]] += 1
                     # Runs from one paragraph are contiguous. An audit needs every
@@ -462,9 +468,18 @@ def main(repo, argv):
     p.add_argument("action",choices=("prepare","status","lookup","check","personal","reading"))
     p.add_argument("--item",action="append",default=[])
     p.add_argument("--core",help="另核本次 reading 整组中的一处核心搭配")
+    p.add_argument("--candidates", metavar="JSON", help=(
+        'Read-only comparison of [{"form":"clean air","core":"air"}]. For a usage review include '
+        'sense and position, then return the reported review_sha256, corpus_version and contexts '
+        'with [same sense, same position] booleans for each occurrence in order.'))
     p.add_argument("--all-contexts", action="store_true", help="在 reading 查询中读回全部命中段落，以便核对具体义项和句法位置")
     p.add_argument("--mode",choices=("surface","lemma"),default="lemma")
     args=p.parse_args(argv)
+    if args.candidates is not None:
+        if args.action != "reading" or args.item or args.core is not None:
+            raise ValidationError("--candidates requires reading and provides its own forms and optional cores")
+        from .writing_candidate_evidence import compare
+        return compare(repo, args.candidates, all_contexts=args.all_contexts)
     if args.action=="prepare":
         return build(repo)
     if args.action=="reading":

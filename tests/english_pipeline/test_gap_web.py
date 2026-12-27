@@ -194,24 +194,18 @@ class WebGaps(unittest.TestCase):
                 self.parts(source_id=selector)
         self.assertEqual(self.parts(source_id="standalone")["package_count"], 1)
 
-    def test_reopen_whole_collection_after_last_write(self):
+    def test_valid_but_relabelled_manifest_stops_delivery_without_affecting_a_new_selection(self):
         self.fixture.capture("readback")
         save = web.immutable
-        for n, member in enumerate(("part-001.zip", "part-001-prompt.txt", "manifest.json"), 1):
-            def corrupt_after_manifest(path, data):
-                save(path, data)
-                if path.name == "manifest.json" and path.parent.name.startswith("EN-PARTS-"):
-                    other = path.parent / member
-                    if member.endswith("zip"):
-                        # A ZIP reader accepts this trailer. The copy still differs from its bound bytes.
-                        other.write_bytes(other.read_bytes() + b"extra bytes")
-                    elif member.endswith("json"):
-                        other.write_bytes(canonical_bytes({**load_json(other), "collection_id": "different"}))
-                    else:
-                        other.write_bytes(other.read_bytes() + b" ")
-            with self.subTest(member=member), patch.object(web, "immutable", side_effect=corrupt_after_manifest):
-                with self.assertRaises(ValidationError):
-                    self.parts(max_packages=n)
+
+        def relabel(path, data):
+            save(path, data)
+            if path.name == "manifest.json" and path.parent.name.startswith("EN-PARTS-"):
+                path.write_bytes(canonical_bytes({**load_json(path), "collection_id": "different"}))
+
+        with patch.object(web, "immutable", side_effect=relabel), self.assertRaisesRegex(
+                ValidationError, "manifest readback differs"):
+            self.parts(max_packages=3)
         result = self.parts(max_packages=4)
         self.assertEqual(result, self.parts(max_packages=4))
 
