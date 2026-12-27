@@ -1,6 +1,7 @@
 """Render coach-authored, original practice data in verified exam chart structures."""
 import argparse
 import base64
+from datetime import date, datetime, timezone
 from html import escape
 from io import BytesIO, StringIO
 import json
@@ -9,7 +10,7 @@ import re
 
 from .article_figures import store_asset
 from .errors import ValidationError
-from .util import bytes_sha256, file_sha256, load_json, object_sha256
+from .util import bytes_sha256, file_sha256, load_json, object_sha256, text_sha256
 from .writing_materials import COURSE
 
 # Physical originals verified in the course question directory. Only the structure is reused.
@@ -33,11 +34,30 @@ def label(value):
     return isinstance(value,str) and bool(value.strip()) and len(value)<=100
 
 
+def _period(panel):
+    # Keep dates already printed in the title. Never substitute the day the graphic was rendered.
+    value = panel.get("date")
+    if "date" not in panel:
+        match = re.search(r"(?<!\d)(\d{4}年(?:\d{1,2}月(?:\d{1,2}日)?)?|\d{4}-\d{2}-\d{2})(?!\d)", panel["title"])
+        value = match[1] if match else None
+    require(label(value), "静态图须注明数据日期")
+    value = value.strip()
+    match = re.fullmatch(r"(\d{4})(?:年(?:(\d{1,2})月(?:(\d{1,2})日)?)?|-(\d\d)(?:-(\d\d))?)?", value)
+    require(match, "无效的图表日期")
+    try:
+        date(int(match[1]), int(match[2] or match[4] or 1), int(match[3] or match[5] or 1))
+    except ValueError as exc:
+        raise ValidationError("无效的图表日期") from exc
+    return value
+
+
 def validate(panel, kind):
     require(isinstance(panel,dict) and {"title","unit","labels","series"}<=panel.keys()
-            and not panel.keys()-{"title","unit","labels","series","denominator"}, "图表需有标题、单位、分类和数据")
+            and not panel.keys()-{"title","unit","labels","series","denominator","date"}, "图表需有标题、单位、分类和数据")
     labels,series=panel["labels"],panel["series"]
     require(label(panel["title"]) and label(panel["unit"]), "标题或单位无效")
+    if kind in ("pie", "bar") or "date" in panel:
+        _period(panel)
     require(isinstance(labels,list) and 2<=len(labels)<=16 and all(label(x) for x in labels)
             and len(labels)==len(set(labels)), "横轴或分类标签有误")
     require(isinstance(series,list) and 1<=len(series)<=6, "数据系列有误")
@@ -49,7 +69,7 @@ def validate(panel, kind):
     if kind in ("line","table","grouped"):
         require(all(re.fullmatch(r"\d{4}年?",v) for v in labels),"原型为年份序列")
         years=[int(v[:4]) for v in labels]
-        require(all(a<b for a,b in zip(years,years[1:])),"年份须递增")
+        require(years[0] > 0 and all(a<b for a,b in zip(years,years[1:])),"年份须递增")
     if kind in ("line","pie","bar"):
         require(len(series)==1,"该真题原型使用单系列")
     if kind=="grouped":
@@ -64,16 +84,149 @@ def validate(panel, kind):
                 "饼图应为同一总体的互斥类别，占比合计100%")
 
 
+SINGLE = ("single_static", "single_dynamic")
+DOUBLE = ("double_static_static", "double_dynamic_static", "double_dynamic_dynamic")
+
+
+def _chart_type(prototype, record):
+    if not isinstance(record, dict):
+        return None
+    if record.get("chart_type") in SINGLE + DOUBLE:
+        return record["chart_type"]
+    form = record.get("form")
+    form = re.sub(r"[态与和、，+＋\s]", "", form if isinstance(form, str) else "")
+    for marker, kind in zip(("静静", "动静", "静动", "动动"), (DOUBLE[0], DOUBLE[1], DOUBLE[1], DOUBLE[2])):
+        if marker in form:
+            return kind
+    if prototype in PROTOTYPES:
+        kinds = PROTOTYPES[prototype][1]
+        dynamic = sum(k in {"line", "table", "grouped"} for k in kinds)
+        return (SINGLE if len(kinds) == 1 else DOUBLE)[dynamic]
+    return None
+
+
+def _instant(stamp):
+    # Native messages can carry a local offset while workspace submissions use UTC.
+    try:
+        instant = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+    except (ValueError, AttributeError):
+        return None
+    return instant.astimezone(timezone.utc) if instant.tzinfo else None
+
+
+def _practice(state):
+    micro = state.get("micro") or {}
+    guided = micro.get("guided") or {}
+    for draft in reversed(micro.get("drafts", [])):
+        if draft.get("conditions", {}).get("production_origin") not in {"human_initial", "human_revision"}:
+            continue
+        text = draft.get("text")
+        submitted = _instant(draft.get("at"))
+        if not (isinstance(text, str) and text.strip() and text_sha256(text) == draft.get("sha256")
+                and draft.get("id") and submitted):
+            continue
+        if "questions" in guided:
+            matches = [q for q in guided["questions"] if q.get("id") == draft.get("question_id")]
+            delivered = _instant(matches[0].get("delivered_at")) if len(matches) == 1 else None
+            if not delivered or submitted < delivered:
+                continue
+        medium = draft.get("medium")
+        if medium in {"copied", "mixed"} or (medium in {"ocr", "handwritten", "unknown"}
+                                               and draft.get("verification") != "checked_original"):
+            continue
+        review = next((r for r in reversed(micro.get("reviews", [])) if r.get("draft_id") == draft["id"]), {})
+        ready = guided.get("status") == "ready_for_next" and review.get("target_result") == "met"
+        # Older review records only carry the draft ID. Respect every binding on native decisions.
+        if "lesson_decision" in review:
+            decision = review["lesson_decision"]
+            binding = decision.get("binding") or {}
+            ready = (ready and decision.get("action") == "advance" and decision.get("response_result") == "met"
+                     and binding.get("attempt_id") == state.get("attempt_id")
+                     and binding.get("question_id") == draft.get("question_id")
+                     and binding.get("response_id") == draft["id"] and binding.get("response_sha256") == draft["sha256"])
+        return draft["at"], ready
+    return None, False
+
+
 def history(root,key):
     pattern = "SYN-WRITING-*" if key.startswith("SYN-") else "WRITING-*"
     seen={}
     for path in (root/"writing").glob(pattern+"/revisions/*.json"):
         state=load_json(path)
         chart=state.get("training_chart")
-        if chart and (chart["id"] not in seen or state["issued_at"]<seen[chart["id"]]["at"]):
-            seen[chart["id"]]={"at":state["issued_at"],"id":chart["id"],"theme":chart["theme"],
-                               "prototype":chart["prototype"],"values_id":chart["values_id"]}
+        if not chart:
+            continue
+        row = seen.setdefault(chart["id"], dict(at=state["issued_at"], id=chart["id"], theme=chart["theme"],
+                              prototype=chart["prototype"], values_id=chart["values_id"],
+                              chart_type=_chart_type(chart["prototype"], chart), practiced=False,
+                              practiced_at=None, completed=False))
+        row["at"] = min(row["at"], state["issued_at"])
+        stamp, complete = _practice(state)
+        if stamp and (not row["practiced_at"] or _instant(stamp) > _instant(row["practiced_at"])):
+            row.update(practiced=True, practiced_at=stamp, completed=complete)
+        elif stamp and _instant(stamp) == _instant(row["practiced_at"]) and complete:
+            row["completed"] = True
     return sorted(seen.values(),key=lambda r:r["at"],reverse=True)
+
+
+def next_chart(rows):
+    """The recommendation concerns a form, never an automatic switch to another question."""
+    practiced = sorted((r for r in rows if r["practiced"] and r["chart_type"] in SINGLE + DOUBLE),
+                       key=lambda r:_instant(r["practiced_at"]), reverse=True)
+    if practiced and not practiced[0]["completed"]:
+        return dict(action="continue", chart_id=practiced[0]["id"], chart_type=practiced[0]["chart_type"])
+    cycle = DOUBLE if practiced and practiced[0]["chart_type"] in SINGLE else SINGLE
+    last = next((r["chart_type"] for r in practiced if r["chart_type"] in cycle), None)
+    kind = cycle[(cycle.index(last)+1) % len(cycle)] if last else cycle[0]
+    return dict(action="next", chart_type=kind)
+
+
+def _has_source_fields(record):
+    return isinstance(record, dict) and all(isinstance(record.get(k), str) and record[k].strip()
+                                            for k in ("image", "form", "sha256"))
+
+
+def _recommend(repo, rows):
+    from .writing_themes import FORECASTS
+    step = next_chart(rows)
+    if step["action"] == "continue":
+        return step
+    used = {r["values_id"] for r in rows if r["practiced"]}
+    candidates = []
+    for ident, record in load_json(repo / FORECASTS)["exam_models"].items():
+        if (not _has_source_fields(record) or _chart_type(ident, record) != step["chart_type"]
+                or record["sha256"] in used):
+            continue
+        try:
+            question = _exam_model(repo, ident, record, daily=True)
+        except (ValidationError, OSError):
+            continue  # Never substitute an unchecked or older original for an unavailable form.
+        candidates.append((question["year"], ident))
+    return {**step, "candidates":[ident for _, ident in sorted(candidates, reverse=True)]}
+
+
+def _exam_model(repo, ident, record, *, daily=False):
+    require(isinstance(record, dict) and isinstance(ident, str), "真题图源记录无效")
+    match = re.fullmatch(r"E(I|II)-([0-9]{4})-B", ident)
+    require(match and int(match[2]) > 0 and (not daily or 2020 <= int(match[2]) <= 2026), "无效的真题卷别或日常练习年份")
+    catalogue = json.loads((repo/COURSE/"questions.json").read_text(encoding="utf-8"))
+    require(isinstance(catalogue, list), "真题目录格式无效")
+    rows = [q for q in catalogue if isinstance(q, dict) and q.get("id") == ident]
+    require(len(rows) == 1, "真题目录须唯一定位本题")
+    row = rows[0]
+    page = row.get("source_pdf_page")
+    require(row.get("exam") == match[1] and type(row.get("year")) is int and row["year"] == int(match[2])
+            and row.get("part") == "B" and isinstance(row.get("image"), str) and row["image"].strip()
+            and type(page) is int and page > 0, "题目目录的卷别、题号或物理页码有误")
+    require(all(type(record[k]) is type(row[k]) and record[k] == row[k]
+                for k in ("id", "exam", "year", "part", "image", "source_pdf_page") if k in record)
+            and type(record.get("pdf_page", page)) is int and record.get("pdf_page", page) == page,
+            "图源与同题原图、卷别或页码不符")
+    original = (repo / COURSE / row["image"]).resolve()
+    digest = record.get("sha256")
+    require(original.is_relative_to((repo / COURSE / "questions").resolve()) and original.is_file()
+            and file_sha256(original) == digest == row.get("image_sha256", digest), "真题图式来源版本已变化")
+    return row
 
 
 def original(repo, prototype):
@@ -81,9 +234,11 @@ def original(repo, prototype):
     desc, kinds = PROTOTYPES[prototype]
     expected = load_json(repo / COURSE / "chart-prototype-hashes.json").get(prototype)
     require(isinstance(expected, str) and re.fullmatch(r"[a-f0-9]{64}", expected), "图式缺少已核验的原件指纹")
-    catalogue=json.loads((repo/COURSE/"questions.json").read_text())
-    row=next((q for q in catalogue if q["id"]==prototype),None)
-    require(row and file_sha256(repo/COURSE/row["image"])==expected,"真题图式来源版本已变化")
+    from .writing_themes import FORECASTS
+    catalog = repo / FORECASTS
+    record = load_json(catalog)["exam_models"].get(prototype) if catalog.is_file() else {"sha256":expected}
+    require(isinstance(record, dict) and record.get("sha256") == expected, "真题原图与已核图式版本不符")
+    _exam_model(repo, prototype, record, daily=True)
     return desc,kinds
 
 
@@ -142,53 +297,68 @@ def picture_asset(root, raw, mime, label):
     return store_asset(root / "figures", page.encode())
 
 
+def _illustration_bytes(path, crop):
+    from PIL import Image
+    with Image.open(path) as im:
+        require(isinstance(crop, list) and len(crop) == 4 and all(type(n) is int for n in crop)
+                and 0 <= crop[0] < crop[2] <= im.width and 0 <= crop[1] < crop[3] <= im.height,
+                "配图裁片超出原图")
+        buffer = BytesIO()
+        im.crop(tuple(crop)).convert("RGB").save(buffer, "JPEG", quality=90)
+        return buffer.getvalue()
+
+
 def source_figure(repo, root, source_id, purpose):
     from .writing_themes import FORECASTS
     materials = load_json(repo / FORECASTS)
     crop = None
+    provenance = {}
     if source_id in materials["exam_models"]:
         record = materials["exam_models"][source_id]
+        question = _exam_model(repo, source_id, record)
+        require(_has_source_fields(record), "真题图源缺少原图或图式")
+        provenance.update(source_pdf_page=question["source_pdf_page"], chart_type=_chart_type(source_id, record))
         label = "真题原图 · " + source_id + " · " + record["form"]
     elif source_id.startswith("case:"):
         record = materials["cases"].get(source_id[5:])
         require(record and record.get("image"), "此案例的原件见图源目录所列来源页")
         label = "现场照片 · " + record["credit"]
     else:
-        prediction = next((p for p in materials["predictions"] if p["id"] == source_id), None)
-        require(prediction and prediction.get("illustration_crop"), "该预测截图没有完整可单独出题的配图，请选真实图源")
+        from .writing_themes import image_by_number
+        matches = [p for p in materials["predictions"] if isinstance(p, dict) and p.get("id") == source_id]
+        require(len(matches) == 1 and matches[0].get("illustration_crop"), "该预测截图没有唯一可单独出题的配图")
+        prediction = matches[0]
         crop = prediction["illustration_crop"]
-        record = materials["images"][prediction["image_number"] - 1]
-        label = "预测资料配图 · 截图 " + str(record["number"])
+        number = prediction.get("image_number")
+        record = image_by_number(materials.get("images"), number)
+        require(record and record.get("image") and record.get("sha256"), "预测配图未能唯一定位原图")
+        label = "预测资料配图 · 截图 " + str(number)
     path = repo / COURSE / record["image"]
     require(file_sha256(path) == record["sha256"], "作文图源与登记的原图版本不符")
     if crop:
-        from PIL import Image
-        with Image.open(path) as im:
-            buffer = BytesIO()
-            im.crop(tuple(crop)).convert("RGB").save(buffer, "JPEG", quality=90)
-            raw = buffer.getvalue()
+        raw = _illustration_bytes(path, crop)
         mime = "image/jpeg"
     else:
         raw = path.read_bytes()
         mime = "image/png" if path.suffix == ".png" else "image/jpeg"
     sha = record["sha256"]
-    return {"source_id":source_id, "purpose":purpose, "id":object_sha256([source_id, sha, crop]),
+    return {**provenance, "source_id":source_id, "purpose":purpose, "id":object_sha256([source_id, sha, crop]),
             "prototype":source_id, "values_id":sha, "theme":label, "source_label":label, "source_sha256":sha,
             "figure":picture_asset(root, raw, mime, label)}
 
 
 def practice_picture(repo, root, request):
-    from PIL import Image
     from .writing_themes import FORECASTS
 
     require(set(request) == {"prototype", "theme", "purpose", "image_png"}
             and label(request["theme"]) and isinstance(request["prototype"], str), "原创图画须给出原型和主题")
     prototype = request["prototype"]
     record = load_json(repo / FORECASTS)["exam_models"].get(prototype)
-    require(record and "图画" in record["form"] and file_sha256(repo / COURSE / record["image"]) == record["sha256"],
-            "请选择已核真题图画原型")
+    require(isinstance(record, dict) and isinstance(record.get("form"), str) and "图画" in record["form"], "请选择已核真题图画原型")
+    _exam_model(repo, prototype, record, daily=True)
     encoded = request["image_png"]
     require(isinstance(encoded, str) and 0 < len(encoded) <= 8_000_000, "原创图画须为可读取的 PNG")
+    from PIL import Image
     try:
         raw = base64.b64decode(encoded, validate=True)
         with Image.open(BytesIO(raw)) as picture:
@@ -220,11 +390,15 @@ def prepare(repo,root,key,request,current):
         validate(p,kind)
     values_id=object_sha256([[[float(v) for v in s["values"]] for s in p["series"]] for p in panels])
     past=history(root,key)
-    require(not past or past[0]["theme"].strip()!=request["theme"].strip(),"新题请更换上次练习的具体主题")
+    practiced = [r for r in past if r["practiced"]]
+    last = max(practiced, key=lambda r:_instant(r["practiced_at"]), default=None)
+    require(not last or last["theme"].strip()!=request["theme"].strip(),"新题请更换上次练习的具体主题")
     require(not any(r["values_id"]==values_id for r in past),"新图的数据已经用过；同图续写请用 reuse")
     parts=['<!doctype html><html lang="zh-CN"><meta charset="utf-8"><style>body{margin:8px;font:16px system-ui;color:#182b34}h3{font-size:20px;margin:8px 0}p{margin:6px 0}svg{width:100%;height:auto;display:block}table{border-collapse:collapse;width:100%}th,td{padding:.65em;border:1px solid #aaa;text-align:center}small{color:#52606a}</style><body>']
     for p,kind in zip(panels,kinds):
         parts.append("<h3>"+escape(p["title"])+"</h3><p>单位　"+escape(p["unit"])+"</p>")
+        if p.get("date") and p["date"] not in p["title"]:
+            parts.append("<p>数据日期　"+escape(_period(p))+"</p>")
         parts.append(table_html(p) if kind=="table" else graphic(p,kind))
         if p.get("denominator"):
             parts.append("<p>分母　"+escape(p["denominator"])+"</p>")
@@ -241,8 +415,10 @@ def chart_card(chart):
 
 def main(repo,root,key,argv):
     p=argparse.ArgumentParser()
-    p.add_argument("command",choices=["forms","history"])
+    p.add_argument("command",choices=["forms","history","next"])
     command=p.parse_args(argv).command
     if command=="forms":
         return {qid:original(repo,qid)[0] for qid in PROTOTYPES}
+    if command=="next":
+        return _recommend(repo, history(root,key))
     return history(root,key)

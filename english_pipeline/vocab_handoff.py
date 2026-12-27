@@ -10,7 +10,7 @@ from .article_completion import article_pointer, article_pointers, completion_ma
 from .backlog import (_local_package_record, _open_transactions_by_package,
                       _trusted_consumed_pointer)
 from .constants import MASTERED_HEADER, MASTER_HEADER
-from .errors import IdempotencyConflict, ValidationError
+from .errors import IdempotencyConflict, SourceHashMismatch, ValidationError
 from .formal import read_csv
 from .learning_state import formal_versions
 from .packages import complete_article_packages, validate_conversation_package
@@ -33,8 +33,12 @@ TASK_ENTRY = {
 }
 
 
-def _closed_source(repo: Path, state: Path, source_id: str, archive_contract: VolumeContract | None):
+def _closed_source(repo: Path, state: Path, source_id: str, archive_contract: VolumeContract | None,
+                   *, expected_source_hash: str | None = None):
     binding = _source_binding(repo, source_id)
+    # An article change can also invalidate display-asset closure. Report the source drift first.
+    if expected_source_hash is not None and binding["source_hash"] != expected_source_hash:
+        raise SourceHashMismatch("English source changed after the vocabulary handoff")
     names = package_article_ids(binding)
     rows: list[dict[str, Any]] = []
     roots: dict[str, Path] = {}
@@ -329,7 +333,8 @@ def rank_handoff(repo: Path, state: Path, handoff_path: Path, submission: Submis
             or not isinstance(saved.get("article_completion_receipt"), dict)):
         raise ValidationError("invalid vocabulary handoff or submission")
     repo, state = repo.resolve(strict=True), state.resolve(strict=True)
-    binding, rows, roots = _closed_source(repo, state, saved["source_id"], archive_contract)
+    binding, rows, roots = _closed_source(repo, state, saved["source_id"], archive_contract,
+                                         expected_source_hash=saved["source_hash"])
     current = _formal_context(repo)
     expected = _handoff_core(binding, rows, saved["article_completion_receipt"], current)
     if saved["schema_version"] == LEGACY_SCHEMA:

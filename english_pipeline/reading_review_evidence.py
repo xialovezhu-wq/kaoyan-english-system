@@ -229,6 +229,37 @@ def _fig_rows(diagram, fields, terms):
     return selected
 
 
+def _visible_figure(diagram):
+    """Match the relation-only inline projection to its full article counterpart."""
+    nodes = [(n.get("id"), n.get("text"), n.get("translation"), n.get("role"))
+             for n in diagram.get("nodes", []) if isinstance(n, dict)]
+    return object_sha256([diagram["sentence"], diagram.get("translation"), nodes, diagram.get("edges", [])])
+
+
+def _offered_figures(message, members, errors):
+    """Older captures may attach two edits of a sentence to one stable link."""
+    pins = set(re.findall(r"/english-lesson-revisions/([a-f0-9]{64})\.html", message["content"]))
+    candidates = {}
+    for ptr, digest, figs in members:
+        for diagram, fields in figs:
+            candidates.setdefault(diagram["sentence"], []).append((ptr, digest, diagram, fields))
+    for variants in candidates.values():
+        pinned = [v for v in variants if v[1] in pins]
+        if pinned:
+            visible = {_visible_figure(v[2]) for v in pinned}
+            variants = [v for v in variants if v[1] in pins or
+                        (v[2].get("relation_only") is not True and _visible_figure(v[2]) in visible)]
+        full = {object_sha256(v[2]) for v in variants if not v[2].get("relation_only")}
+        if len(full) > 1 or len({_visible_figure(v[2]) for v in variants}) > 1:
+            if not pinned:
+                errors.add("ambiguous_reading_figure_revision")
+                continue
+            # A unique visible projection does not prove which hidden notes it accompanied.
+            variants = pinned
+        for ptr, _, diagram, fields in variants:
+            yield ptr, diagram, fields
+
+
 def _chapter(text, uid, questions, *, inline=False):
     """Find real question/sentence headings, including ordered first-choice lists."""
     m = re.fullmatch(r"(Q\d+)(?:-(?:STEM|[ABCD]))?", uid or "")
@@ -448,25 +479,30 @@ class ReadingEvidence:
 
         for p, i in sorted(indices - direct):
             add_ref({**message_ref(self.packages[p], i, self.conversations[p][i]), "origin": "turn_context"})
-        # A visual-only teaching reply has no teaching text of its own. Use its original
-        # linked figure if it supplies the relevant unit, rather than exporting local URLs.
+        # A visual-only reply can be an inline figure or a native article link.
+        # Restrict all figure evidence (including explicitly typed refs) to the
+        # cited delivery turns and the versions actually attached to them.
+        offers_by_member = {}
+        allowed = set()
+        cited_packages = {p for p, _ in direct}
         for p, i in sorted(indices):
             ms = self.conversations[p][i]
-            if (
-                ms["role"] != "assistant"
-                or not ms.get("attachment_refs")
-                or not ASSET_LINK.search(ms["content"])
-            ):
+            if ms["role"] != "assistant" or not ms.get("attachment_refs"):
                 continue
+            linked = ASSET_LINK.search(ms["content"]) or re.search(r"https?://127\.0\.0\.1[:/]", ms["content"])
             targets = {self.units[p][k] for k in sentences[p]}
+            members = []
             for aid in ms["attachment_refs"]:
                 j = next((j for j, a in enumerate(self.assets[p]) if a["attachment_id"] == aid), None)
                 if j is None:
                     continue
                 ptr = f"manifest.json#/attachments/{j}"
-                if (p, ptr) in seen:
-                    continue
                 a = self.assets[p][j]
+                if (p, ptr) in att_data:
+                    members.append((ptr, a["sha256"], att_data[p, ptr][0]))
+                    continue
+                if (p, ptr) in seen or not linked:
+                    continue
                 if a.get("mime_type") != "text/html":
                     continue
                 path = checked_asset(self.packages[p], a)
@@ -487,6 +523,10 @@ class ReadingEvidence:
                 }
                 add_ref({"binding": binding, "value": a, "origin": "offered_figure"})
                 att_data[(p, ptr)] = (figs, card)
+                members.append((ptr, a["sha256"], figs))
+            for ptr, diagram, _ in _offered_figures(ms, members, errors):
+                allowed.add((p, ptr, object_sha256(diagram)))
+                offers_by_member.setdefault((p, ptr), set()).add(ms["sequence"])
         # Include verified neighboring article context for pronouns and back-references.
         for p in pids:
             if not sentences[p]:
@@ -524,12 +564,18 @@ class ReadingEvidence:
                 figs, card = att_data.get((p, ptr), ([], []))
                 tar = {self.units[p][k] for k in sentences[p]}
                 chosen = [pair for pair in figs if pair[0]["sentence"] in tar]
-                if not chosen and figs:
+                if not chosen and figs and tar:
+                    errors.add("html_sentence_outside_selected_unit")
+                elif not chosen and figs:
                     if entry["origin"] == "typed_evidence_ref":
                         known = set(self.units[p].values())
                         chosen = [pair for pair in figs if pair[0]["sentence"] in known]
                         if len(chosen) != len(figs):
                             errors.add("html_sentence_outside_frozen_article")
+                if chosen and p in cited_packages:
+                    chosen = [pair for pair in chosen if (p, ptr, object_sha256(pair[0])) in allowed]
+                    if not chosen and entry["origin"] == "typed_evidence_ref":
+                        errors.add("reading_figure_outside_cited_delivery")
                 for diagram, fields in chosen:
                     group = _fig_rows(diagram, fields, terms)
                     if group:
@@ -548,6 +594,8 @@ class ReadingEvidence:
                     }
                     for msg in self.conversations[p]
                     if msg["role"] == "assistant" and v["attachment_id"] in msg.get("attachment_refs", [])
+                    and (not figs or p not in cited_packages
+                         or msg["sequence"] in offers_by_member.get((p, ptr), ()))
                 ]
                 entry["offered_at"] = offers
                 for group in pieces:
