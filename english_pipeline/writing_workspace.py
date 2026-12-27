@@ -55,19 +55,24 @@ def commit(directory, state):
     atomic_write_json(directory / "current.json", state)
     return state
 
-def standby(repo, root, key):
+def standby(repo, root, key, *, incomplete_open=False):
     directory = folder(root,key)
-    catalog = load_json(edition_path(repo,EDITION))
+    path = edition_path(repo, EDITION)
+    catalog = load_json(path) if path.is_file() else None
+    version = catalog["source_manifest_sha256"] if catalog is not None else object_sha256({"edition": EDITION, "available": False})
     from .writing_plan import screen_plan
     schedule=screen_plan(repo)
     with exclusive_lock(directory/"display.lock"):
         old = current(root,key) if (directory/"current.json").exists() else None
+        if incomplete_open and old:
+            require(old["status"] == "standby", "incomplete lesson cannot replace an existing course")
+            return old
         if old and old["status"]=="standby":
-            if old.get("schedule")==schedule:return old
-            return commit(directory,{**old,"revision":old["revision"]+1,"schedule":schedule})
+            if old.get("schedule")==schedule and old["source_version"]==version:return old
+            return commit(directory,{**old,"revision":old["revision"]+1,"schedule":schedule,"source_version":version})
         require(not old or old["status"] in {"closed","standby_closed"}, "resume the existing course instead")
         return commit(directory, dict(entity_key=key, revision=1 if not old else old["revision"]+1,
-            source_version=catalog["source_manifest_sha256"],attempt_id=uuid4().hex,access_epoch=uuid4().hex,
+            source_version=version,attempt_id=uuid4().hex,access_epoch=uuid4().hex,
             status="standby",lesson_id="COURSE-STANDBY",stage="standby",schedule=schedule))
 
 def pause(root,key):
@@ -114,6 +119,16 @@ def page_bytes(root,key,epoch,sha):
     return path.read_bytes()
 
 def enter(repo, root, key, request, *, expected=None):
+    require(isinstance(request, dict), "invalid writing lesson")
+    required = ("course", "section", "goal", "task_profile", "source_id", "lesson_id")
+    material = request.get("video_material") if "video_material" in request else request
+    fields = ("path", "sha256") if "video_material" in request else ("source_sha256", "pdf_page")
+    def missing(data, names):
+        return any(data.get(k) is None or isinstance(data[k], str) and not data[k].strip() for k in names)
+    if missing(request, required) or material is None or isinstance(material, dict) and missing(material, fields):
+        # Check the current lesson under the same lock as the first standby write.
+        return standby(repo, root, key, incomplete_open=True)
+    require(isinstance(material, dict), "invalid lesson source")
     spec = lesson(repo, request)
     sha = object_sha256(spec)
     directory = folder(root, key)
@@ -235,7 +250,8 @@ def projection(repo, root, key, *, meta_only=False):
         meta["writing_standby"]=True
         if meta_only:return meta
         today=s.get("schedule") or {}
-        catalog=load_json(edition_path(repo,EDITION))
+        path = edition_path(repo, EDITION)
+        catalog = load_json(path) if path.is_file() else {"sources": {}}
         return {**meta, "schema":VERSION,"session_id":key,"lesson_id":s["lesson_id"],"stage":"standby","stage_label":"待开课",
                 "course":"考研英语一 · 写作","section":today.get("section","作文随课资料"),"goal":today.get("goal","开课后，这里跟随老师正在讲的小节。"),
                 "source":None,"video":None,"cards":today.get("cards",[]),"inventory":[{"id":k,"name":v["filename"],"pages":v["pages"]}
@@ -367,6 +383,8 @@ def rebuild(repo, state_root, receipt):
 def links(repo, *, asset_id=None, source=None, unit=None):
     """Look up either a precise reading location or one sense from writing."""
     require(bool(asset_id) != bool(source and unit),"select an asset or a reading sentence")
+    from .writing_plan import registered_review_dates
+    calendar = registered_review_dates(repo)
     catalog=load_json(repo/COURSE/"shared-language-assets.json")["assets"]
     index=repo/"intake/writing-view/current.json"
     view=load_json(index) if index.exists() else {}
@@ -383,9 +401,28 @@ def links(repo, *, asset_id=None, source=None, unit=None):
         if asset_id and key!=asset_id:continue
         if source and not any(r["source_id"]==source and r["unit_id"]==unit for r in a["reading_sources"]):continue
         directions=view.get("directions",{}).get(key,{})
-        relevant={d:[{k:row[k] for k in ("event_id","outcome","hint_dependence","phase","matched","task_profile")}
-                     for row in directions.get(d,[])] for d in ("reading_recognition","writing_production")}
+        relevant, receipts = {}, {}
+        enabled = ["reading_recognition", "writing_production"]
+        if directions.get("paraphrase_or_summary"):
+            enabled.append("paraphrase_or_summary")
+        for direction in enabled:
+            observations = {}
+            for row in directions.get(direction, []):
+                observation = {k:row[k] for k in ("event_id","outcome","hint_dependence","phase","matched","task_profile")}
+                prior = observations.setdefault(row["event_id"], observation)
+                require(prior == observation, "conflicting observations for the same review direction")
+            relevant[direction] = list(observations.values())
+            # Neither the theme calendar nor a bank-level exclusion binds a plan to this sense and direction.
+            receipts[direction] = {"review_key": object_sha256([key, direction]),
+                                   "event_ids": list(observations), "plan_status": "unverified",
+                                   "readback_sha256": object_sha256([key, direction, relevant[direction]])}
+            item = receipts[direction]
+            dates = calendar.get(item["review_key"], {})
+            matched = sorted(day for day, version in dates.items() if version == item["readback_sha256"])
+            if observations and matched:
+                item.update(plan_status="scheduled", planned_dates=matched)
         # The ordinary reading route receives locators only. Retrieve published body text through its own scope.
         refs=[{k:v for k,v in r.items() if k!="sentence"} for r in a["reading_sources"]]
-        result.append(dict(asset_id=key,**a["identity"],writing_sources=a["sources"],reading_sources=refs,directions=relevant))
+        result.append(dict(asset_id=key,**a["identity"],writing_sources=a["sources"],reading_sources=refs,
+                           directions=relevant, direction_receipts=receipts))
     return {"contract":VERSION,"assets":result,"empty_direction":"not_observed_in_contract"}

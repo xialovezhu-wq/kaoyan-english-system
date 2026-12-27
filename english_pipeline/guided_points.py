@@ -2,6 +2,7 @@
 from datetime import datetime, timezone
 import os
 import re
+import unicodedata
 from uuid import uuid4
 
 from .reading_writing_tasks import anchor, check, checked_id, task_contract
@@ -194,6 +195,19 @@ def current_question(g):
     return next(q for q in g["questions"] if q["id"]==g["current_question"])
 
 
+def _check_recall_cue(text, targets, point):
+    """A Chinese writing prerequisite asks for one chunk without giving its wording."""
+    cue = unicodedata.normalize("NFKC", text).strip()
+    check(len(targets) == 1 and re.search(r"[\u3400-\u9fff]", cue)
+          and not re.search(r"[\r\n;\u2028\u2029]|[。!?](?!$)|[a-zA-Z]+\s+[a-zA-Z]+", cue),
+          "Recall requires a single Chinese cue for one unresolved condition")
+    target = point.get("reading_target", {})
+    forms = [r.get("form") for r in (target, *target.get("additional_targets", []))]
+    forms.extend(r.get("span") for r in target.get("theme_items", []))
+    check(not any(form and re.search(r"(?<![a-z])" + re.escape(form) + r"(?![a-z])", cue, re.I)
+                  for form in forms), "Recall cue discloses the selected expression")
+
+
 def state_view(s):
     m=s["micro"];g=m["guided"];p=m["task"]["course_point"];q=current_question(g)
     last=g["decisions"][-1] if g["decisions"] else None
@@ -380,6 +394,12 @@ def decide(m,s,posted,event):
         check(isinstance(targets,list) and targets and set(targets)<=set(missing),"next question must target an unresolved condition")
         follow=dict(id=uuid4().hex,purpose=n.get("purpose","prerequisite" if action=="scaffold" else "parent_output"),created_at=event["at"],text=line(n["question"],"one next task"),criteria=targets,reason=reason,
                     expected=line(n["expected"],"expected evidence"),source_response=d["id"],status="planned")
+        check(follow["purpose"] in PURPOSES,"invalid follow-up purpose")
+        if (action == "scaffold" or follow["purpose"] == "prerequisite") and p["target_kind"] != "reading_judgment":
+            check(object_sha256(m["task"]) == s["source_version"], "The writing task changed during review")
+            if re.search(r"[\u3400-\u9fff]", m["task"]["prompt"]):
+                _check_recall_cue(follow["text"], targets, p)
+                follow["purpose"] = "prerequisite"
         if len(g["decisions"])>=1:
             prev=g["decisions"][-1]
             # A broad criterion can remain open for a different reason. Require a change of support
@@ -388,7 +408,6 @@ def decide(m,s,posted,event):
                       d["sha256"]==prev["binding"]["response_sha256"] or follow["text"]==current["question"])
             if repeated and set(targets)==set(prev["unresolved"]):
                 check(strategy!=prev["strategy"] and follow["text"]!=current["question"],"repeat difficulty requires a different scaffold")
-        check(follow["purpose"] in PURPOSES,"invalid follow-up purpose")
         g["questions"].append(follow);g["current_question"]=follow["id"]
         g["return_to_point"]=p["lesson_point_id"] if action=="scaffold" else None
     else:

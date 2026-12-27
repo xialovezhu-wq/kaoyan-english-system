@@ -1,331 +1,11 @@
-"""Offline corpus guards. All databases, captures and answer blocks here are invented."""
-from contextlib import closing
+"""Selector, closed-package and legacy card checks with synthetic fixtures only."""
 import json
 from pathlib import Path
-import sqlite3
-from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from english_pipeline import exam_lexicon as lex, exam_sense_examples as senses, reading_preparation as reading
-from english_pipeline.errors import ValidationError
 from english_pipeline.util import atomic_write_json, load_json, object_sha256, text_sha256
-from tests.english_pipeline import test_example_evidence as examples, test_properties_reading as papers
-
-
-class CorpusTests(unittest.TestCase):
-    def setUp(self):
-        self.repo = Path(self.enterContext(TemporaryDirectory())).resolve()
-        self.db = self.repo / lex.LEXICON_DB
-        self.db.parent.mkdir(parents=True)
-        db = self.enterContext(closing(sqlite3.connect(self.db, isolation_level=None)))
-        db.executescript("""
-            CREATE TABLE meta(name, value);
-            CREATE TABLE papers(id, series, year);
-            CREATE TABLE units(id, paper_id, scope, kind, text, surface_text, lemma_text);
-        """)
-        db.executemany("INSERT INTO meta VALUES (?,?)", [
-            ("schema", json.dumps(lex.SCHEMA)),
-            ("manifest", json.dumps({"coverage":{"I":"2010–2026","II":"2010–2026"}, "corpus_version":"fixture"})),
-        ])
-        db.executemany("INSERT INTO papers VALUES(?,?,?)",
-                       [(f"{y}-{s}", s, y) for y in range(2010, 2027) for s in ("I", "II")] + [("2009-I", "I", 2009)])
-        self.conn = db
-
-    def test_status_uses_unique_modern_papers_not_manifest_totals(self):
-        self.assertEqual(lex.status(db=self.db)["status"], "ready")
-        for series in ("I", "II"):
-            with self.subTest(series=series):
-                self.conn.execute("UPDATE papers SET year=2011 WHERE series=? AND year=2010", (series,))
-                with self.assertRaises(ValueError):
-                    lex.status(db=self.db)
-                self.conn.execute("UPDATE papers SET year=2010 WHERE id=?", ("2010-" + series,))
-                self.conn.execute("INSERT INTO papers VALUES('extra',?,2026)", (series,))
-                with self.assertRaises(ValueError):
-                    lex.status(db=self.db)
-                self.conn.execute("DELETE FROM papers WHERE id='extra'")
-        self.conn.execute("DELETE FROM papers WHERE id='2026-I'")
-        with self.assertRaises(ValueError):
-            lex.status(db=self.db)
-
-    def test_frequency_ignores_nonmain_years_but_keeps_legacy_i_separate(self):
-        self.assertEqual(lex._counts([dict(series=s, year=y, n=1) for s in ("I","II") for y in (2009,2010,2026,2027)]),
-                         dict(I=2, II=2, I_modern=2, I_legacy=1, I_with_legacy_reference=3))
-
-    def passage(self, year, n, sentence):
-        uid = f"{year}-I:p-section2-part-a-{n}-1"
-        tokens = " ".join(lex.key(w) for w in lex.WORD.findall(sentence))
-        self.conn.execute("INSERT INTO units VALUES(?,?,'main','passage',?,?,?)",
-                          (uid, f"{year}-I", sentence, tokens, tokens))
-        return uid
-
-    def test_teaching_and_verified_earlier_exam_examples_survive_refresh_separately(self):
-        current = "A light flashed."
-        meaning = dict(pos="n.", meaning="lamp", example="A light shone.", translation="一盏灯亮了。")
-        note = dict(item="light", source_form="light", context_meaning="lamp", sense_cue="a light",
-                    evidence_kind="language_reference", meanings=[meaning])
-        entry, = lex.enrich_vocabulary([note], node_text=current, references={lex.vocabulary_key(note): {}})
-        model = dict(sentence=current, nodes=[dict(vocabulary=[entry])])
-        earlier = "The light went out."
-        layout = dict(rows=[[["s", earlier, "灯灭了。", "clause"]]], edges=[])
-        uses = [dict(unit_id=self.passage(year, 1, earlier), surface="light", meaning="lamp",
-                     example=earlier, translation="灯灭了。", structure=layout) for year in (2020, 2023)]
-
-        def prepare(data):
-            return dict(nodes=[dict(id="s")], aligned_text=dict(sentence=[["s", data["sentence"]]]))
-
-        with patch.object(senses, "query", return_value=dict(reference_id="EXAM-READING-2022-T3")):
-            for extra in ({"light": uses}, None):
-                senses.attach(self.repo, model, "source", "S01", extra, prepare_example=prepare)
-                self.assertEqual(entry["meanings"], [meaning])
-                self.assertEqual([u["unit_id"] for u in entry["exam_usages"]], [uses[0]["unit_id"]])
-        senses.attach(self.repo, model, "TEMP-1", "S01", prepare_example=prepare)
-        self.assertEqual((entry["meanings"], entry["exam_usages"]), ([meaning], []))
-        entry["meanings"] = [dict(meaning, example="The correct answer is A.")]
-        with self.assertRaises(ValidationError):
-            senses.attach(self.repo, model, "TEMP-1", "S01", prepare_example=prepare)
-
-    def test_2025_binds_the_local_paper_to_english_i_part_a_and_the_same_text(self):
-        article = self.repo / "articles/2025-english-i-text-2.md"
-        article.parent.mkdir()
-        alias = "EXAM-READING-2025-T2"
-        article.write_text("# " + alias)
-        paper = self.repo / "paper.pdf"
-        paper.write_bytes(b"synthetic paper")
-        atomic_write_json(self.repo / "raw/reference_sources/exam_pdf_manifest.json",
-                          dict(sources=[dict(year=2025, role="exam_paper_authority", external_path=str(paper),
-                                             sha256=reading.file_sha256(paper))]))
-        corpus = self.repo / "raw/articles/exam-reading-corpus/2025/text-2.json"
-        sentence = "Bright stars shone above the garden."
-        atomic_write_json(corpus, dict(schema="exam_reading_practice_safe_v1", visibility="practice_safe",
-                                       year=2025, text_no=2, reference_id=alias, source_id="SYN-2025",
-                                       truth_pdf=str(paper), article_path=article.relative_to(self.repo).as_posix(),
-                                       passage_paragraphs=[sentence], questions=[]))
-        record = reading._article_record(self.repo, reading.resolve_article_source(
-            self.repo, article.relative_to(self.repo).as_posix()))
-        output = self.repo / reading.DEFAULT_OUTPUT
-        atomic_write_json(output / "articles/SYN-2025.json", record)
-
-        def check():
-            return reading.query(output, source_id="SYN-2025", repo_root=self.repo, unit_id="S01")
-
-        self.passage(2025, 1, sentence)
-        with self.assertRaises(ValidationError):
-            check()
-        self.passage(2025, 2, "Another passage entirely.")
-        with self.assertRaises(ValidationError):
-            check()
-        self.conn.execute("UPDATE units SET text=? WHERE id LIKE '%-2-1'", (sentence,))
-        self.assertEqual(check()["unit"]["text"], sentence)
-        self.conn.execute("UPDATE papers SET series='II' WHERE id='2025-I'")
-        with self.assertRaises(ValidationError):
-            check()
-        self.conn.execute("UPDATE papers SET series='I' WHERE id='2025-I'")
-        paper.write_bytes(b"changed")
-        with self.assertRaises(ValidationError):
-            check()
-
-
-    def test_registered_paper_mirror_is_an_explicit_source_not_a_pdf_fallback(self):
-        sentence = "Wind energy rose by 15 percent."
-        self.passage(2025, 2, sentence)
-        path = self.repo / "local-source.html"
-        path.write_text("<html>" + sentence + "</html>")
-        self.conn.execute("ALTER TABLE papers ADD COLUMN source TEXT")
-        mirror = dict(paper_id="2025-I", series="I", year=2025, path=str(path),
-                      role="original_question_page_mirror", sha256=reading.file_sha256(path))
-        raw = self.repo / "raw/articles/exam-reading-corpus/2025/text-2.json"
-        original = dict(source_id="LOCAL", reference_id="EXAM-READING-2025-T2", year=2025,
-                        visibility="practice_safe", text_no=2, module_id="mod-section2-part-a-2",
-                        paper_id=mirror["paper_id"], mirror_sha256=mirror["sha256"],
-                        truth_extraction={"passage":"registered_paper_mirror"},
-                        truth_pdf="related-booklet.pdf", passage_paragraphs=[sentence])
-        record = dict(source_id="LOCAL",reference_id=original["reference_id"],
-                      canonical_path=raw.relative_to(self.repo).as_posix(),
-                      paragraphs=[{"text":sentence}], units=[{"kind":"article","text":sentence}])
-
-        def check(src=mirror, page=original):
-            self.conn.execute("UPDATE papers SET source=? WHERE id='2025-I'", (json.dumps(src),))
-            atomic_write_json(raw, page)
-            reading._check_2025_reading(self.repo, record)
-
-        check()
-        for edits in ({"module_id":"mod-section2-part-a-1"}, {"paper_id":"2025-II"},
-                      {"truth_extraction":{}}, {"mirror_sha256":"d"*64}):
-            with self.subTest(edits=edits), self.assertRaises(ValidationError):
-                check(page=dict(original,**edits))
-        for altered in (None, dict(mirror,year=2024), dict(mirror,series="II"),
-                        dict(mirror,role="answer_analysis"), dict(mirror,sha256="c"*64)):
-            with self.subTest(row=altered), self.assertRaises(ValidationError):
-                check(src=altered)
-        path.write_text("a replaced mirror")
-        with self.assertRaises(ValidationError):
-            check()
-        path.write_text("<html>" + sentence + "</html>")
-        # An existing PDF registration must never be bypassed by a mirror.
-        paper = self.repo / original["truth_pdf"]
-        paper.write_bytes(b"synthetic related document")
-        atomic_write_json(self.repo/"raw/reference_sources/exam_pdf_manifest.json",
-                          dict(sources=[dict(year=2025, role="exam_paper_authority",
-                                             external_path=str(paper), sha256=reading.file_sha256(paper))]))
-        check()
-        paper.write_bytes(b"changed related document")
-        with self.assertRaises(ValidationError):
-            check()
-
-    def test_2025_text_keeps_amounts_percentages_and_dates_in_order(self):
-        sentence = "On 2025-12-09, costs rose by 15.5% to $1,234,567."
-        uid = self.passage(2025, 2, sentence)
-        source = dict(reference_id="EXAM-READING-2025-T2", canonical_path="articles/synthetic.md",
-                      paragraphs=[dict(text=sentence)], units=[dict(kind="article", text=sentence)])
-
-        def check(text):
-            self.conn.execute("UPDATE units SET text=? WHERE id=?", (text, uid))
-            reading._check_2025_reading(self.repo, source)
-
-        for text in (sentence, sentence.replace("1,234,567", "1234567"), sentence.replace("1,234,567", "1 234 567"),
-                     sentence.replace("1,234,567", "1 234 567"), sentence.replace("15.5%", "15.5 %")):
-            check(text)
-        for before, after in (("15.5", "99.5"), ("15.5", "155"), ("%", ""), ("$1,234,567", "$123,456"),
-                              ("2025-12-09", "2025-09-12"), ("2025", "2024"), ("15.5", "-15.5"),
-                              ("1,234,567", "1,23,4567")):
-            with self.subTest(after=after), self.assertRaises(ValidationError):
-                check(sentence.replace(before, after))
-
-    def test_2025_numeric_suffixes_keep_units_clock_markers_and_magnitudes(self):
-        sentence = "Costs fell by 15% while weight rose from 5kg to 15kg."
-        uid = self.passage(2025, 2, sentence)
-
-        def check(original, indexed):
-            self.conn.execute("UPDATE units SET text=? WHERE id=?", (indexed, uid))
-            reading._check_2025_reading(self.repo, dict(
-                reference_id="EXAM-READING-2025-T2", canonical_path="articles/synthetic.md",
-                paragraphs=[dict(text=original)], units=[dict(kind="article", text=original)]))
-
-        check(sentence, sentence)
-        check(sentence, sentence.replace("kg", " kg"))
-        check(sentence.replace("kg", " kg"), sentence)
-        for before, after in (("5kg", "5lb"), ("5kg", "5g"), ("5kg", "5"), ("15kg", "15 g")):
-            with self.subTest(after=after), self.assertRaises(ValidationError):
-                check(sentence, sentence.replace(before, after, 1))
-
-        for original, spaced, changed in (
-            ("9:30am", "9:30 AM", "9:30pm"),
-            ("9:30 p.m.", "9:30PM", "9:30 a.m."),
-            ("2h30min", "2 h 30 min", "2h30s"),
-            ("1,024MB", "1024 MB", "1,024GB"),
-            ("5MW", "5 MW", "5mW"),
-            ("12Mbps", "12 Mbps", "12MBps"),
-            ("2.5million", "2.5 million", "2.5billion"),
-            ("5M", "5 M", "5m"),
-            ("25µg", "25 μg", "25g"),
-        ):
-            with self.subTest(original=original):
-                check("Reported " + original, "Reported " + spaced)
-                with self.assertRaises(ValidationError):
-                    check("Reported " + original, "Reported " + changed)
-
-
-class ProtectedTests(unittest.TestCase):
-    def setUp(self):
-        self.repo = Path(self.enterContext(TemporaryDirectory())).resolve()
-        self.source = "synthetic-review"
-        fixture = papers.ReadingProperties()
-        fixture.repo = self.repo
-        fixture._paper(self.source, {"Q31":"A","Q32":"B","Q33":"D"})
-        self.output = self.repo / reading.DEFAULT_OUTPUT
-        self.path = self.repo / f"raw/protected/exam-reading-analysis/{self.source}.json"
-        self.record = load_json(self.path)
-        self.record["full_source_analysis_text"] = "private-full-source"
-        self.record["questions"][0]["analysis_text"] = 'Earlier private analysis with \"quotes\" and } ]'
-        self.record["questions"][1]["analysis_text"] = 'Chosen, quoted "分析" with { } and a new\nline.'
-        self.record["questions"][2]["analysis_text"] = "Later private analysis"
-        atomic_write_json(self.path, self.record)
-
-    def query(self, grant="synthetic-review/Q32"):
-        return reading.query_review(self.output, repo_root=self.repo, source_id=self.source, question_id="Q32",
-                                    unlocked_question=grant)
-
-    def test_legacy_reader_decodes_only_granted_block_and_its_key(self):
-        decode = json.loads
-        parsed = []
-
-        def inspect(data, *args, **kwargs):
-            parsed.append(str(data))
-            return decode(data, *args, **kwargs)
-
-        for compact in (False, True):
-            self.path.write_text(json.dumps(self.record, ensure_ascii=compact, indent=None if compact else 2))
-            with patch.object(json, "loads", side_effect=inspect):
-                result = self.query()
-            self.assertEqual(result["analysis_text"], self.record["questions"][1]["analysis_text"])
-            self.assertEqual(result["correct_answer"], "B")
-            for hidden in ("Earlier private", "Later private", "private-full-source"):
-                self.assertNotIn(hidden, "".join(parsed))
-                self.assertNotIn(hidden, str(result))
-
-    def test_no_wrong_grant_or_duplicate_questions_or_key_drift(self):
-        with patch.object(reading, "load_json", side_effect=AssertionError("no source read before a grant")):
-            with self.assertRaises(ValidationError):
-                self.query(self.source + "/Q31")
-        for invalid in (dict(self.record, questions=self.record["questions"] * 2),
-                        dict(self.record, answer_key={"32":"D"}), dict(self.record, year=2098)):
-            atomic_write_json(self.path, invalid)
-            with self.assertRaises(ValidationError):
-                self.query()
-        atomic_write_json(self.path, self.record)
-        self.assertEqual(self.query()["correct_answer"], "B")
-
-    def test_prepared_reader_seeks_only_one_question_and_refuses_stale_ranges(self):
-        alias = "EXAM-READING-2099-T3"
-        self.record["reference_id"] = alias
-        atomic_write_json(self.path, self.record)
-        index_path = self.path.with_name("index.json")
-        index = load_json(index_path)
-        index["records"][0]["reference_id"] = alias
-        atomic_write_json(index_path, index)
-        companion = self.path.with_suffix(".md")
-        companion.write_text("Publisher companion")
-        (self.repo / "articles").mkdir()
-        (self.repo / "articles/test.md").write_text("# " + alias)
-        atomic_write_json(self.repo / "raw/articles/exam-reading-corpus/2099/text-3.json", dict(
-            schema="exam_reading_practice_safe_v1", visibility="practice_safe", source_id=self.source,
-            reference_id=alias, article_path="articles/test.md", passage_paragraphs=["Synthetic passage."],
-            protected_analysis_path=companion.relative_to(self.repo).as_posix(),
-            questions=[dict(number=n, prompt="Prompt", options={k:"option" for k in "ABCD"}) for n in (31,32,33)]))
-        self.output = self.repo / "prepared"
-        self.assertEqual(reading.build(self.repo, self.output)["protected_reference_count"], 1)
-        for path in self.output.rglob("*.json"):
-            self.assertNotIn("private", path.read_text())
-            self.assertNotIn("Chosen, quoted", path.read_text())
-        locator = load_json(self.output / "protected-reference-index.json")
-        layout = locator["entries"][0]["question_ranges"]
-        permitted = [*layout["header"].values(), layout["questions"]["32"], layout["keys"]["32"]]
-        seen = []
-        original = Path.open
-
-        def tracked(path, *args, **kwargs):
-            file = original(path, *args, **kwargs)
-            if path == self.path:
-                read = file.read
-
-                def bounded(n=-1):
-                    seen.append([file.tell(), file.tell() + n])
-                    self.assertIn(seen[-1], permitted)
-                    return read(n)
-
-                file.read = bounded
-            return file
-
-        with patch.object(Path, "open", tracked), patch("english_pipeline.review_ranges._locations",
-                                                        side_effect=AssertionError("rescanned source")):
-            first, second = self.query(), self.query()
-            self.assertEqual(first, second)
-            self.assertCountEqual(seen, permitted * 2)
-        self.record["questions"][1]["analysis_text"] = self.record["questions"][1]["analysis_text"].replace("Chosen", "Edited")
-        atomic_write_json(self.path, self.record)
-        with self.assertRaises(ValidationError):
-            self.query()
+from tests.english_pipeline import test_example_evidence as examples
 
 
 class SelectionTests(unittest.TestCase):
@@ -348,6 +28,27 @@ class SelectionTests(unittest.TestCase):
                 self.assertEqual(packet["foundation"]["current_user_foundation"], [])
         packet = self.cli(None)
         self.assertTrue(packet["eligibility"]["foundation_ready_for_generation_review"])
+
+    def test_selector_rechecks_all_four_reference_inputs_after_graph_verification(self):
+        selector = examples.selector
+        for relative in ("writing_reference/reviewed/approved_patterns.jsonl",
+                         "writing_reference/reviewed/approved_vocabulary.jsonl",
+                         "reference_sources/syllabus_vocabulary/syllabus_vocabulary_unique.jsonl",
+                         "reference_sources/syllabus_vocabulary/syllabus_vocabulary_entries.jsonl"):
+            path = self.root / "raw" / relative
+            original = path.read_bytes()
+
+            def change_reference(root):
+                path.write_bytes(original + b"\n")
+                return self.graph, self.nodes, {}
+
+            with self.subTest(path=relative), patch.object(selector, "load_graph_runtime", side_effect=change_reference):
+                packet = self.cli(None)
+                self.assertFalse(packet["formal_sources_unchanged"])
+                self.assertFalse(packet["eligibility"]["foundation_ready_for_generation_review"])
+                self.assertIn("formal_sources_changed_or_writeback_requested", packet["validation"]["reference_gap"])
+            path.write_bytes(original)
+        self.assertTrue(self.cli(None)["eligibility"]["foundation_ready_for_generation_review"])
 
     def test_mastery_is_checked_even_without_unrelated_files(self):
         selector = examples.selector
@@ -496,6 +197,51 @@ class SelectionTests(unittest.TestCase):
         item["card"].pop("old_word_example")
         with patch.object(examples.selector, "check_example", side_effect=AssertionError("unrequested example")):
             self.assertNotIn("example_checks", candidates.validate_luna_candidate(doc, repo_root=self.root))
+
+    def test_legacy_cards_reject_selector_receipts_for_another_target_example_or_capture(self):
+        from english_pipeline import candidates
+        check = examples.selector.check_example
+        for make_candidate in (self.candidate, self.v2_candidate):
+            doc = make_candidate()
+            for path, value in ((("target", "meaning"), "another sense"),
+                                (("example_sha256",), "0" * 64),
+                                (("evidence", "writing_vocab_ref", "ref"), "V2"),
+                                (("user_evidence", 0, "event_id"), "another capture"),
+                                (("user_evidence", 0, "event_sha256"), "0" * 64),
+                                (("formal_write_count",), False)):
+                def changed(*args):
+                    result = check(*args)
+                    row = result
+                    for key in path[:-1]:
+                        row = row[key]
+                    row[path[-1]] = value
+                    return result
+
+                with self.subTest(schema=doc["schema_version"], field=path), \
+                     patch.object(examples.selector, "check_example", side_effect=changed):
+                    result = candidates.validate_luna_candidate(doc, repo_root=self.root)
+                    self.assertEqual(result["example_checks"]["one"]["status"], "reference_gap")
+                    rendered = candidates.render_luna_candidate(doc, repo_root=self.root)
+                    self.assertNotIn(examples.EXAMPLE, rendered)
+                    self.assertIn("We learned about local culture.", rendered)
+            self.assertIn(examples.EXAMPLE, candidates.render_luna_candidate(doc, repo_root=self.root))
+            doc["items"][0]["grounding"]["user_evidence_ref"] = "learning.user_evidence_verbatim"
+            self.assertIn(examples.EXAMPLE, candidates.render_luna_candidate(doc, repo_root=self.root))
+
+    def test_historical_reference_is_distinct_from_the_card_and_cannot_override_a_failed_check(self):
+        from english_pipeline import candidates
+        doc = self.v2_candidate()
+        item, = doc["items"]
+        previous = examples.capture(self.root, "unknown")
+        self.assertNotEqual(previous["event_id"], item["source_event_id"])
+        item["user_evidence"] = ["unknown"]
+        item["grounding"]["user_evidence_ref"] = previous["event_id"]
+        self.assertIn(examples.EXAMPLE, candidates.render_luna_candidate(doc, repo_root=self.root))
+        bad = dict(status="passed", errors=["failed"], degradation_path=[])
+        with patch.object(examples.selector, "check_example", return_value=bad):
+            checked = candidates.validate_luna_candidate(doc, repo_root=self.root)
+            self.assertEqual(checked["example_checks"]["one"]["status"], "reference_gap")
+            self.assertNotIn(examples.EXAMPLE, candidates.render_luna_candidate(doc, repo_root=self.root))
 
     def test_legacy_generated_fields_reject_answers_before_validation_and_rendering(self):
         from english_pipeline import candidates

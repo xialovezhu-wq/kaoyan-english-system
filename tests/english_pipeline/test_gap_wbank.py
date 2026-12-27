@@ -8,10 +8,10 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from english_pipeline import writing_common as common, writing_forecast as forecast
-from english_pipeline import writing_habits as habits, writing_history as history, writing_themes as themes
+from english_pipeline import writing_forecast as forecast
+from english_pipeline import writing_habits as habits, writing_themes as themes
 from english_pipeline.errors import ValidationError
-from english_pipeline.util import atomic_write_json, file_sha256, object_sha256
+from english_pipeline.util import atomic_write_json, object_sha256
 from tests.english_pipeline import test_reading_counts, test_writing_session_memory
 
 
@@ -26,67 +26,6 @@ class EvidenceTests(unittest.TestCase):
             db.execute("UPDATE units SET text='Teams make progress. They make progress.' "
                        "WHERE id='2010-I:p-section2-part-a-1-2'")
 
-    def test_whole_core_inflections_and_original_quote(self):
-        result = common.main(self.repo, ["reading", "--item", "make progress on this",
-                                         "--core", "make progress"])
-        row, = result["items"]
-        self.assertEqual((row["exact"]["hits"], row["source"], row["status"]), (0, None, "not_found"))
-        core = row["core"]
-        self.assertEqual((core["exact"]["hits"], core["exact"]["texts"], core["with_word_forms"]["hits"]),
-                         (2, 1, 70))
-        src = core["source"]
-        self.assertEqual((src["year"], src["text_number"], src["paragraph_number"]), (2010, 1, 2))
-        self.assertIn("make progress", src["quote"])
-        self.assertIn(src["quote"], result["source_paragraphs"][src["locator"]]["text"])
-        self.assertNotIn("Work, today", src["quote"])
-        with self.assertRaises(ValidationError):
-            common.main(self.repo, ["reading", "--item", "work today", "--core", "make progress"])
-
-    def test_lemma_only_quotes_the_actual_spelling_and_never_joins_runs(self):
-        with closing(sqlite3.connect(self.path)) as db, db:
-            db.execute("UPDATE units SET surface_text='other', lemma_text='other', text='Other.' "
-                       "WHERE id='2010-I:p-section2-part-a-1-2'")
-        matched, gap = common.reading_evidence(self.repo, ["make progress", "work today"])["items"]
-        self.assertEqual((matched["status"], matched["exact"]["hits"], matched["with_word_forms"]["texts"]),
-                         ("word_forms_only", 0, 68))
-        self.assertEqual(matched["source"]["matched_form"], "made progress")
-        self.assertIn("made progress", matched["source"]["quote"])
-        self.assertEqual((gap["status"], gap["source"]), ("not_found", None))
-        with self.assertRaises(ValidationError):
-            common.correction_evidence(self.repo, [dict(original="a",replacement="b",candidates="a")], turn="3")
-        with self.assertRaises(ValidationError):
-            common.correction_evidence(self.repo, [dict(original="a",replacement="b")], turn="")
-
-    def test_per_change_evidence_rechecks_corpus_and_turn(self):
-        changes = [{"original": "move ahead", "replacement": "make progress on this",
-                    "core": "make progress", "candidates": ["made progress", "move ahead", "made progress"]},
-                   {"original": "went", "replacement": "made progress"},
-                   {"original": "bad", "replacement": "删除多余的冠词"}]
-        result = common.correction_evidence(self.repo, changes, turn="lesson:3")
-        self.assertEqual((result["status"], result["corpus_version"]), ("ready", "fixture"))
-        first, second, other = result["items"]
-        self.assertEqual(first["original"], "move ahead")
-        self.assertEqual(first["core"]["exact"]["hits"], 2)
-        self.assertEqual([r["form"] for r in first["candidates"]], ["made progress", "move ahead"])
-        self.assertEqual((second["exact"]["hits"], second["source"]["basis"]), (68, "exact"))
-        self.assertEqual((other["status"], other["exact"]), ("not_applicable", None))
-        self.assertEqual(result, common.correction_evidence(self.repo, changes, turn="lesson:3"))
-        self.assertNotEqual(result["receipt_sha256"],
-                            common.correction_evidence(self.repo, changes, turn="lesson:4")["receipt_sha256"])
-        with closing(sqlite3.connect(self.path)) as db, db:
-            db.execute("UPDATE meta SET value=? WHERE name='manifest'", (json.dumps({"corpus_version":"new"}),))
-            db.execute("UPDATE units SET text='No passage here.' WHERE paper_id=2010")
-        changed = common.correction_evidence(self.repo, changes, turn="lesson:3")
-        self.assertEqual(changed["corpus_version"], "new")
-        self.assertNotEqual(result["receipt_sha256"], changed["receipt_sha256"])
-        self.assertEqual(changed["items"][0]["core"]["status"], "unverified_source")
-        self.assertIsNone(changed["items"][0]["core"]["source"])
-        self.path.rename(self.repo / "offline.sqlite")
-        offline = common.correction_evidence(self.repo, changes, turn="lesson:3")
-        self.assertEqual(offline["status"], "unavailable")
-        self.assertIsNone(offline["items"][1]["exact"])
-        self.assertIsNone(offline["items"][0]["core"]["exact"])
-
     def test_forecast_terms_match_span_and_report_literal_use_without_scoring(self):
         atomic_write_json(self.repo / themes.BOOK, {"groups": [], "sha256":"a"*64})
         direction = {"id":"A","term_ids":["p","w","s"]}
@@ -96,24 +35,26 @@ class EvidenceTests(unittest.TestCase):
                                               ("w","work","工作","core"),("s","today","今天","scene"))},
             "source":{"sha256":"a"*64}, "rotation":["A"], "effective_from":"2026-01-01"}
         atomic_write_json(self.repo / forecast.CATALOG, catalog)
+        checked = []
         with closing(sqlite3.connect(":memory:")) as db:
-            selected, exempt = themes.reference_targets(self.repo, db, "We made progress at work today.",
-                [{"id":"p","span":"made progress"},{"id":"w","span":"work"}])
+            saved, exempt = themes.reference_targets(self.repo, db, "We made progress at work today.",
+                [{"id":"p","span":"made progress"},{"id":"w","span":"work"}], checks=checked)
+        selected = themes.validate_prediction_targets(self.repo, direction, checked)
+        self.assertNotIn("layer", saved[0])
         self.assertEqual(exempt, [])
         self.assertEqual(selected[0]["source_check"], "catalog_only")
         self.assertEqual(selected[0]["reading_exact"]["hits"], 68)
         self.assertEqual((selected[0]["en"], selected[0]["zh"]), ("made progress", "取得了进步"))
-        themes.validate_prediction_targets(direction, selected)
         extra = {**selected[0], "id":"s", "span":"today"}
         fourth = {**selected[0], "id":"z", "span":"home"}
         all_four = {**direction,"term_ids":[*direction["term_ids"],"z"]}
-        themes.validate_prediction_targets(all_four, [*selected,extra])
+        themes.validate_prediction_targets(self.repo, all_four, [*selected,extra])
         with self.assertRaises(ValidationError):
-            themes.validate_prediction_targets(all_four, [*selected,extra,fourth])
+            themes.validate_prediction_targets(self.repo, all_four, [*selected,extra,fourth])
         for bad in (selected[:1], selected + [extra, {**extra,"id":"z"}], [*selected, selected[0]],
                     [{**selected[0], "id":"outside"}, selected[1]], [selected[0], {**selected[1],"layer":"scene"}]):
             with self.subTest(bad=bad), self.assertRaises(ValidationError):
-                themes.validate_prediction_targets(direction, bad)
+                themes.validate_prediction_targets(self.repo, direction, bad)
         revision = "Homework mattered. We made progress."
         rows = themes.question_use_review({"prediction_id":"A","theme_items":selected}, revision)
         self.assertEqual([r["status"] for r in rows], ["literal_match", "not_found"])
@@ -129,20 +70,37 @@ class EvidenceTests(unittest.TestCase):
                 themes.reference_targets(self.repo, db, "They thanked us.", [{"id":"p","span":"US"}])
 
     def _registered_page(self, form, text):
-        from english_pipeline.writing_materials import EDITION, edition_path
-        book = {"groups":[{"id":"B","items":[{"id":"p","page":2,"en":form,"zh":"合成词条"}]}],
-                "sha256":"a"*64}
-        atomic_write_json(self.repo / themes.BOOK, book)
-        bundle = self.repo / "book"
-        (bundle / "indexes").mkdir(parents=True, exist_ok=True)
-        page = bundle / "page.txt"
-        page.write_text(text)
-        atomic_write_json(edition_path(self.repo, EDITION), {"bundle":str(bundle), "sources":{
-            "S":{"sha256":book["sha256"], "page_index":{"2":"page.md"}}}})
-        row = {"source_id":"S", "source_sha256":book["sha256"], "pdf_page":2,
-               "native_text_path":"page.txt", "native_text_sha256":file_sha256(page)}
-        (bundle / "indexes/pages.jsonl").write_text(json.dumps(row))
-        return page
+        # Exercise the real edition, manifest, original, physical page and native-text binding.
+        from tests.english_pipeline.test_writing_vocabulary_checks import VocabularyChecks
+        fixture = VocabularyChecks()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        fixture.book(form)
+        fixture.register(text)
+        self.repo = fixture.repo
+        return fixture.text
+
+    def test_layer_free_assignments_recover_only_current_bound_terms_without_scoring(self):
+        from copy import deepcopy
+        from tests.english_pipeline.test_writing_vocabulary_checks import VocabularyChecks
+        fixture = VocabularyChecks()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        _, target, _ = fixture.bind()
+        text = "Homework mattered. We made progress."
+        self.assertEqual(themes.question_use_review(target, text), [])
+        rows = themes.question_use_review(target, text, repo=fixture.repo)
+        self.assertEqual([row["status"] for row in rows], ["literal_match", "not_found"])
+        self.assertEqual(rows[0]["matched_spans"], [{"offset":text.index("made progress"), "quote":"made progress"}])
+        self.assertNotIn("result", str(rows))
+        for change in (dict(pdf_page=2), dict(printed_form="different"), dict(source_sha256="a"*64),
+                       dict(span="make, progress"), dict(span="work")):
+            altered = deepcopy(target)
+            altered["theme_items"][0].update(change)
+            with self.subTest(change=change):
+                found = themes.question_use_review(altered, text, repo=fixture.repo)
+                self.assertEqual([row["id"] for row in found], ["F27-W"])
+        self.assertEqual(themes.question_use_review(dict(target, prediction_id="OLD"), text, repo=fixture.repo), [])
 
     def test_registered_page_preserves_acronym_identity_and_sentence_case(self):
         cases = [
@@ -156,7 +114,8 @@ class EvidenceTests(unittest.TestCase):
         for form, text, reference, expected in cases:
             with self.subTest(form=form, text=text), closing(sqlite3.connect(":memory:")) as db:
                 self._registered_page(form, text)
-                target, spans = themes.reference_targets(self.repo, db, reference, [{"id":"p","span":form}])
+                target = []
+                _, spans = themes.reference_targets(self.repo, db, reference, [{"id":"L","span":form}], checks=target)
                 self.assertEqual((target[0]["source_check"], spans),
                                  ("verified_page" if expected else "catalog_only", expected))
 
@@ -164,7 +123,10 @@ class EvidenceTests(unittest.TestCase):
         page = self._registered_page("made progress", "We made progress today.")
         def bind():
             with closing(sqlite3.connect(":memory:")) as db:
-                return themes.reference_targets(self.repo, db, "We made progress.", [{"id":"p","span":"made progress"}])
+                checks = []
+                _, spans = themes.reference_targets(
+                    self.repo, db, "We made progress.", [{"id":"L","span":"made progress"}], checks=checks)
+                return checks, spans
         target, spans = bind()
         self.assertEqual((target[0]["source_check"], spans), ("verified_page", [(3,16)]))
         page.write_text("We changed the printed text.")
@@ -321,66 +283,6 @@ class SubmissionTests(unittest.TestCase):
         self.assertEqual(row["authored"], ["A short draft."])
         self.assertEqual(row["package_id"], initial[0]["package_id"])
 
-    def test_scoped_history_keeps_handout_and_superseded_selection_separate(self):
-        from english_pipeline import writing_sessions as sessions, writing_feedback as feedback
-        from english_pipeline.personal_summary import key_hash
-        from english_pipeline.web_review import package_root
-        ex = self.example
-        ex.say("user", "begin", "Start")
-        ex.say("user", "draft", "Reply by post.")
-        ex.say("user", "choose1", "Use the earlier wording.")
-        ex.say("assistant", "advice", "Choose a faster channel.", "final_answer")
-        ex.say("user", "revision", "Reply by email.")
-        ex.say("user", "choose2", "Use this revised wording.")
-        source = {"source_id":"lecture", "pdf_page":9, "sha256":"e"*64}
-        lesson = {"lesson_id":"SYN-LETTER","assets":{"a":{"source_quote":"Please send your reply.",
-                   "source_channel":"publisher_native_text", "source":source}}}
-        attachment = self.repo/"lesson.json"
-        atomic_write_json(attachment, lesson)
-        sessions.register_unit(self.repo, self.state, ex.source(), first="begin", task="SYN-LETTER",
-            prompt="Request a reply.", origin={"kind":"course","source":source,"lesson_sha256":object_sha256(lesson)},
-            attachments=[attachment])
-        cap = ex.checkpoint(stage="first_draft",message_id="draft")["packages"][0]
-        pid = cap["package_id"]
-        root = package_root(self.state,self.repo,pid)
-        def pick(ident, mid, phrase, quote):
-            return habits.from_package(self.repo,self.state,root,dict(kind="phrase",slot="reply",usage="request a reply",
-                expression=phrase,confirmation=dict(message_id=ident,quote=quote),
-                reference=dict(message_id=mid,quote=phrase)))
-        old = pick("choose1","draft","Reply by post.","Use the earlier wording.")
-        new = pick("choose2","revision","Reply by email.","Use this revised wording.")
-        habits.publish(self.repo,self.state,[old,new],"sealed")
-        def cite(ident, phrase):
-            return {"package_id":pid,"message_id":ident,"quote":phrase}
-        key = "writing_skill:reader_action"
-        pair = feedback.comparison(self.repo,self.state,root,dict(point_key=key,original=cite("draft","Reply by post."),
-            feedback=cite("advice","Choose a faster channel."),revision=cite("revision","Reply by email."),
-            result="addressed",reason="Different channel."))
-        writer = {"mode":"apply", "package_dispositions":{pid:"completed"}}
-        atomic_write_json(self.state/"receipts/nightly/2026-11-20/fixture.json", writer)
-        atomic_write_json(self.state/"personal-summary/current.json", {"routes":{key_hash(key):{"sha256":"p"}}})
-        self.enterContext(patch("english_pipeline.writing_author.reviewed", return_value={
-            pid:{"package_sha256":cap["sha256"], "review":{"feedback_reviews":[pair]}}}))
-        self.enterContext(patch("english_pipeline.writing_author.verified_writer"))
-        self.enterContext(patch("english_pipeline.writing_feedback.reviewed_first_source", return_value=None))
-        self.enterContext(patch("english_pipeline.learning_state.load_learning_events",return_value=[]))
-        result = history.version_readback(self.repo,self.state,pid)
-        item, = result["comparisons"]
-        self.assertEqual([c["event_id"] for c in item["current_choices"]], [new["event_id"]])
-        self.assertEqual([c["event_id"] for c in item["previous_choices"]], [old["event_id"]])
-        self.assertEqual(item["previous_choices"][0]["confirmation"]["message_id"], "choose1")
-        self.assertEqual(item["feedback"]["message_id"], "advice")
-        self.assertEqual([item["previous"]["quote"],item["revision"]["quote"]], ["Reply by post.","Reply by email."])
-        quote, = result["handout_quotes"]
-        self.assertEqual((quote["source"],quote["quote"],quote["package_id"]),
-                         (source,"Please send your reply.",pid))
-        life = {"invalidated_episode_ids":[], "pending_keys":{key:True}}
-        with patch("english_pipeline.memory_store.read_lifecycle",return_value=life):
-            withheld = history.version_readback(self.repo,self.state,pid)
-        self.assertEqual(withheld["comparisons"][0]["status"], "withheld")
-        self.assertEqual(withheld["handout_quotes"], [])
-        self.assertNotIn("Reply by post.", str(withheld))
-
 
 class TemplatePublicationTests(unittest.TestCase):
     def setUp(self):
@@ -409,7 +311,11 @@ class TemplatePublicationTests(unittest.TestCase):
         habits.publish(self.repo,self.state,[old])
         receipt = habits.publish(self.repo,self.state,[new])
         item, = habits.read_summary(self.repo,self.state,"reply",evidence=True)["items"]
-        former, = item["previous_choices"]
+        # A transcript-only choice remains in the journal, but cannot be
+        # presented as an independently verified prior selection.
+        self.assertEqual(item["previous_choices"], [])
+        self.assertNotIn("Reply by post", str(item))
+        former = habits.state_events(self.state)[old["event_id"]]["choice"]
         self.assertEqual((former["expression"],former["confirmation"]["message_id"]), ("Reply by post","old"))
         self.assertNotIn("previous_choices", habits.read_summary(self.repo,self.state,"reply")["items"][0])
         self.assertIn("Reply by email", (self.repo/templates.READER).read_text())

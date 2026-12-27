@@ -6,6 +6,8 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
+import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -75,6 +77,33 @@ def paths() -> dict:
             "writing_course_root": str(ROOT / "learning/writing-course-2027")}
 
 
+def pdf_pages(path: Path) -> int:
+    """Open the document and resolve a first page, without rendering or writing it."""
+    try:
+        from pypdf import PdfReader
+    except ImportError:
+        # The corpus preparation tools already use Poppler on machines without pypdf.
+        try:
+            result = subprocess.run(["pdfinfo", "-f", "1", "-l", "1", str(path.resolve())],
+                                    capture_output=True, timeout=15, env={**os.environ, "LC_ALL": "C"})
+        except subprocess.SubprocessError as exc:
+            raise ValueError("PDF reader unavailable") from exc
+        count = re.search(rb"(?m)^Pages:\s+([1-9]\d*)\s*$", result.stdout)
+        if result.returncode or not count or not re.search(rb"(?m)^Page\s+1 size:", result.stdout):
+            raise ValueError("PDF has no accessible first page")
+        return int(count[1])
+    try:
+        with path.open("rb") as stream:
+            reader = PdfReader(stream)
+            count = len(reader.pages)
+            if not count or not reader.pages[0].mediabox:
+                raise ValueError("PDF has no accessible first page")
+            return count
+    except Exception as exc:
+        # Parser errors vary with the damaged object (xref, trailer or page tree).
+        raise ValueError("PDF could not be opened") from exc
+
+
 def check() -> dict:
     locations = paths()
     resources = []
@@ -82,14 +111,14 @@ def check() -> dict:
     def read(path: Path, category: str, *, required=True):
         row = {"path": str(path), "category": category, "required": required}
         try:
-            if path.is_dir():
+            if category == "original_pdf" or path.suffix.lower() == ".pdf":
+                row.update(available=True, kind="file", pages=pdf_pages(path), bytes=path.stat().st_size)
+            elif path.is_dir():
                 next(path.iterdir(), None)
                 row.update(available=True, kind="directory")
             else:
                 with path.open("rb") as source:
-                    data = source.read(65536)
-                if path.suffix.lower() == ".pdf" and not data.startswith(b"%PDF-"):
-                    raise ValueError("PDF header missing")
+                    source.read(65536)
                 row.update(available=True, kind="file", bytes=path.stat().st_size)
         except (OSError, ValueError) as exc:
             row.update(available=False, error=type(exc).__name__)
