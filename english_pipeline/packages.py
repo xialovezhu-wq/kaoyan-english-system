@@ -1501,7 +1501,8 @@ def _resolve_evidence_refs(
         resolved_type: str
         resolved_role: str
         if document_name == "conversation.json":
-            if not isinstance(node, dict) or node.get("role") not in {"user", "assistant"}:
+            if (not re.fullmatch(r"/messages/\d+", fragment)
+                    or not isinstance(node, dict) or node.get("role") not in _MESSAGE_ROLES):
                 raise ValidationError(f"evidence_ref {index} message pointer must resolve to a complete message")
             role = node["role"]
             metadata = node.get("metadata", {})
