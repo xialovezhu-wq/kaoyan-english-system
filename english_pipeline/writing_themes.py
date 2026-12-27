@@ -8,6 +8,7 @@ import re
 import sqlite3
 
 from .errors import PipelineError, ValidationError
+from .answer_safety import contains_answer_signal
 from .util import LOCAL_ZONE, load_json
 from .writing_materials import COURSE
 from . import writing_theme_vocab as vocabulary
@@ -82,7 +83,7 @@ def validate_uses(repo, event, authored, checked_image=False):
     if not isinstance(uses, list) or not uses or w["stage"] not in {"first_draft","revision","transfer"}:
         raise ValidationError("讲义和预测练写只从本人的实际作答取证")
     catalog = items_by_id(vocabulary.apply_book(load_json(repo / BOOK), vocabulary.load_review(repo)))
-    forecasts = {p["id"] for p in load_json(repo / FORECASTS)["predictions"]}
+    forecasts = {p["id"] for p in load_json(repo / FORECASTS)["predictions"]} if (repo / FORECASTS).is_file() else set()
     forecast = writing_forecast.load(repo)
     if forecast:
         catalog.update(writing_forecast.vocabulary(forecast))
@@ -107,8 +108,10 @@ def validate_uses(repo, event, authored, checked_image=False):
             written = tokens(quote)
             if written in forms:
                 raise ValidationError("只写出目标词块时请记 fragment，并保留原题串句")
-            windows = [(form, written[i:i + len(form)]) for form in forms
+            windows = [(form, written[i:i + len(form)]) for form in forms if form
                        for i in range(len(written) - len(form) + 1)]
+            if not windows:
+                raise ValidationError("这句中尚未找到指定讲义词或搭配的实际使用：" + ident)
             if not any(form == window for form, window in windows):
                 with table(repo) as db:
                     if not any(all(same_form(db, a, b) for a, b in zip(form, window)) for form, window in windows):
@@ -127,17 +130,25 @@ def scheduled(plan, day, forecast=None):
     existing = rotation and rotation["from"] <= day.isoformat() <= plan["end"]
     if not existing and not latest:
         return None
-    index = (day - date.fromisoformat(rotation["from"])).days if existing else 0
+    start = date.fromisoformat(rotation["from"]) if rotation else None
     rounds = []
     for lag in [0, *(rotation or {}).get("review_after_days", [])]:
-        slot = index - lag
-        row = rotation["first_pass"][slot] if existing and 0 <= slot < len(rotation["first_pass"]) else {}
+        if type(lag) is not int or lag < 0:
+            raise ValidationError("复习间隔须是非负整数")
+        original = day - timedelta(days=lag)
+        slot = (original - start).days if start else -1
+        row = (rotation["first_pass"][slot] if rotation and original.isoformat() <= plan["end"]
+               and 0 <= slot < len(rotation["first_pass"]) else {})
         angles = row.get("predictions", [])
+        legacy = []
         if latest:
-            ident = writing_forecast.assigned(forecast, day - timedelta(days=lag))
+            ident = writing_forecast.assigned(forecast, original)
+            if lag and not ident:
+                legacy = angles
             angles = [ident] if ident else []
         if row or angles:
-            rounds.append({"days_since_introduction": lag, "groups": row.get("groups", []), "predictions": angles})
+            rounds.append({"days_since_introduction": lag, "groups": row.get("groups", []), "predictions": angles,
+                           **({"legacy_review":legacy} if legacy else {})})
     result = {"date": day.isoformat(), "rounds": rounds, "coach_entry": "themes day"}
     if latest:
         result.update(edition=forecast["edition"], primary_prediction=latest, parts=["A", "B"])
@@ -202,23 +213,126 @@ def progress(identifiers, rows, day):
     return result
 
 
+def image_by_number(images, number):
+    """Modern image IDs are independent of order. Only an entirely unnumbered edition is positional."""
+    if (type(number) is not int or number < 1 or not isinstance(images, list)
+            or not all(isinstance(row, dict) for row in images)):
+        return None
+    if not any("number" in row for row in images):
+        return images[number - 1] if number <= len(images) else None
+    indexed = {}
+    for row in images:
+        ident = row.get("number")
+        if type(ident) is not int or ident < 1 or ident in indexed:
+            return None
+        indexed[ident] = row
+    return indexed.get(number)
+
+
+def _materials(angle, materials):
+    """Resolve only links explicitly assigned to this angle, never a neighboring topic's image."""
+    def locator_only(row):
+        if isinstance(row, str):
+            return row if row.strip() and not contains_answer_signal(row) else None
+        if (not isinstance(row, dict) or row.get("answer_exposure") not in (None, "answer_free")
+                or row.get("visibility") in ("protected", "hidden_until_review", "protected_reference_only")):
+            return None
+        # This projection identifies a source. It never carries a model answer,
+        # a permission record, or an embedded lesson from the source catalog.
+        fields = ("source_id", "image", "url", "source_url", "sha256", "pdf_page",
+                  "source_pdf_page", "year", "title", "form", "credit")
+        link = {k:row[k] for k in fields if type(row.get(k)) in (str, int) and not contains_answer_signal(row[k])}
+        return link if any(isinstance(link.get(k), str) and link[k].strip()
+                           for k in ("source_id", "image", "url", "source_url")) else None
+
+    def assigned(field, locator, catalog):
+        if locator not in angle:
+            return locator_only(angle.get(field))
+        rows, ident = materials.get(catalog), angle[locator]
+        if isinstance(rows, dict) and isinstance(ident, str) and ident.strip():
+            return locator_only(rows.get(ident))
+        return None
+
+    image = angle.get("screenshot")
+    if "image_number" in angle:
+        record = image_by_number(materials.get("images"), angle["image_number"])
+        image = (locator_only(record) or {}).get("image")
+    linked = {"screenshot": locator_only(image) if isinstance(image, str) else None,
+              "recent_exam": assigned("recent_exam", "model_question", "exam_models"),
+              "real_example": assigned("real_example", "case", "cases")}
+    return {**linked, "material_status": {k:"linked" if v else "unavailable" for k, v in linked.items()}}
+
+
+def _prior_materials(out, rotation, introduced, legacy, materials, observed, status):
+    """Keep fixed review dates and unfinished work separate from the current assignment."""
+    outstanding = [k for k in introduced if not observed[k]["last_result"] or observed[k]["due"]] if status == "ready" else None
+    out["legacy_outstanding_predictions"] = outstanding
+    due = dict.fromkeys(k for row in rotation["rounds"] for k in row.get("legacy_review", []))
+    due.update(dict.fromkeys(outstanding or []))
+    available, unavailable = [], []
+    for ident in due:
+        row = legacy.get(ident)
+        if (not row or not isinstance(row.get("title"), str) or not row["title"].strip()
+                or row.get("answer_exposure") not in (None, "answer_free")
+                or row.get("visibility") in ("protected", "hidden_until_review", "protected_reference_only")
+                or contains_answer_signal(row.get("title"))):
+            unavailable.append(ident)
+            continue
+        locators = {k:row[k] for k in ("image_number", "model_question", "case")
+                    if type(row.get(k)) in (int, str) and not contains_answer_signal(row[k])}
+        available.append({"id":ident, "title":row["title"], **locators, **_materials(row, materials),
+                          "practice":observed.get(ident)})
+    out["legacy_review_materials"] = available
+    if unavailable:
+        out["legacy_unavailable_predictions"] = unavailable
+        out["legacy_review_status"] = "partial" if available else "unavailable"
+
+
 def coach_day(repo, state, day, *, detailed=False, group_id=None):
     review = vocabulary.load_review(repo)
     book = vocabulary.apply_book(load_json(repo / BOOK), review)
-    materials = load_json(repo / FORECASTS)
-    plan = load_json(repo / COURSE / "考前逐日计划.json")
     forecast = writing_forecast.load(repo)
     latest = writing_forecast.assigned(forecast, day)
+    # A current edition may be installed without the former screenshot book
+    # or its practice calendar. Never synthesize missing legacy assignments.
+    legacy_path, calendar = repo / FORECASTS, repo / COURSE / "考前逐日计划.json"
+    materials = load_json(legacy_path) if legacy_path.is_file() or not latest else {"predictions": []}
+    plan = load_json(calendar) if calendar.is_file() or not latest else {}
+    syllabus = plan.get("large_essay_themes") or {}
     rotation = scheduled(plan, day, forecast)
     groups = {g["id"]: g for g in book["groups"]}
     targets = items_by_id(book)
-    predictions = {r["id"]: r for r in materials["predictions"]}
+    legacy = {r["id"]: r for r in materials.get("predictions", [])}
+    first_pass = syllabus.get("first_pass", [])
+    if len(targets) != sum(len(g["items"]) for g in book["groups"]):
+        raise ValidationError("讲义条目编号重复，不能合并不同练写记录")
+    if syllabus:
+        group_ids = {gid for slot in first_pass for gid in slot["groups"]}
+        angle_ids = {pid for slot in first_pass for pid in slot["predictions"]}
+        if (len(groups) != len(book["groups"]) or group_ids != set(groups)
+                or len(legacy) != len(materials.get("predictions", []))
+                or (legacy_path.is_file() and angle_ids != set(legacy))):
+            raise ValidationError("作文轮练与已登记的讲义组、原预测方向不符")
+    start = date.fromisoformat(syllabus["from"]) if syllabus else day
+    # A calendar slot from the switch date onwards introduced the new topic.
+    # A displaced legacy ID on that date must never become overdue.
+    switch = date.fromisoformat(forecast["effective_from"]) if latest else day
+    last = date.fromisoformat(plan["end"]) if syllabus else day
+    past = first_pass[:max(0, min((day - start).days, (last - start).days + 1))]
+    introduced = dict.fromkeys(pid for slot in past[:max(0, (switch - start).days)] for pid in slot["predictions"])
+    predictions = forecast["directions"] if latest else legacy
     forecast_words = {}
     if latest:
-        predictions = forecast["directions"]
         forecast_words = writing_forecast.vocabulary(forecast)
     status, rows = verified_uses(state, day)
-    observed = progress([*targets, *predictions, *forecast_words], rows, day) if status == "ready" else {}
+    if latest and status == "ready":
+        # A verified pre-switch attempt remains evidence even if the old calendar is offline.
+        for row in rows:
+            if row["id"] in legacy and row["day"] < forecast["effective_from"]:
+                introduced.setdefault(row["id"], None)
+    if latest and set(introduced).intersection(predictions):
+        raise ValidationError("新旧预测方向编号重叠，无法核实练写归属")
+    observed = progress([*targets, *predictions, *forecast_words, *introduced], rows, day) if status == "ready" else {}
     if group_id:
         if group_id not in groups:
             raise ValidationError("未知讲义组：" + group_id)
@@ -249,17 +363,22 @@ def coach_day(repo, state, day, *, detailed=False, group_id=None):
                  for k, t in (targets | forecast_words).items()}
     used_forms = {f for k in form_keys if observed.get(k, {}).get("used_today") for f in form_keys[k]}
     from . import writing_templates as templates
-    if templates.enabled(repo, state):
-        bank = templates.prepare(repo, state)
-        selections = templates.selected_angles(repo, state, bank, angles, day.isoformat(), forecast=forecast, observed=observed)
+    if templates.enabled(repo, state) and legacy_path.is_file() and syllabus and (repo / templates.GUIDE).is_file():
+        bank = templates.preview(repo, state)
+        selections = templates.selected_angles(repo, state, bank, angles, day.isoformat(),
+                                                forecast=forecast if latest else None, observed=observed)
         for a in selections:
             a["themes"] = [t for t in a["themes"] if form_keys[t["id"]].isdisjoint(used_forms)]
             if "theme_words" in a:
                 a["theme_words"] = a["themes"]
-        out["template_bank"] = {**templates.overview(repo, state, bank), "selections": selections}
+        overview = templates.overview(repo, state, bank, include_forecast=bool(latest))
+        out["template_bank"] = {**{k:v for k,v in overview.items() if k not in ("path", "reader")},
+                                "selections": selections, "storage":"preview"}
         if latest:
             out["template_bank"].update(angles=len(predictions), coach_entry="themes bank --prediction " + latest)
-    example = plan["large_essay_themes"].get("guided_examples", {}).get(day.isoformat())
+    elif templates.enabled(repo, state):
+        out["template_bank_status"] = "unavailable"
+    example = syllabus.get("guided_examples", {}).get(day.isoformat())
     if not latest and example and all(form_keys[t["id"]].isdisjoint(used_forms) for t in example["reading_variant"]["theme_items"]):
         out["prepared_exercise"] = example
     if latest:
@@ -272,27 +391,28 @@ def coach_day(repo, state, day, *, detailed=False, group_id=None):
         for item in out["prediction_materials"]:
             item["theme_words"] = [t for t in item["theme_words"] if form_keys[t["id"]].isdisjoint(used_forms)]
             item["practice"] = observed.get(item["id"])
+            item.update(_materials(item, materials))
+        _prior_materials(out, rotation, introduced, legacy, materials, observed, status)
     else:
         out["prediction_materials"] = [{**predictions[k], "practice": observed.get(k),
-            "screenshot": materials["images"][predictions[k]["image_number"] - 1]["image"],
-            "recent_exam": materials["exam_models"][predictions[k]["model_question"]],
-            "real_example": materials["cases"][predictions[k]["case"]]} for k in angles]
-    start = date.fromisoformat(plan["large_essay_themes"]["from"])
-    scheduled_before = plan["large_essay_themes"]["first_pass"][:(day - start).days]
-    earlier = {s for slot in scheduled_before for s in slot["groups"] + slot["predictions"]}
+            **_materials(predictions[k], materials)} for k in angles]
+    earlier_groups = {gid for slot in past for gid in slot["groups"]}
+    earlier = set(introduced)
     if latest:
-        elapsed = (day - date.fromisoformat(forecast["effective_from"])).days
-        earlier.update(forecast["rotation"][:elapsed])
-    backlog = {}
+        earlier = set(forecast["rotation"][:(day - switch).days])
+    backlog, deferred = {}, {}
     for g in groups.values():
         selected = []
         overdue = []
         for item in g["items"]:
-            if not form_keys[item["id"]].isdisjoint(used_forms):
-                continue
             p = observed.get(item["id"])
-            if p and (p["due"] or (g["id"] in earlier and not p["last_result"])):
+            if p and (p["due"] or (g["id"] in earlier_groups and not p["last_result"])):
                 overdue.append(item["id"])
+            if not form_keys[item["id"]].isdisjoint(used_forms):
+                if p and not p["used_today"] and (p["due"] or not p["last_result"]) and (
+                        g["id"] in assigned or g["id"] in earlier_groups):
+                    deferred.setdefault(g["id"], []).append(item["id"])
+                continue
             if g["id"] in assigned and (p is None or not p["used_today"] and (not p["last_result"] or p["due"] or not p["sentence_days"])):
                 selected.append(item)
         if selected:
@@ -300,9 +420,10 @@ def coach_day(repo, state, day, *, detailed=False, group_id=None):
             entry["candidates"] = sorted(selected, key=lambda i: (i["kind"] != "E", i["id"]))
         if overdue:
             backlog[g["id"]] = overdue
-    out["outstanding_items"] = backlog if observed else None
+    out["outstanding_items"] = backlog if status == "ready" else None
+    out["deferred_today"] = deferred if status == "ready" else None
     out["outstanding_predictions"] = [k for k in predictions if k in earlier and
-        (not observed[k]["last_result"] or observed[k]["due"])] if observed else None
+        (not observed[k]["last_result"] or observed[k]["due"])] if status == "ready" else None
     return out
 
 
