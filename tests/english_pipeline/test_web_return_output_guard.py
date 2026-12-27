@@ -92,3 +92,84 @@ class ReturnOutputTests(unittest.TestCase):
             for name, path in self.paths.items():
                 if path != self.study:
                     self.assertEqual(result.read(name), self.payloads[name])
+
+    def test_completed_path_and_stream_are_identical_and_keep_the_callers_cursor(self):
+        output = self.root / "advice.zip"
+        self.assertIs(builder.build(self.study, self.advice, output, *self.optional), output)
+        expected = output.read_bytes()
+        stream = io.BytesIO()
+        self.assertIs(builder.build(self.study, self.advice, stream, *self.optional), stream)
+        self.assertFalse(stream.closed)
+        self.assertEqual(stream.tell(), len(expected))
+        self.assertEqual(stream.getvalue(), expected)
+        with (self.root / "named.zip").open("wb") as sink:
+            self.assertIs(builder.build(self.study, self.advice, sink, *self.optional), sink)
+            self.assertEqual(sink.tell(), len(expected))
+        self.assertEqual((self.root / "named.zip").read_bytes(), expected)
+        # The early advice-only snapshot has no snapshot_id or enhancement requirement.
+        legacy = str(self.root / "legacy.zip")
+        self.assertEqual(builder.build(self.study, self.advice, legacy), legacy)
+        _, entries = builder.read_archive(legacy)
+        self.assertEqual(entries["advice.json"], self.payloads["advice.json"])
+        self.assertEqual(set(entries), {"manifest.json", "advice.json"})
+
+    def test_post_close_substitution_cannot_report_success_even_with_a_valid_inventory(self):
+        target = self.root / "return.zip"
+        builder.build(self.study, self.advice, target, *self.optional)
+        original, members = builder.read_archive(target)
+        close = zipfile.ZipFile.close
+        for name in ("manifest.json", "advice.json", "web_conversation.json",
+                     "personal-summary-draft.json", "vocab-export-draft.json", "broken"):
+            changed = dict(members)
+            if name == "broken":
+                substitute = b"not a ZIP"
+            else:
+                changed[name] += b" "
+                if name != "manifest.json":
+                    inventory = builder.inventory({k: v for k, v in changed.items() if k != "manifest.json"})
+                    changed["manifest.json"] = json.dumps({**original, "files": inventory}).encode()
+                buffer = io.BytesIO()
+                with zipfile.ZipFile(buffer, "w") as replacement:
+                    for key, data in changed.items():
+                        replacement.writestr(key, data)
+                substitute = buffer.getvalue()
+                self.assertEqual(builder.read_archive(buffer)[1], changed)
+
+            def swap_finished(archive):
+                writing = archive.mode == "w" and archive.fp is not None
+                close(archive)
+                if writing:
+                    target.write_bytes(substitute)
+
+            with self.subTest(member=name), patch.object(zipfile.ZipFile, "close", swap_finished):
+                with self.assertRaises(ValueError):
+                    builder.build(self.study, self.advice, target, *self.optional)
+                self.assertEqual(target.read_bytes(), substitute)
+
+    def test_unverifiable_anonymous_output_is_refused_before_the_first_write(self):
+        for member in ("readable", "seekable"):
+            with self.subTest(member=member):
+                stream = io.BytesIO(b"original")
+                with patch.object(stream, member, return_value=False), self.assertRaisesRegex(
+                        ValueError, "support readback"):
+                    builder.build(self.study, self.advice, stream, *self.optional)
+                self.assertEqual(stream.getvalue(), b"original")
+                self.assertEqual(stream.tell(), 0)
+
+    def test_failed_stream_readback_preserves_the_post_write_position(self):
+        stream = io.BytesIO()
+        read = builder.read_archive
+        positions = []
+
+        def interrupted(target):
+            if target is stream:
+                positions.append(stream.tell())
+                stream.seek(0)
+                raise OSError("Synthetic interrupted read")
+            return read(target)
+
+        with patch.object(builder, "read_archive", interrupted), self.assertRaises(ValueError):
+            builder.build(self.study, self.advice, stream, *self.optional)
+        self.assertEqual(positions, [len(stream.getvalue())])
+        self.assertEqual(stream.tell(), positions[0])
+        self.assertFalse(stream.closed)
