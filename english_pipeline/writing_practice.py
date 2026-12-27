@@ -2,13 +2,14 @@
 import os
 from contextlib import nullcontext
 from datetime import datetime, timezone
+from types import SimpleNamespace
 from uuid import UUID, uuid4
 
 from . import writing_workspace as workspace
 from .errors import ValidationError
 from .reading_writing_tasks import (VERSION, anchor, check, completion, judge, metrics, observation,
                                     source_return, task_contract, SUPPORT)
-from .util import atomic_write_json, exclusive_lock, load_json, object_sha256, text_sha256
+from .util import LOCAL_ZONE, atomic_write_json, exclusive_lock, load_json, object_sha256, text_sha256
 
 
 def now():
@@ -24,6 +25,36 @@ def attempts(root, key):
     return latest
 
 
+def _checked_sentence(repo, task, source, foundation):
+    """Re-run the native selector. The tutor still judges the actual sentence in context."""
+    from scripts.select_bbdc_foundation import check_example
+    check(isinstance(foundation, dict) and isinstance(foundation.get("proposal"), dict),
+          "post-reading sentence practice needs its selected example and source references")
+    proposal = foundation["proposal"]
+    review = foundation.get("naturalness_check")
+    example = proposal.get("example")
+    check(isinstance(example, str) and example.strip() and isinstance(review, dict)
+          and review.get("status") == "passed" and review.get("example_sha256") == text_sha256(example)
+          and isinstance(review.get("reason"), str) and review["reason"].strip(),
+          "review naturalness for the exact proposed sentence")
+    args = SimpleNamespace(root=repo, today=datetime.now(LOCAL_ZONE).date().isoformat(),
+                           source_article=task["source_ref"]["source_id"], source_sentence=source["text"],
+                           mode=task["task_genre"] if task["task_genre"] in {"letter", "notice"} else "argumentative",
+                           max_old_words=8, max_patterns=6, max_writing_vocab=8, max_syllabus=8, max_sp=4,
+                           **{k: foundation.get(k, "") for k in ("item", "meaning", "pos", "theme", "user_wording", "user_evidence")})
+    check(all(isinstance(v, str) for v in (args.item, args.meaning, args.pos, args.theme,
+                                          args.user_wording, args.user_evidence)), "invalid selector context")
+    try:
+        checked = check_example(args, proposal)
+    except SystemExit as exc:
+        raise ValidationError("the post-reading selector or its source material is unavailable") from exc
+    check(checked["status"] == "pending_model_review" and not checked["errors"] and
+          checked["formal_sources_unchanged"] and checked["formal_write_count"] == 0,
+          "post-reading sentence is unavailable: " + ", ".join(checked["errors"]))
+    return dict(selector_status=checked["status"], example_sha256=review["example_sha256"],
+                evidence_sha256=object_sha256(checked["evidence"]), formal_write_count=0)
+
+
 def start(repo, root, key, request):
     if os.environ.get("KAOYAN_ENGLISH_MICRO_WRITING","on") == "off":
         return {"status":"disabled"}
@@ -34,10 +65,13 @@ def start(repo, root, key, request):
         if not request.get("reading_completed"):
             return {"status":"reading_in_progress"}
         completion(repo,ref,root)
-        source_return(repo,root,ref)
+        source = source_return(repo,root,ref)
     check(ref or spec["task_type"] == "genre" or spec["mode"] == "open", "reading or writing task context required")
     task = task_contract(spec)
     if ref and task["mode"] == "training":
+        # A legacy prompt without a proposed example needs no new evidence.
+        report = (_checked_sentence(repo, task, source, task["sentence_foundation"])
+                  if "sentence_foundation" in task else None)
         claim = root / "writing" / "reading-offers" / (object_sha256([ref["source_id"],ref["completion_id"]])+".json")
         with exclusive_lock(claim.with_suffix(".lock")):
             if claim.exists() and load_json(claim)["key"]!=key:
@@ -45,6 +79,8 @@ def start(repo, root, key, request):
             result=_start(root,repo,key,request,task,ref)
             if result["status"] in {"offered","already_offered"}:
                 atomic_write_json(claim,dict(key=key,attempt_id=result["attempt_id"]))
+            if report and result["status"] in {"offered", "already_offered"}:
+                result["sentence_check"] = report
             return result
     return _start(root,repo,key,request,task,ref)
 
@@ -231,6 +267,14 @@ def operate(repo, root, key, posted, *, coach=False, native=None):
         elif op=="feedback":
             check(draft and posted["target_skill_id"]==task["target_skill_id"] and posted["direction"].strip(),
                   "feedback needs one current target and a submitted draft")
+            if (posted.get("example") and task.get("source_ref") and task["mode"] == "training"
+                    and (task["task_genre"] == "sentence" or "sentence_foundation" in posted or "sentence_foundation" in task)):
+                foundation = posted.get("sentence_foundation", task.get("sentence_foundation"))
+                completion(repo, task["source_ref"], root)
+                source = source_return(repo, root, task["source_ref"])
+                checked = _checked_sentence(repo, task, source, foundation)
+                check(isinstance(posted["example"], str) and text_sha256(posted["example"]) == checked["example_sha256"],
+                      "example differs from the checked sentence")
             m["selected_draft"]=draft["id"]
             m["focus_anchor"]=anchor(draft,posted["anchor"])
             m["feedback"]={"id":eid,"anchor":anchor(draft,posted["anchor"]),"direction":posted["direction"],

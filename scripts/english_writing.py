@@ -279,6 +279,43 @@ def readback(repo,root,key,path):
         result["display"]=deliver(root,key,display,False)
     return result
 
+def _correction_batch(repo, root, key, expected, request):
+    """Read one ordered corpus batch. Only the ordinary note fields enter the lesson."""
+    notes = request.get("notes", [])
+    if not isinstance(notes, list) or not all(isinstance(n, dict) for n in notes):
+        raise ValidationError("invalid writing notes")
+    if request["stage"] not in {"guided", "review"} or not any(n.get("corrections") for n in notes):
+        return notes, None
+    from english_pipeline import writing_common
+    current = ws.current(root, key)
+    if (current.get("entity_key") != key or current.get("status") != "active" or current.get("micro")
+            or type(expected) is not int or current["revision"] != expected):
+        raise ValidationError("revision_conflict")
+    public, changes = [], []
+    for note in notes:
+        if "corrections" not in note:
+            public.append(note)
+            continue
+        if not isinstance(note["corrections"], list):
+            raise ValidationError("invalid corrections")
+        visible = []
+        for row in note["corrections"]:
+            if not isinstance(row, dict) or not all(isinstance(row.get(k), str) and row[k].strip()
+                                                    for k in ("original", "replacement")):
+                raise ValidationError("invalid correction")
+            changes.append(row)
+            visible.append({k:v for k,v in row.items() if k not in {"core", "candidates"}})
+        public.append({**note, "corrections":visible})
+    turn = f"{key}:{expected + 1}"
+    report = writing_common.correction_evidence(repo, changes, turn=turn)
+    if (report.get("turn") != turn or report.get("scope") != writing_common.READING_SCOPE
+            or report.get("receipt_sha256") != object_sha256({k:v for k,v in report.items() if k != "receipt_sha256"})
+            or [(r["original"], r["replacement"]) for r in report["items"]] !=
+               [(r["original"], r["replacement"]) for r in changes]):
+        raise ValidationError("correction evidence does not match the requested revision")
+    return public, report
+
+
 def run(args):
     if args.action == "today":
         from english_pipeline.writing_plan import current_plan
@@ -439,9 +476,12 @@ def run(args):
         state = ws.resume(root,key)
     elif args.action=="update":
         req=json.load(sys.stdin)
-        state=ws.update(repo,root,key,args.revision,req["stage"],req.get("notes",[]),page_permission=req.get("page_permission"),
+        notes, evidence = _correction_batch(repo, root, key, args.revision, req)
+        state=ws.update(repo,root,key,args.revision,req["stage"],notes,page_permission=req.get("page_permission"),
                         practice=req.get("practice"),reading_variant=req.get("reading_variant"),training_chart=req.get("training_chart"))
         result={**coaching,"saved":metadata(state),"display":deliver(root,key,state,not getattr(args,"update_only",False))}
+        if evidence is not None:
+            result["correction_evidence"] = evidence
         result["figures"] = [{"sentence":n,"figure":note["figure"]} for n,note in enumerate(state.get("notes",[]),1)
                              if note.get("figure")]
         if state.get("reading_target"):

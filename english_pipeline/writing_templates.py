@@ -464,7 +464,7 @@ def projected_item(bank, row):
 def reference_blocks(repo, db, reference, prediction, phrases):
     """Bind actual English spans to prepared material. This is prep evidence, never a learner result."""
     from .writing_themes import same_form
-    bank = prepare(repo, repo / "intake")
+    bank = preview(repo, repo / "intake")
     requested = {key(p) for p in phrases if isinstance(p, str) and p.strip()}
     forecast = bank["predictions"].get(prediction, {"blocks": []})
     candidates = {b["form"]: {"prediction": prediction} for b in forecast["blocks"]}
@@ -503,6 +503,56 @@ def reference_blocks(repo, db, reference, prediction, phrases):
                 spans.append((start, end))
                 bound.append({**origin, "form": f, "span": reference[start:end], "reading_evidence": proof(bank, f)})
     return spans, bound
+
+
+def question_vocabulary(selection, *, handout=()):
+    """Compute an ordered coach list from the selected words, never from an entire textbook."""
+    rows = {}
+    def add(row, prediction=False):
+        en = row.get("en")
+        if (row.get("kind") == "S" or not isinstance(en, str) or len(en) > 200 or not en.strip()
+                or not isinstance(row.get("zh"), str) or not row["zh"].strip()):
+            return
+        form = key(en)
+        ident = row.get("id") or selection["id"] + ":" + form
+        exact = next((v for k, v in row.get("reading_exact", {}).items() if key(k) == form), None)
+        evidence = row.get("current_evidence", row.get("reading_evidence", []))
+        if isinstance(evidence, dict):
+            evidence = [evidence]
+        if exact is None:
+            exact = next((p["exact"] for p in evidence if p["form"] == form), None)
+        entry = rows.setdefault(form, {"id": ident, "en": en, "zh": row["zh"], "stars": 0,
+                                      "forecast_ids": [], "handout_ids": [], "exact_hits": None, "exact_texts": None})
+        if exact:
+            entry.update(exact_hits=exact["hits"], exact_texts=exact["texts"])
+        if not prediction:
+            stars = row.get("stars", 0)
+            if type(stars) is int and 1 <= stars <= 3:
+                entry["stars"] = max(entry["stars"], stars)
+        ids = entry["forecast_ids" if prediction else "handout_ids"]
+        if ident not in ids:
+            ids.append(ident)
+        if row["zh"] not in entry["zh"].split("／"):
+            entry["zh"] += "／" + row["zh"]
+
+    for aspect in selection.get("argument_aspects", []):
+        for row in aspect["items"]:
+            add(row)
+    for row in selection.get("theme_words", selection.get("blocks", [])):
+        add(row, prediction=True)
+    for row in selection.get("handout_themes", selection.get("themes", []) if "theme_words" not in selection else []):
+        add(row)
+    for row in handout:
+        en = row.get("en")
+        entry = rows.get(key(en)) if isinstance(en, str) and en.strip() and len(en) <= 200 else None
+        if entry and (row.get("id") in selection.get("theme_ids", []) or row.get("zh") in entry["zh"].split("／")):
+            add(row)
+    for row in rows.values():
+        star = ("", "讲义一星", "讲义二星", "讲义三星")[row["stars"]]
+        label = "预测配词" if row["forecast_ids"] else ""
+        row["label"] = " · ".join(filter(None, [star, label])) or "讲义星级未认定"
+    items = sorted(rows.values(), key=lambda r: (r["stars"] != 3, not r["forecast_ids"], -r["stars"]))
+    return {"items": items, "revision": object_sha256(items)}
 
 
 def selected_angles(repo, state, bank, ids, day=None, *, forecast=None, observed=None):
