@@ -9,8 +9,8 @@ import re
 from .errors import ValidationError
 from .exam_lexicon import LEXICON_DB, WORD, connect, key
 from .util import atomic_write_json, bytes_sha256, exclusive_lock, file_sha256, load_json, object_sha256
-from .writing_common import (MIN_HITS, READING_PARAGRAPH, READING_SCOPE, _count_matches, _reading_index,
-                             _reading_paragraphs, reading_counts, source_version)
+from .writing_common import MIN_HITS, READING_PARAGRAPH, READING_SCOPE, reading_counts, source_version
+from .writing_candidate_evidence import MIN_TEXTS, enough_hits as _enough, template_comparison, usage_label
 from .writing_habits import EVIDENCE, KINDS, SUMMARY, current_projection, state_events
 from .writing_themes import BOOK, COURSE, FORECASTS, image_by_number
 from . import writing_theme_vocab as vocabulary
@@ -24,7 +24,6 @@ READER = Path("wiki/writing/个人作文模板.md")
 RECITATION = COURSE / "小作文考试背诵版.md"
 SLOT = re.compile(r"\[[^\]]*\]|\b(?:sb|sth|X|B)\b|\bA(?= (?:to B|and B|rising))")
 VERSION = "writing-template-bank/8"
-MIN_TEXTS = 2
 FUNCTION_WORDS = set("""a an the am is are was were be been being i he she it we you they them
     me him her us my our your their its his one's that this those these who which when how what
     to of for as at in on with by and or than from into over during above about toward towards so can could will
@@ -48,42 +47,10 @@ def language(text):
             "words": list(dict.fromkeys(w for p in parts for w in p if w not in FUNCTION_WORDS))}
 
 
-def _enough(row):
-    return row["hits"] >= MIN_HITS and row["texts"] >= MIN_TEXTS
-
-
 def frequent(row):
     """All-sense corpus totals cannot establish frequency in the intended use."""
     usage = row.get("same_use")
     return bool(usage and usage.get("sense") and usage.get("position") and _enough(usage))
-
-
-def _same_use(runs, lemmas, review):
-    """Review flags follow observed occurrences in paragraph order, including rejected senses."""
-    form, contexts = review["form"], review.get("contexts")
-    if not isinstance(contexts, dict):
-        raise ValidationError("逐段核对候选的义项与位置")
-    tokens = form.split()
-    patterns = [{w} | lemmas[w] if len(lemmas.get(w, ())) == 1 else {w} for w in tokens]
-    offsets, accepted, texts, exact = defaultdict(int), [], set(), 0
-    for passage, uid, pairs in runs:
-        for i in range(len(pairs) - len(tokens) + 1):
-            window = pairs[i:i + len(tokens)]
-            if not all(w in allowed or root in allowed for (w, root), allowed in zip(window, patterns)):
-                continue
-            rows, index = contexts.get(uid), offsets[uid]
-            if (not isinstance(rows, list) or index >= len(rows) or not isinstance(rows[index], list)
-                    or len(rows[index]) != 2 or any(type(b) is not bool for b in rows[index])):
-                raise ValidationError("同功能核定缺少本段的逐次义项或位置：" + uid)
-            offsets[uid] += 1
-            if all(rows[index]):
-                exact += [w for w, _ in window] == tokens
-                accepted.append({"unit_id": uid, "occurrence": index})
-                texts.add(passage)
-    if offsets.keys() != contexts.keys() or any(len(contexts[k]) != n for k, n in offsets.items()):
-        raise ValidationError("同功能核定与正文实际命中未逐项对齐")
-    return {"sense": review["sense"], "position": review["position"], "exact_hits": exact,
-            "hits": len(accepted), "texts": len(texts), "examples": accepted}
 
 
 @contextmanager
@@ -96,26 +63,15 @@ def _bank_corpus(repo, version):
 
 
 def compare_candidates(repo, reviews, *, corpus_version=None):
-    """Rank one coach-verified function. Read raw, merged and same-use counts independently."""
-    if (not isinstance(reviews, list) or not reviews or
-            any(not isinstance(row, dict) or any(not isinstance(row.get(k), str) or not row[k].strip()
-                for k in ("form", "sense", "position")) for row in reviews) or
-            len({(r["sense"], r["position"]) for r in reviews}) != 1):
-        raise ValidationError("候选须对应同一义项与句法位置")
-    normalized = [{**row, "form": key(row["form"])} for row in reviews]
-    if any(" ".join(WORD.findall(r["form"])) != r["form"] for r in normalized):
-        raise ValidationError("候选须是可以连续核对的英文词块")
-    forms = {w for r in normalized for w in [r["form"], *r["form"].split()]}
-    with _bank_corpus(repo, corpus_version) as source:
-        version = source_version(source)
-        if any(r.get("corpus_version", version) != version for r in normalized):
-            raise ValidationError("候选核定所用正文版本已变化")
-        runs, lemmas = _reading_index(_reading_paragraphs(source), exact=False)
-        bank = {"terms": _count_matches(runs, lemmas, forms, exact=False, all_contexts=False),
-                "exact_terms": _count_matches(runs, lemmas, forms, exact=True, all_contexts=False)}
-        rows = [{**proof(bank, r["form"], same_use=_same_use(runs, lemmas, r)), "corpus_version": version}
-                for r in normalized]
-    return sorted(rows, key=lambda r: tuple(-r["same_use"][k] for k in ("exact_hits", "hits", "texts")))
+    """Keep the template response shape while sharing the read-only comparison engine."""
+    version, bank, rows = template_comparison(repo, reviews, corpus_version=corpus_version)
+    result = []
+    for row in rows:
+        cores = [row["core"]] if "core" in row else []
+        usage = {k:v for k,v in row["same_use"].items() if k != "basis"}
+        item = proof(bank, row["form"], cores=cores, same_use=usage)
+        result.append({**item, "corpus_version":version, "review_binding":row["review_binding"]})
+    return result
 
 
 def proof(bank, form, *, cores=(), same_use=None):
@@ -129,8 +85,7 @@ def proof(bank, form, *, cores=(), same_use=None):
                   for w in dict.fromkeys(form.split()) if w in counts and w in literal}
     words = {w: r for w, r in components.items() if w not in FUNCTION_WORDS}
     if same_use is not None:
-        basis = ("真题常见" if frequent({"same_use": same_use}) else
-                 "真题有原例" if same_use["hits"] else "未见同功能用例")
+        basis = usage_label(same_use)
     elif literal[form]["hits"]:
         basis = "阅读正文原样命中，义项与位置待核"
     elif whole["hits"]:
