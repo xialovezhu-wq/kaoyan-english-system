@@ -14,7 +14,7 @@ import json
 import os
 import re
 import sys
-import tempfile
+
 import zipfile
 from datetime import datetime
 from pathlib import Path
@@ -32,7 +32,7 @@ from .packages import (validate_conversation_package, processed_package_sha256s,
                        create_conversation_package, validate_evidence_refs,
                        whole_article_unit_id)
 from .util import (LOCAL_ZONE, canonical_bytes, file_sha256, bytes_sha256, object_sha256,
-                   load_json, atomic_write_json, utc_now, exclusive_lock)
+                   load_json, utc_now, exclusive_lock)
 
 PACKAGE_ID = re.compile(r"^EN-PKG-(\d{8})-[A-F0-9]{16}$")
 SHA = re.compile(r"^[a-f0-9]{64}$")
@@ -378,6 +378,30 @@ def bundle(repo: Path, state: Path, *, date: str | None = None, source_id: str |
             "legacy_event_count": len(legacy), "formal_write_count": 0}
 
 
+def _verify_bundle_part(part: dict, group: list[dict], snapshot: dict, *, legacy_order: bool) -> None:
+    """Read the completed copy, binding its exact bytes and contents to the original selection."""
+    payload = Path(part["zip_path"]).read_bytes()
+    prompt = Path(part["prompt_path"]).read_bytes()
+    if bytes_sha256(payload) != part["zip_sha256"] or prompt != part["prompt"].encode("utf-8"):
+        raise ValidationError("collection ZIP or prompt readback differs")
+    try:
+        # Inspect the bytes just hashed, not a second open of a possibly changed file.
+        manifest, members = read_archive(io.BytesIO(payload))
+    except (ValueError, zipfile.BadZipFile) as exc:
+        raise ValidationError("collection ZIP member readback failed") from exc
+
+    def identities(records):
+        if not isinstance(records, list) or not all(isinstance(row, dict) for row in records):
+            return None
+        return [(row.get("package_id"), row.get("package_sha256"), row.get("study_date")) for row in records]
+
+    expected = sorted(group, key=lambda row: row["package_id"]) if legacy_order else group
+    if (manifest.get("bundle_id") != part["bundle_id"] or manifest.get("snapshot") != snapshot
+            or members.get("PART_PROMPT.txt") != prompt
+            or identities(manifest.get("packages")) != identities(expected)):
+        raise ValidationError("collection part identity, coverage or paired prompt differs")
+
+
 @cold_artifacts("bundle_parts")
 def bundle_parts(repo: Path, state: Path, *, date: str | None = None, source_id: str | None = None,
                  package_ids: list[str] | None = None, snapshot: dict[str, Any] | None = None,
@@ -463,6 +487,11 @@ def bundle_parts(repo: Path, state: Path, *, date: str | None = None, source_id:
               "package_count": len(actual), "part_count": len(parts), "parts": parts,
               "legacy_event_count": len(legacy), "formal_write_count": 0}
     jwrite(destination / "manifest.json", result)
+    # Reopen every part after the last collection write, including on a legacy retry.
+    if (destination / "manifest.json").read_bytes() != canonical_bytes(result):
+        raise ValidationError("collection manifest readback differs")
+    for part, group in zip(parts, groups, strict=True):
+        _verify_bundle_part(part, group, snapshot, legacy_order=legacy_order)
     return {**result, "manifest_path": str(destination / "manifest.json"),
             "web_project_url": os.environ.get("ENGLISH_WEB_PROJECT_URL")}
 
