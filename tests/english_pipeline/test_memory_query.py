@@ -78,6 +78,116 @@ class MemoryQueryTests(MemoryFixture):
         with self.assertRaisesRegex(ValidationError, "generation changed"):
             history_page(self.repo, self.state, offset=1, **args)
 
+    def test_review_history_reopens_page_documents_but_decodes_equal_text_once(self):
+        from collections import Counter
+        from english_pipeline.review_history import history_page
+
+        for index in range(3):
+            record = copy.deepcopy(self.record)
+            record["key"] = f"word:page-{index}"
+            record["aliases"] = []
+            record["episodes"][0]["episode_id"] = f"E-PAGE-{index}"
+            self.raw_publish(record)
+        build_memory_projection(self.repo, self.state)
+        claims_path = self.state / "memory/claims.json"
+        claims_path.parent.mkdir(parents=True, exist_ok=True)
+        claims_path.write_bytes(canonical_bytes({"claims": {}}))
+        targets = {
+            (self.state / "personal-summary/current.json").resolve(),
+            claims_path.resolve(),
+        }
+        opens = Counter()
+        parses = 0
+        real_open = Path.open
+        real_parse = memory_query._PageJsonCache._parse
+
+        def open_doc(path, *args, **kwargs):
+            if path.resolve() in targets:
+                opens[path.name] += 1
+            return real_open(path, *args, **kwargs)
+
+        def parse(cache, raw, path):
+            nonlocal parses
+            parses += 1
+            return real_parse(cache, raw, path)
+
+        with patch.object(Path, "open", open_doc), patch.object(
+            memory_query._PageJsonCache, "_parse", parse
+        ):
+            page = history_page(self.repo, self.state, limit=3)
+        self.assertEqual([point["key"] for point in page["points"]], [
+            "word:page-0", "word:page-1", "word:page-2"
+        ])
+        self.assertEqual(opens["current.json"], 3)
+        self.assertEqual(opens["claims.json"], 3)
+        self.assertEqual(parses, 2)
+
+    def test_page_json_cache_reparses_same_length_text_and_reuses_ordinary_json(self):
+        path = self.state / "memory/claims.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('{"claims":{"id":{"content":"old"}}}', encoding="utf-8")
+        cache = memory_query._PageJsonCache()
+        first = cache.load_json(path)
+        second = cache.load_json(path)
+        self.assertIs(first, second)
+        self.assertIsInstance(second["claims"], dict)
+        self.assertEqual(second["claims"]["id"]["content"], "old")
+        path.write_text('{"claims":{"id":{"content":"new"}}}', encoding="utf-8")
+        self.assertEqual(path.stat().st_size, len('{"claims":{"id":{"content":"new"}}}'))
+        third = cache.load_json(path)
+        self.assertEqual(third["claims"]["id"]["content"], "new")
+
+    def test_page_json_cache_caps_utf8_bytes_not_unicode_character_count(self):
+        path = self.state / "memory/claims.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        content = "中" * (memory_query._PageJsonCache.MAX_BYTES // 3 + 32)
+        path.write_text(json.dumps({"claims": {"id": {"content": content}}},
+                                    ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+        cache = memory_query._PageJsonCache()
+        parses = 0
+        real_parse = memory_query._PageJsonCache._parse
+
+        def parse(cache_obj, raw, source):
+            nonlocal parses
+            parses += 1
+            return real_parse(cache_obj, raw, source)
+
+        with patch.object(memory_query._PageJsonCache, "_parse", parse):
+            cache.load_json(path)
+            cache.load_json(path)
+        self.assertGreater(path.stat().st_size, memory_query._PageJsonCache.MAX_BYTES)
+        self.assertEqual(parses, 2)
+
+    def test_page_json_cache_preserves_list_shape_for_answer_signal_recursion(self):
+        from english_pipeline.answer_safety import contains_answer_signal
+
+        path = self.state / "memory/claims.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            '{"claims":{"id":{"content":["correct answer is B"]}}}',
+            encoding="utf-8",
+        )
+        value = memory_query._PageJsonCache().load_json(path)
+        self.assertIsInstance(value["claims"]["id"]["content"], list)
+        self.assertTrue(contains_answer_signal(value["claims"]["id"]["content"]))
+        value["claims"]["id"]["content"].append("new")
+        self.assertEqual(value["claims"]["id"]["content"][-1], "new")
+
+    def test_page_json_cache_does_not_recursively_rewrite_deep_arrays(self):
+        path = self.state / "memory/claims.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        nested = "leaf"
+        for _ in range(530):
+            nested = [nested]
+        path.write_text(json.dumps({"claims": {"id": {"content": nested}}}), encoding="utf-8")
+        value = memory_query._PageJsonCache().load_json(path)
+        depth = 0
+        cursor = value["claims"]["id"]["content"]
+        while isinstance(cursor, list):
+            depth += 1
+            cursor = cursor[0]
+        self.assertEqual(depth, 530)
+
     def test_distinct_query_terms_beat_repeating_one_rare_term(self):
         self.record["teaching_hint"] = "alpha beta gamma 的不同证据。"
         self.publish()

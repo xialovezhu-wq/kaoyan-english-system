@@ -24,6 +24,70 @@ _PUBLICATION_ID = re.compile(r"EN-MEMORY-[A-F0-9]{24}")
 _QUESTION_IN_UNIT = re.compile(r"(?<![A-Z0-9])Q\d+(?![A-Z0-9])", re.I)
 
 
+class _PageJsonCache:
+    """Reopen and compare page inputs while reusing only equal parsed text."""
+
+    MAX_BYTES = 4 * 1024 * 1024
+    _PATHS = {("personal-summary", "current.json"), ("memory", "claims.json")}
+
+    def __init__(self) -> None:
+        self._entries: dict[Path, tuple[str, dict[str, Any]]] = {}
+        self._claims_path: Path | None = None
+        self._claims_raw: str | None = None
+        self._claims_groups: dict[str, dict[str, Any]] | None = None
+
+    def _parse(self, raw: str, path: Path) -> dict[str, Any]:
+        value = json.loads(raw)
+        if not isinstance(value, dict):
+            raise ValueError(f"expected JSON object: {path}")
+        return value
+
+    def load_json(self, path: Path) -> dict[str, Any]:
+        # Keep the open on every reader call. This preserves permission checks and
+        # catches same-size/same-stat replacements by comparing the exact text.
+        if path.parts[-2:] not in self._PATHS:
+            raise ValueError(f"page JSON cache path is unsupported: {path}")
+        is_claims = path.parts[-2:] == ("memory", "claims.json")
+        if is_claims and path != self._claims_path:
+            self._claims_path = path
+            self._claims_raw = None
+            self._claims_groups = None
+        try:
+            with path.open(encoding="utf-8", newline=None) as handle:
+                raw = handle.read()
+        except (OSError, UnicodeError):
+            if is_claims:
+                self._claims_raw = None
+                self._claims_groups = None
+            raise
+        raw_bytes = len(raw.encode("utf-8"))
+        if is_claims and raw_bytes > self.MAX_BYTES:
+            self._claims_raw = None
+            self._claims_groups = None
+        elif is_claims and raw != self._claims_raw:
+            self._claims_raw = raw
+            self._claims_groups = None
+        entry = self._entries.get(path)
+        if raw_bytes <= self.MAX_BYTES and entry is not None and raw == entry[0]:
+            return entry[1]
+        value = self._parse(raw, path)
+        if raw_bytes <= self.MAX_BYTES:
+            self._entries[path] = (raw, value)
+        else:
+            self._entries.pop(path, None)
+            if is_claims:
+                self._claims_raw = None
+                self._claims_groups = None
+        return value
+
+    def claims_by_point(self, claims: dict[str, Any]) -> dict[str, dict[str, Any]]:
+        if self._claims_raw is None:
+            return _claims_by_point(claims)
+        if self._claims_groups is None:
+            self._claims_groups = _claims_by_point(claims)
+        return self._claims_groups
+
+
 def _question_scope_matches(question_id: str, questions: list[str], units: list[str]) -> bool:
     # Older full-review packages use their first question as the file-level
     # label for a range of questions. That label establishes article scope only.
@@ -238,9 +302,10 @@ def _public_ref(audit: dict[str, Any], repo: Path, *, check_access: bool = True)
     return result
 
 
-def _load_claims(state: Path) -> dict[str, Any]:
+def _load_claims(state: Path, *, json_loader=None) -> dict[str, Any]:
+    loader = load_json if json_loader is None else json_loader
     try:
-        claims = load_json(state / "memory/claims.json").get("claims", {})
+        claims = loader(state / "memory/claims.json").get("claims", {})
     except (OSError, ValueError):
         return {}
     return claims if isinstance(claims, dict) else {}
@@ -278,7 +343,8 @@ def _claims(claims: dict[str, Any], key: str, episode_ids: set[str], lifecycle: 
             continue
         if safe and (claim.get("visibility") == "protected" or contains_answer_signal(claim.get("content"))):
             continue
-        result.append({name: claim[name] for name in
+        result.append({name: (list(claim[name]) if name == "evidence_episode_ids" and isinstance(claim[name], list)
+                             else claim[name]) for name in
                        ("claim_id", "content", "basis", "status", "evidence_episode_ids", "valid_from", "valid_to") if name in claim})
     return result
 
@@ -489,7 +555,8 @@ def query_memory_context(repo: Path, state: Path, *, keys: list[str] | None = No
                          candidate_keys: list[str] | None = None,
                          known_publication: str | None = None, diagram: bool = False,
                          article_container_id: str | None = None,
-                         include_evidence: bool = False) -> dict[str, Any]:
+                         include_evidence: bool = False,
+                         _page_cache: _PageJsonCache | None = None) -> dict[str, Any]:
     """Return evidence-bounded context. Missing indexes never trigger builds."""
     repo, state = repo.resolve(), state.resolve()
     keys = list(dict.fromkeys(normalize_key(key) for key in (keys or [])))
@@ -596,7 +663,8 @@ def query_memory_context(repo: Path, state: Path, *, keys: list[str] | None = No
             result["status"] = "unavailable" if result["unavailable"] else "not_found"
         return finish(result)
     try:
-        summary_index = load_json(state / "personal-summary/current.json")
+        json_loader = _page_cache.load_json if _page_cache is not None else load_json
+        summary_index = json_loader(state / "personal-summary/current.json")
         if summary_index.get("schema_version") != INDEX:
             raise ValueError("invalid current summary index")
     except (OSError, ValueError):
@@ -839,7 +907,9 @@ def query_memory_context(repo: Path, state: Path, *, keys: list[str] | None = No
             episode_ids = {e["episode_id"] for e in episodes}
             # Reuse the first eligible point's parse within this state-checked request.
             if receipt is None and claims is None:
-                claims = _claims_by_point(_load_claims(state))
+                loaded_claims = _load_claims(state, json_loader=json_loader)
+                claims = (_page_cache.claims_by_point(loaded_claims)
+                          if _page_cache is not None else _claims_by_point(loaded_claims))
             point = {"key": key, "summary_sha256": row["summary_sha256"], "retrieval_method": method,
                      "visibility": "protected" if protected else "answer_free", "audit": audit,
                      "claims": [] if claims is None else _claims(claims.get(key, {}), key, episode_ids, lifecycle, cutoff, not protected),
