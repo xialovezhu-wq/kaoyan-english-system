@@ -287,7 +287,7 @@ def apply(repo, root, ctx, data):
     return {**result, "status":"saved", "committed_ns":time.time_ns()}
 
 
-def public_blocks(section, binding, uid):
+def public_blocks(section, binding, uid, *, root=None):
     """Whitelist the public projection. No client-supplied stage/grant is consulted."""
     question = uid.startswith("Q")
     if not question and section["stage"] == "before_translation":
@@ -295,7 +295,7 @@ def public_blocks(section, binding, uid):
     blocks = []
     for block in section["blocks"]:
         role = block["role"]
-        if not visible_block(section, block):
+        if not visible_block(section, block, root=root):
             continue
         if role not in LABELS or question != (role in {"answer", "question_attempt", "question_language", "review_figure"}):
             continue
@@ -305,7 +305,8 @@ def public_blocks(section, binding, uid):
                 continue
         safe = {k:block[k] for k in ("id","role","actor","text","tab","hint_dependence","transcribed","reason","figure")
                 if k in block}
-        safe["label"] = LABELS[role]
+        safe["label"] = ("Initial reasoning" if role == "question_attempt" and not block.get("choice")
+                         else LABELS[role])
         if role == "comparison":
             safe["suggestions"] = [{k:s[k] for k in ("style","text","meaning_relation","basis")} for s in block["suggestions"]]
         blocks.append(safe)
@@ -341,7 +342,7 @@ def project(repo, root, key, *, since=None, epoch=None, meta_only=False):
                 # Older question records carry a scoped grant, not a sentence stage.
                 sec = {**sec, "stage": "before_translation"}
             item = dict(id=uid, paragraph_id=src.get("paragraph_id"), stage=sec["stage"],
-                        blocks=public_blocks(sec, article["binding"], uid))
+                        blocks=public_blocks(sec, article["binding"], uid, root=root))
             if visible:
                 item.update({k:src[k] for k in ("text","tabs") if k in src})
                 if sec.get("active_tab") in src.get("tabs", {}):
@@ -349,7 +350,8 @@ def project(repo, root, key, *, since=None, epoch=None, meta_only=False):
                 point = sec["stage"] == "direct_explanation" and sec.get("extent") == "point"
                 if sec.get("words") and not point and ("tabs" in src or sec["stage"] != "before_translation"):
                     item["words"] = [{k: w[k] for k in ("tab", "source_form", "context_meaning",
-                                                          "user_translation", "issue")} for w in sec["words"]]
+                                                          "user_translation", "issue")} for w in sec["words"]
+                                     if w.get("tab") not in sec.get("local_tabs", {})]
             changed.append(item)
         return {**meta, "service_version":SERVICE_VERSION, "active_unit_id":state["active_unit_id"],
                 "synthetic":key.startswith("SYN-"), "learning_evidence":False,

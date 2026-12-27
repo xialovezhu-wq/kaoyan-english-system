@@ -69,7 +69,10 @@ def _first_translation(messages, ref, original):
 
 def _direct_request(messages, ref, original):
     """A cited older instruction cannot override the learner's current turn."""
-    from .question_scope import _DECLINED_HINT, _INDEPENDENT, _asks_only_point, feedback_withheld, request_text
+    from .question_scope import (
+        _DECLINED_HINT, _HINT_WORD, _INDEPENDENT, _asks_only_point, authored_language_request,
+        feedback_withheld, request_text,
+    )
 
     quote, line = _excerpt(messages, ref, "user")
     current = next(row for row in reversed(messages) if row["role"] == "user")
@@ -80,13 +83,11 @@ def _direct_request(messages, ref, original):
     request = quote.replace(original, "")
     if (not any(quote in span for span in spans) or feedback_withheld(body, request)
             or _INDEPENDENT.search(_DECLINED_HINT.sub("", body)) or _asks_only_point(body, original)
+            or _HINT_WORD.search(_DECLINED_HINT.sub("", body))
             or re.search(r"(?:别|不要|不用|不必|无需|请勿).{0,12}(?:改写|润色|对比|比较)"
                          r"|\b(?:do not|don't|don’t|never|no)\s+(?:yet\s+)?(?:rewrite|rephrase|compare|"
                          r"(?:give|show|tell) (?:me )?(?:a |the )?rewrite)\b", body, re.I)
-            or not re.search(r"讲[一解讲下]|解[释析]|翻译|怎么译|译文|意思|改写|表达|对比|比较|润色|怎么理解"
-                             r"|\b(?:explain|explanation|translate|translation|rephrase|paraphrase|rewrite|compare|mean|means"
-                             r"|alternatives|help me understand|how (?:would|do) you say)\b",
-                             request, re.I)):
+            or not authored_language_request(body, request)):
         raise ValidationError("explicit_direct_explanation_required")
 
 

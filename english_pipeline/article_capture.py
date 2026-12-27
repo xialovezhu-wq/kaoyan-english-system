@@ -98,7 +98,7 @@ def article_attachments(root, source, selected, session, temporary, *, attachmen
                     continue
                 original = section.get("bound_original",{})
                 tab = uid.split("-",1)[1] if uid.startswith("Q") and "-" in uid else None
-                blocks = public_blocks(section,state["binding"],unit)
+                blocks = public_blocks(section,state["binding"],unit,root=root)
                 parts = []
                 for b in blocks:
                     stored = next(v for v in section["blocks"] if v["id"] == b["id"])
