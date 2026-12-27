@@ -14,8 +14,9 @@ from typing import Any
 
 from .errors import ValidationError
 from .exam_lexicon import LEXICON_DB, WORD, connect, key
+from .review_ranges import publisher_ranges, read_question
 from .sources import build_source_catalog, resolve_article_source, plain_practice_text
-from .util import atomic_write_json, bytes_sha256, canonical_bytes, exclusive_lock, file_sha256, load_json, object_sha256, text_sha256
+from .util import atomic_write_json, bytes_sha256, exclusive_lock, file_sha256, load_json, object_sha256, text_sha256
 
 
 SCHEMA = "english_reading_preparation_v1"
@@ -316,11 +317,17 @@ def expected_files(repo_root: Path, *, corpus_index=None) -> dict[str, Any]:
         source = _corpus_record(repo, binding, corpus_index)
         if source is not None:
             protected_path = repo / source["protected_analysis_path"]
-            protected_entries.append({"source_id": binding["source_id"], "reference_id": binding["reference_id"],
-                                      "protected_path": source["protected_analysis_path"],
-                                      "protected_sha256": (corpus_index.watch(protected_path) if corpus_index is not None
-                                                           else file_sha256(protected_path)),
-                                      "visibility": "protected", "ordinary_query_eligible": False})
+            entry = {"source_id": binding["source_id"], "reference_id": record["reference_id"],
+                     "protected_path": source["protected_analysis_path"],
+                     "protected_sha256": corpus_index.watch(protected_path),
+                     "visibility": "protected", "ordinary_query_eligible": False}
+            # The practice corpus traditionally points at the Markdown companion.
+            # Keep offsets only in the protected reference index, never in an article.
+            analysis = protected_path.with_suffix(".json")
+            if analysis.is_file() and analysis.resolve().is_relative_to((repo / "raw/protected/exam-reading-analysis").resolve()):
+                corpus_index.watch(analysis)
+                entry["question_ranges"] = publisher_ranges(analysis)
+            protected_entries.append(entry)
     index_core = {"schema_version": SCHEMA, "subject": "english", "visibility": "practice_safe",
                   "answer_exposure": "answer_free", "article_count": len(index_entries),
                   "exam_article_count": sum(e["reference_id"] is not None for e in index_entries),
@@ -633,12 +640,13 @@ def query_review(output: Path, *, repo_root: Path, source_id: str, question_id: 
                  unlocked_question: str, evidence_units: tuple[str, ...] = (),
                  source_hash: str | None = None, record_sha256: str | None = None) -> dict[str, Any]:
     """Return the indexed publisher analysis for one explicitly unlocked question."""
-    if not re.fullmatch(r"Q[1-9][0-9]*", question_id) or unlocked_question != f"{source_id}/{question_id}":
+    if (not isinstance(question_id, str) or not re.fullmatch(r"Q[1-9][0-9]*", question_id)
+            or unlocked_question != f"{source_id}/{question_id}"):
         raise ValidationError("review requires the matching source and explicitly unlocked question")
     article = query(output, source_id=source_id, repo_root=repo_root,
                     source_hash=source_hash, record_sha256=record_sha256)
     reference = article["reference_id"]
-    if not reference or not any(q["question_id"] == question_id for q in article["questions"]):
+    if not reference or sum(q["question_id"] == question_id for q in article["questions"]) != 1:
         raise ValidationError("no indexed exam question at this source and question ID")
     evidence = {}
     if evidence_units:
@@ -653,11 +661,32 @@ def query_review(output: Path, *, repo_root: Path, source_id: str, question_id: 
     if len(entries) != 1 or entries[0]["status"] != "preprocessed_complete":
         raise ValidationError("verified publisher analysis is unavailable for this source")
     entry = entries[0]
+    number = question_id[1:]
+    if "question_numbers" in entry and entry["question_numbers"].count(int(number)) != 1:
+        raise ValidationError("publisher index lacks an exact question block")
     path = (repo_root / entry["json_path"]).resolve()
     if not path.is_relative_to(protected.resolve()):
         raise ValidationError("invalid protected analysis path")
-    record = load_json(path)
+    ranges = None
+    locator = output / "protected-reference-index.json"
+    if locator.is_file():
+        catalog = load_json(locator)
+        digest = catalog.pop("index_sha256", None)
+        if (catalog.get("schema_version") != SCHEMA or catalog.get("visibility") != "protected_reference_only"
+                or catalog.get("ordinary_query_eligible") is not False or object_sha256(catalog) != digest):
+            raise ValidationError("invalid protected reference index")
+        matches = [row for row in catalog["entries"] if row.get("source_id") == article["source_id"]]
+        if len(matches) != 1:
+            raise ValidationError("missing or ambiguous protected source locator")
+        location, = matches
+        if "question_ranges" in location:
+            if (location["reference_id"] != reference or not isinstance(location["question_ranges"], dict)
+                    or (repo_root / location["protected_path"]).with_suffix(".json").resolve() != path):
+                raise ValidationError("protected question locator belongs to another source")
+            ranges = location["question_ranges"]
+    record = read_question(path, number, ranges)
     if (record.get("reference_id") != reference or record.get("analysis_id") != entry["analysis_id"]
+            or record.get("year") != entry.get("year", record.get("year"))
             or record.get("visibility") != "hidden_until_review"
             or record.get("extraction_status") != "preprocessed_complete"):
         raise ValidationError("publisher analysis does not match the indexed exam source")
@@ -666,21 +695,21 @@ def query_review(output: Path, *, repo_root: Path, source_id: str, question_id: 
                  and source["role"] == "answer_analysis_hidden_source"]
     if len(publisher) != 1 or publisher[0]["sha256"] != record.get("source_sha256"):
         raise ValidationError("publisher analysis differs from the registered PDF")
-    number = int(question_id[1:])
-    matches = [item for item in record["questions"] if item["question_number"] == number]
-    if len(matches) != 1:
-        raise ValidationError("publisher analysis lacks an exact question block")
-    question = matches[0]
+    question, = record["questions"]
     answer = question.get("correct_answer")
+    pages = question.get("analysis_source_pages")
+    page = question.get("answer_evidence_page")
     if (not str(question.get("verification_status", "")).startswith("source_verified")
-            or answer not in {"A", "B", "C", "D"} or record["answer_key"].get(str(number)) != answer
-            or not str(question.get("analysis_text", "")).strip()
-            or not question.get("analysis_source_pages")):
+            or answer not in ("A", "B", "C", "D") or record["answer_key"][number] != answer
+            or not isinstance(question.get("analysis_text"), str) or not question["analysis_text"].strip()
+            or type(page) is not int or page <= 0 or not isinstance(pages, list) or not pages
+            or any(type(p) is not int or p <= 0 for p in pages)):
         raise ValidationError("publisher answer or analysis lacks source verification")
     result = {
         "source_id": article["source_id"], "reference_id": reference, "question_id": question_id,
         "source_hash": article["source_hash"], "record_sha256": article["record_sha256"],
         "analysis_id": record["analysis_id"], "analysis_record_sha256": object_sha256(record),
+        "analysis_hash_scope": "question",
         "correct_answer": answer, "analysis_text": question["analysis_text"],
         "analysis_path": entry["json_path"], "analysis_source_pages": question["analysis_source_pages"],
         "answer_evidence_page": question["answer_evidence_page"], "source_sha256": record["source_sha256"],
