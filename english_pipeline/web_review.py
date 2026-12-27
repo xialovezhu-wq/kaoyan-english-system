@@ -1191,7 +1191,10 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0 if result.get("status") in {"READY", "PREPARED", "NOOP", "DRY_RUN_VALID", "COMPLETE", "ALREADY_COMPLETE", "APPROVED_FOR_PREPARATION"} else 2
     except (PipelineError, OSError, ValueError, KeyError, TypeError, zipfile.BadZipFile) as exc:
-        print(json.dumps({"status": "FAILED", "error": str(exc), "command": args.command}, ensure_ascii=False))
+        failure = {"status": "FAILED", "error": str(exc), "command": args.command}
+        if notes := getattr(exc, "__notes__", None):
+            failure["notes"] = notes
+        print(json.dumps(failure, ensure_ascii=False))
         return 2
 
 
