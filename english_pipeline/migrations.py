@@ -41,34 +41,45 @@ def migrate_capture_event(event: dict[str, Any]) -> tuple[dict[str, Any], list[d
     return effective, unique_mappings
 
 
-def write_migration_receipt(event_path: Path, migration_root: Path) -> tuple[Path, dict[str, Any]]:
-    event_path = event_path.resolve()
-    source = load_json(event_path)
-    if not isinstance(source, dict):
-        raise ValidationError("migration source event must be an object")
+def migration_receipt_identity(source: dict[str, Any], source_file_sha256: str) -> dict[str, Any]:
+    """Derive the immutable fields shared by the writer and exact read-only lookup."""
     effective, mappings = migrate_capture_event(source)
     semantic_identity = {
         "migration_version": MIGRATION_VERSION,
-        "source_event_file_sha256": file_sha256(event_path),
+        "source_event_file_sha256": source_file_sha256,
         "source_event_object_sha256": object_sha256(source),
         "effective_event_sha256": object_sha256(effective),
         "mappings": mappings,
     }
     content_address = object_sha256(semantic_identity)
-    receipt = {
-        "schema_version": "english_capture_migration_receipt_v1",
+    return {
+        **semantic_identity,
         "migration_id": "EN-MIG-" + content_address[:24].upper(),
         "content_address": content_address,
+        "effective_event": effective,
+    }
+
+
+def write_migration_receipt(event_path: Path, migration_root: Path) -> tuple[Path, dict[str, Any]]:
+    event_path = event_path.resolve()
+    source = load_json(event_path)
+    if not isinstance(source, dict):
+        raise ValidationError("migration source event must be an object")
+    identity = migration_receipt_identity(source, file_sha256(event_path))
+    receipt = {
+        "schema_version": "english_capture_migration_receipt_v1",
+        "migration_id": identity["migration_id"],
+        "content_address": identity["content_address"],
         "migration_version": MIGRATION_VERSION,
         "created_at": utc_now(),
         "source_event_id": source["event_id"],
         "source_event_path": str(event_path),
-        "source_event_file_sha256": semantic_identity["source_event_file_sha256"],
-        "source_event_object_sha256": semantic_identity["source_event_object_sha256"],
+        "source_event_file_sha256": identity["source_event_file_sha256"],
+        "source_event_object_sha256": identity["source_event_object_sha256"],
         "source_schema_version": source["schema_version"],
-        "mappings": mappings,
-        "effective_event": effective,
-        "effective_event_sha256": semantic_identity["effective_event_sha256"],
+        "mappings": identity["mappings"],
+        "effective_event": identity["effective_event"],
+        "effective_event_sha256": identity["effective_event_sha256"],
         "model_call_count": 0,
         "formal_write_count": 0,
     }

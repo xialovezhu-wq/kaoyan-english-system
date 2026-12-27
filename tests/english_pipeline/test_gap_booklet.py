@@ -1,8 +1,10 @@
 """Synthetic English paper, native article grants, and fake print/registry receipts only."""
+from contextlib import redirect_stdout
 from copy import deepcopy
 import io
 import json
 from pathlib import Path
+import sys
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
@@ -200,6 +202,172 @@ class LayoutTests(unittest.TestCase):
         spec["pages"].pop(0)
         with self.assertRaises(ValueError):
             render(spec)
+
+    def test_keys_are_typed_and_extra_illustrations_do_not_require_an_extra_question(self):
+        spec = booklet()
+        spec["pages"][0]["blocks"].pop()
+        spec["coverage"] = {"P1": ["W1", "S1"], "P2": ["W1"]}
+        self.assertEqual(render(spec).keys, {"W1": 2, "S1": 2})
+        for kind in ("diagrams", "term_key"):
+            spec = booklet()
+            spec["sentences"]["W1"] = spec["sentences"]["S1"]
+            spec["terms"]["W1"] = dict(zh="船", en="boats", help="复数")
+            spec["pages"][1]["blocks"][0] = dict(type=kind, ids=["W1"])
+            with self.subTest(kind=kind), self.assertRaises(ValueError):
+                layout.validate_spec(spec)
+        spec = booklet()
+        spec["pages"][1]["blocks"][-1] = dict(type="written_key", id="S1", text=TEXT)
+        with self.assertRaises(ValueError):
+            layout.validate_spec(spec)
+
+    def test_every_coverage_id_is_known_and_every_exercise_has_a_unit(self):
+        spec = booklet()
+        for coverage in (None, [], {}, {"P": "W1"}, {"P": []}, {"P": ["W1", None]},
+                         {"P": ["W1", "S1", "unknown"]}, {"P": ["W1"]}, {"P": ["W1", []]}):
+            spec["coverage"] = coverage
+            with self.subTest(coverage=coverage), self.assertRaises(ValueError):
+                layout.validate_spec(spec)
+        spec["coverage"] = {"P": ["W1"], "Q": ["S1", "W1"]}
+        layout.validate_spec(spec)
+        spec["pages"][0]["blocks"].pop()
+        spec["coverage"] = {"P": ["W1"], "Q": ["S1"]}
+        with self.assertRaises(ValueError):
+            layout.validate_spec(spec)
+
+    def test_unknown_blocks_and_missing_references_stop_before_the_canvas(self):
+        for block in (None, {}, {"type": []}, {"type": "mystery"}, {"type": "term_quiz", "ids": ["T2"]},
+                      {"type": "sentence_quiz", "ids": ["S2"]}):
+            spec = booklet()
+            spec["pages"][0]["blocks"].append(block)
+            with self.subTest(block=block), self.assertRaises(ValueError):
+                render(spec)
+        layout.new_canvas.assert_not_called()
+
+    def test_explicit_answers_and_verbatim_keys_do_not_belong_on_the_exercise_page(self):
+        for text in ("Q31: D", "正确答案是Ｄ", "Answer: B", "paper boats"):
+            spec = booklet()
+            spec["pages"][0]["blocks"].append(dict(type="note", text=text))
+            with self.subTest(text=text), self.assertRaises(ValueError):
+                layout.validate_spec(spec)
+        for ident in ("正确答案是D", "paper-boats", "paper_boats"):
+            spec = booklet()
+            for section in spec["pages"]:
+                section["blocks"][0]["id"] = ident
+            with self.subTest(ident=ident), self.assertRaises(ValueError):
+                layout.validate_spec(spec)
+
+    def test_matching_sentence_and_term_keys_cannot_be_used_as_prompts(self):
+        for field in ("cue", "zh"):
+            for text in (TEXT, "提示：PAPER  boats float", "请先核对：答案是D"):
+                spec = booklet()
+                spec["sentences"]["S1"][field] = text
+                with self.subTest(field=field, text=text), self.assertRaisesRegex(ValueError, "预先给出答案"):
+                    layout.validate_spec(spec)
+        for word, translation in (("toy boats", "toy boats"), ("toy boats", "抓住 toy boats 这个短语"),
+                                  ("boats", "boats"), ("boats", "请先核对：答案是D")):
+            spec = booklet()
+            spec["terms"]["T1"] = dict(en=word, zh=translation, help="复数")
+            for section, kind in zip(spec["pages"], ("term_quiz", "term_key")):
+                section["blocks"].append(dict(type=kind, ids=["T1"]))
+            with self.subTest(word=word, translation=translation), self.assertRaisesRegex(ValueError, "预先给出答案"):
+                layout.validate_spec(spec)
+        layout.new_canvas.assert_not_called()
+
+    def test_cover_and_exercise_annotations_are_checked_even_without_a_numbered_block(self):
+        for field in ("part", "title", "note"):
+            spec = booklet()
+            cover = page("封面")
+            cover[field] = "Q31: D"
+            spec["pages"].insert(0, cover)
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, "预先给出答案"):
+                layout.validate_spec(spec)
+        for field in ("text", "guide", "note", "label"):
+            for leak in ("请先核对：答案是D", "可直接写 paper boats", "可直接写 'paper boats'", "提示：Answer: B"):
+                spec = booklet()
+                blocks = spec["pages"][0]["blocks"]
+                if field in ("note", "label"):
+                    blocks.insert(0, dict(type=field, text=leak))
+                else:
+                    blocks[0][field] = leak
+                with self.subTest(field=field, leak=leak), self.assertRaisesRegex(ValueError, "预先给出答案"):
+                    layout.validate_spec(spec)
+
+    def test_partial_terms_unrelated_hints_and_post_exercise_notes_remain_available(self):
+        spec = booklet()
+        spec["pages"].insert(0, page("封面", dict(type="note", text="先做题，再翻页核对。")))
+        _, exercise, solution = spec["pages"]
+        exercise["note"] = "检查：答案是D吗？"
+        exercise["blocks"][0].update(text="Write a phrase.", guide="newspaper boats / paper boatswain")
+        spec["sentences"]["S1"]["cue"] = "Use boats as the subject."
+        spec["terms"]["T1"] = dict(en="boats", zh="小船的复数", help="复数")
+        exercise["blocks"].append(dict(type="term_quiz", ids=["T1"]))
+        solution.update(title="Q31: D", note="请先核对：答案是D")
+        solution["blocks"].insert(0, dict(type="note", text="可直接写 paper boats"))
+        solution["blocks"].append(dict(type="term_key", ids=["T1"]))
+        spec["pages"].append(page("答后核对", dict(type="note", text="请先核对：答案是D")))
+        book = render(spec)
+        self.assertEqual(book.keys, {"W1": 3, "S1": 3, "T1": 3})
+        printed = [call.args[2] for call in book.c.drawString.call_args_list]
+        self.assertIn("可直接写 paper boats", printed)
+        self.assertIn("请先核对：答案是D", printed)
+
+    def test_legacy_word_groups_instructions_and_explicit_chart_units(self):
+        spec = booklet()
+        sentence = spec["sentences"]["S1"]
+        sentence.update(rows=[[[TEXT, "纸船漂浮。", "主谓", {"float": "漂浮"}]]], edges=[])
+        spec["pages"][0]["blocks"][0].update(text="Write the phrase.", guide="Use two words.")
+        spec["pages"][0]["blocks"].append(dict(
+            type="chart", shape="bars", title="调查", basis="到场人数（%）",
+            labels=[2020, 2021], data=[["甲", [40, 60]]]))
+        book = render(spec)
+        self.assertIn("40%", [call.args[2] for call in book.c.drawCentredString.call_args_list])
+        chart = spec["pages"][0]["blocks"][-1]
+        chart["basis"] = "单位：人；口径：到场人数"
+        self.assertEqual(layout.chart_details(chart)[1:], ("", 60))
+        chart["basis"] = "到场人数"
+        with self.assertRaises(ValueError):
+            layout.chart_details(chart)
+        chart["unit"] = "percentage points"
+        self.assertEqual(layout.chart_details(chart)[1:], ("", 60))
+        chart.update(unit="%", shape="pie", data=[["甲", 100]], basis={"甲": []})
+        with self.assertRaises(ValueError):
+            layout.chart_details(chart)
+        for malformed in (None, {"甲": 1}, "12", [], ["甲", 1, 2]):
+            chart["data"] = [malformed]
+            with self.subTest(malformed=malformed), self.assertRaises(ValueError):
+                layout.chart_details(chart)
+
+    def test_labelled_lowercase_examples_require_an_illustration(self):
+        for text in ("例句：other boats sink.", "Example: other boats sink."):
+            spec = booklet()
+            spec["pages"][1]["blocks"].append(dict(type="note", text=text))
+            with self.subTest(text=text), self.assertRaises(ValueError):
+                layout.validate_spec(spec)
+
+    def test_existing_renderer_arguments_and_json_receipt_preserve_a_previous_output_on_error(self):
+        with TemporaryDirectory() as folder:
+            source = Path(folder) / "paper.json"
+            output = Path(folder) / "proof.pdf"
+            spec = dict(booklet(), coverage={"P": ["W1", "S1"]})
+            source.write_text(json.dumps(spec))
+            def fake_canvas(stream):
+                canvas = MagicMock()
+                canvas.save.side_effect = lambda: stream.write(b"synthetic proof")
+                return canvas
+            layout.new_canvas.side_effect = fake_canvas
+            self.enterContext(patch.object(layout, "fonts"))
+            self.enterContext(patch.object(sys, "argv", [layout.__file__, str(source), str(output)]))
+            with redirect_stdout(io.StringIO()) as result:
+                layout.main()
+            self.assertEqual(json.loads(result.getvalue()), {"pages": 2, "answer_pages": {"W1": 2, "S1": 2}})
+            self.assertEqual(output.read_bytes(), b"synthetic proof")
+            spec["coverage"]["P"].append("unknown")
+            source.write_text(json.dumps(spec))
+            output.write_bytes(b"prior proof")
+            with self.assertRaises(ValueError):
+                layout.main()
+            self.assertEqual(output.read_bytes(), b"prior proof")
+            self.assertEqual(set(Path(folder).iterdir()), {source, output})
 
 
 class PaperTests(unittest.TestCase):
@@ -423,7 +591,7 @@ class PaperTests(unittest.TestCase):
                               page("答案", dict(type="written_key", id="W1", text="B" if permission == "answer" else "Q31: B"))]
         self.refresh()
         binding = dict(source_id=self.source["source_id"], source_hash=self.source["source_hash"], record_sha256="r")
-        article = dict(binding=binding, source_version=object_sha256(binding))
+        article = dict(binding=binding, source_version=object_sha256(binding), sections={"Q31": {}})
         self.enterContext(patch.object(workspace, "read_article", return_value=article))
         grant = dict(permission=permission, source_binding=binding, unit=unit, message_id="user-intent")
         section = dict(grant=grant, blocks=[dict(role="answer", actor="source", text="B", grant=object_sha256(grant))])

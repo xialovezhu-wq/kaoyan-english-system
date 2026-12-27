@@ -10,6 +10,7 @@ import argparse
 import json
 from pathlib import Path
 import re
+import sqlite3
 import subprocess
 import sys
 import unicodedata
@@ -19,8 +20,9 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from english_pipeline import article_workspace, cold_storage
 from english_pipeline.answer_safety import contains_answer_signal
+from english_pipeline.current_unit import capture_identity_issue
 from english_pipeline.evening_feedback import collect_day, valid_date
-from english_pipeline.errors import ValidationError
+from english_pipeline.errors import PipelineError, ValidationError
 from english_pipeline.recall_booklet import sentence_text, validate_spec
 from english_pipeline.sentence_evidence import package_root
 from english_pipeline.util import (atomic_write_bytes, atomic_write_json, exclusive_lock, file_sha256,
@@ -61,20 +63,71 @@ def protected(package):
             or package.get("source_kind") in {"question", "option", "explanation"})
 
 
+def current_feedback(day, directory, scope):
+    """Read the publisher's own path only. A foreign page with a valid hash is still foreign."""
+    published = ROOT / "review/personalized"
+    page = published / day / "index.html"
+    try:
+        receipt = load_json(directory / "current.json")
+        valid = (isinstance(receipt, dict) and receipt.get("status") == "READY"
+                 and receipt.get("study_date") == day == scope["study_date"]
+                 and receipt.get("scope_sha256") == scope["scope_sha256"]
+                 and receipt.get("writer_receipts") == scope["receipts"]
+                 and receipt.get("page") == str(page) and page.is_file()
+                 and page.resolve() == published.resolve() / day / "index.html"
+                 and file_sha256(page) == receipt.get("page_sha256"))
+    except (OSError, ValueError):
+        return None
+    return receipt if valid else None
+
+
+def available_for_recall(package):
+    """Inspect current display permission without copying an answer into the plan."""
+    if capture_identity_issue(package):
+        return False
+    unit = package.get("question_id")
+    if unit is None:
+        return (package.get("answer_exposure") == "answer_free"
+                and package.get("source_kind") in ("article", "user_provided"))
+    if not isinstance(unit, str) or not re.fullmatch(r"Q[1-9][0-9]*", unit) or not package.get("source_hash"):
+        return False
+    for field in ("unit_id", "sentence_id"):
+        value = package.get(field)
+        if isinstance(value, str) and (match := re.match(r"(Q[0-9]+)(?:-|$)", value, re.I)):
+            if match[1].upper() != unit:
+                return False
+    key = package.get("source_id")
+    runtime = article_workspace.RUNTIME
+    try:
+        with article_workspace.database(runtime, key) as db:
+            state = article_workspace.head(db)
+            if (not state or state["entity_key"] != key or not isinstance(state["originals"], list)
+                    or unit not in state["originals"]):
+                return False
+            article = article_workspace.verified(ROOT, runtime, state)
+            binding = article["binding"]
+            if (unit not in article["sections"] or binding["source_id"] != key
+                    or binding["source_hash"] != package["source_hash"]):
+                return False
+            section = article_workspace.saved_section(db, state, unit)
+            grant = section.get("grant") or {}
+            if (grant.get("unit") != unit or grant.get("source_binding") != binding
+                    or grant.get("permission") not in ("answer", "review")):
+                return False
+            blocks = article_workspace.public_blocks(section, binding, unit)
+            return any(b["role"] == "answer" and b.get("actor") == "source"
+                       and isinstance(b.get("text"), str) and b["text"].strip() for b in blocks)
+    except (PipelineError, OSError, sqlite3.Error, ValueError, KeyError, TypeError, AttributeError):
+        return False
+
+
 def plan(day, directory, jobs):
     active = next((job for job in jobs if job["phase"] != "completed" or job.get("registration_due")), None)
     if active:
         return {"status": "RESUME_PRINT", "job": active}
     scope = collect_day(ROOT, STATE, day)
-    current = directory / "current.json"
-    if not current.exists():
-        return {"status": "AWAITING_EVENING_FEEDBACK", "study_date": day}
-    receipt = load_json(current)
-    page = ROOT / "review/personalized" / day / "index.html"
-    if (receipt.get("status") != "READY" or receipt.get("scope_sha256") != scope["scope_sha256"]
-            or receipt.get("study_date") != day or receipt.get("writer_receipts") != scope["receipts"]
-            or receipt.get("page") != str(page) or not page.is_file()
-            or file_sha256(page) != receipt.get("page_sha256")):
+    receipt = current_feedback(day, directory, scope)
+    if not receipt:
         return {"status": "AWAITING_EVENING_FEEDBACK", "study_date": day}
     covered = {pid for job in jobs for pid in job["packages"]}
     pending, withheld = [], {}
@@ -84,14 +137,10 @@ def plan(day, directory, jobs):
             continue
         if package.get("withdrawn_episodes"):
             withheld[pid] = "withdrawn"
-            continue
-        if protected(package):
-            try:
-                question_grant(package)
-            except (ValueError, ValidationError, OSError):
-                withheld[pid] = "question_scope_unavailable"
-                continue
-        pending.append(package)
+        elif not available_for_recall(package):
+            withheld[pid] = "question_scope_unavailable"
+        else:
+            pending.append(package)
     status = ("AUTHOR_PAPER" if pending else "NO_PRINTABLE_UNITS" if withheld
               else "PRINTED" if jobs else "NO_COMPLETED_UNITS")
     return {"status": status, "withheld": withheld,

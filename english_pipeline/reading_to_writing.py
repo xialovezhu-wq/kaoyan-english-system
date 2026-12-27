@@ -3,7 +3,6 @@ from __future__ import annotations
 
 from contextlib import closing
 from datetime import datetime
-from itertools import zip_longest
 import json
 from pathlib import Path
 import re
@@ -211,11 +210,57 @@ def reading_targets(repo, state, *, day=None, source=None, kind=None, limit=None
         return {**base, "status": "memory_changed"}
     def rank(row):
         count = row["frequency"] or {"papers": 0, "hits": 0}
-        return (-count["papers"], -count["hits"], row["key"], row["episode_id"])
-    groups = [sorted((r for r in found if r["kind"] == k), key=rank) for k in KINDS]
-    ordered = [row for group in zip_longest(*groups) for row in group if row is not None]
+        return (-count["hits"], -count["papers"], row["key"], row["episode_id"])
+    ordered = sorted(found, key=rank)
     return {**base, "status": "partial" if incomplete else "ready", "reviewed": reviewed,
             "available": len(ordered), "targets": ordered[:limit]}
+
+
+def _check_published_targets(state, receipt, completed, targets):
+    """Compare the native reader to the writer's published objects, even when discovery found nothing."""
+    from .memory_query import _published_generation
+    from .personal_summary import _read_record
+    from .util import object_sha256
+
+    life = read_lifecycle(state)
+    rid = receipt.get("receipt_id")
+    closed = life.get("pending_receipts", {}).get(rid)
+    if not closed:  # Older receipts did not publish writing-reuse observations.
+        return
+    if (closed.get("status") != "ready" or closed["binding"]["receipt_content_sha256"] != object_sha256(receipt)
+            or not closed.get("publications")):
+        raise ValidationError("reading practice requires the completed writer's summary publication")
+    hashes = {}
+    for pub in closed["publications"]:
+        if not re.fullmatch(r"EN-MEMORY-[A-F0-9]{24}", pub):
+            raise ValidationError("invalid reading practice publication identity")
+        published = _published_generation(state.resolve(), pub, datetime.now(LOCAL_ZONE))
+        writer_hash = closed["binding"].get("writer_receipt_sha256")
+        if published.get("receipt_id") != rid or writer_hash and published.get("writer_receipt_sha256") != writer_hash:
+            raise ValidationError("reading practice publication differs from its writer")
+        hashes.update(published["summary_hashes"])
+    fields = ("key", "episode_id", "package_id", "source_id", "unit_id", "form", "sense", "basis", "grammar_id")
+    returned = {tuple(row.get(name) for name in fields) for row in targets}
+    withdrawn = set(life.get("invalidated_episode_ids", []))
+    for key, digest in hashes.items():
+        if key.partition(":")[0] not in KINDS:
+            continue
+        record = _read_record(state / "personal-summary", {"key": key, "sha256": digest})
+        if record["visibility"] != "answer_free":
+            continue
+        for ep in record["episodes"]:
+            target = ep.get("writing_reuse")
+            if not target or ep["episode_id"] in withdrawn:
+                continue
+            index = target["evidence_index"]
+            if type(index) is not int or not 0 <= index < len(ep["evidence"]):
+                raise ValidationError("reading practice evidence index changed")
+            ref = ep["evidence"][index]
+            pid = ref.get("package_id") or Path(ref["path"]).parent.name
+            expected = (key, ep["episode_id"], pid, ep["source_id"], ep["unit_id"],
+                        target["form"], target["sense"], target["basis"], target.get("grammar_id"))
+            if pid in completed and expected not in returned:
+                raise ValidationError("a published reading practice observation is missing or differs from its source")
 
 
 def batch_readback(repo, state, receipt):
@@ -226,14 +271,11 @@ def batch_readback(repo, state, receipt):
     if len(days) != 1:
         return None
     pool = reading_targets(repo, state, day=days.pop(), package_ids=completed)
+    _check_published_targets(state, receipt, completed, pool["targets"])
     if pool.get("reviewed") or pool["status"] != "ready":
         return {k: v for k, v in pool.items() if k != "targets"} | {
             "targets_sha256": object_sha256(pool["targets"])}
     return None
-
-
-def _prompt_text(text):
-    return re.sub(r"[\W_]+", " ", unicodedata.normalize("NFKC", text).casefold()).strip()
 
 
 def bind_variant(repo, variant, focus):
@@ -251,12 +293,9 @@ def bind_variant(repo, variant, focus):
         raise ValidationError("备课词组应为列表")
     prompt = variant.get("prompt_zh")
     if (not isinstance(prompt, str) or not 0 < len(prompt.strip()) <= 1000
-            or not re.search(r"[\u3400-\u9fff]", prompt) or contains_answer_signal(prompt)):
+            or not re.search(r"[\u3400-\u9fff]", prompt) or contains_answer_signal(prompt)
+            or any(unicodedata.name(c, "").startswith("LATIN ") for c in unicodedata.normalize("NFKC", prompt))):
         raise ValidationError("the learner-facing sentence prompt must be in Chinese")
-    if isinstance(reference, str):
-        answer = _prompt_text(reference)
-        if answer and re.search(r"(?<![a-z0-9])" + re.escape(answer) + r"(?![a-z0-9])", _prompt_text(prompt)):
-            raise ValidationError("the learner-facing prompt discloses the private English reference")
     if set(variant) == {"episode_id", "key", "prompt_zh"}:
         requested = [{k: variant[k] for k in ("key", "episode_id")}]
     elif set(variant) == {"targets", "prompt_zh"}:

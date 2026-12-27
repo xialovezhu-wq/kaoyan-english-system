@@ -10,19 +10,34 @@ from .review_status import exact_item_occurrences
 from .util import normalize_item
 
 
-class Reference(TypedDict):
+class _LearnerReference(TypedDict):
     item: str
     package_id: str
     message: int
     quote: str
 
 
-class Choice(TypedDict):
+class SupportCitation(TypedDict):
+    """The ready record key and one complete binding from its vocabulary candidate."""
+    support_key: str
+    evidence_ref: dict[str, str]
+
+
+class Reference(_LearnerReference, total=False):
+    support: SupportCitation
+
+
+class _RankChoice(TypedDict):
     priority: Literal["A", "B", "C", "exclude", "needs_context", "duplicate"]
     occurrence: int | None
     meaning: str
     bank_id: str | None
     review_note: str
+
+
+class Choice(_RankChoice, total=False):
+    # The handoff rechecks a proposal only after all ranking and exclusion decisions pass.
+    example: dict
 
 
 class Submission(TypedDict):
@@ -62,9 +77,11 @@ def rank(observations: dict[str, Observation], choices: dict[str, Choice], forma
     groups, omitted, duplicates, used = {}, {}, {}, set()
     for key, obs in observations.items():
         choice = choices[key]
-        if not isinstance(choice, dict) or choice.keys() != Choice.__annotations__.keys():
+        if not isinstance(choice, dict) or not Choice.__required_keys__ <= choice.keys() <= Choice.__annotations__.keys():
             raise ValidationError("invalid vocabulary choice fields")
         priority, index, bank_id = choice["priority"], choice["occurrence"], choice["bank_id"]
+        if "example" in choice and (priority not in ("A", "B") or not isinstance(choice["example"], dict)):
+            raise ValidationError("only selected A/B vocabulary can carry a generated example proposal")
         meaning, note = choice["meaning"], choice["review_note"]
         if not isinstance(meaning, str) or not isinstance(note, str):
             raise ValidationError("vocabulary meaning and review note must be text")

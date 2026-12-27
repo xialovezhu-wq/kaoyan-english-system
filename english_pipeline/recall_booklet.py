@@ -17,6 +17,19 @@ EXAMPLE = re.compile(
 )
 
 
+LABELLED_EXAMPLE = re.compile(r"(?:例句|example)\s*[:：]\s*[a-z][a-z'’-]*(?:\s+[a-z0-9'’%/-]+)+[.?!]", re.I)
+DIRECTION = re.compile(
+    r"(?i)^(?:write|rewrite|fill|choose|complete|use|translate|answer|read|explain|compare|describe|"
+    r"identify|match|check|underline|circle|summari[sz]e|give|list|what|which|where|when|who|how|why)\b"
+)
+PROMPT_KEYS = {"question": "written_key", "term_quiz": "term_key", "sentence_quiz": "diagrams"}
+BLOCK_TYPES = set(PROMPT_KEYS) | set(PROMPT_KEYS.values()) | {"tree", "chart", "figure", "table", "label", "note"}
+ANSWER_LABEL = re.compile(
+    r"(?i)(?:^|[\s，。；,;：:])(?:Q[0-9]+\s*[:：=]|(?:the\s+)?(?:correct\s+)?answer\s*(?:is|[:：=])"
+    r"|(?:正确|标准)?答案\s*(?:是|为|[:：=]))\s*(?:选项\s*)?[A-DＡ-Ｄ](?![A-Za-z0-9Ａ-Ｚａ-ｚ０-９_]|\s*(?:[?？]|吗|么|还是))"
+)
+
+
 def required(value, description):
     if not isinstance(value, str) or not value.strip():
         raise ValueError("缺少" + description)
@@ -28,7 +41,9 @@ def sentence_text(ident, sentence, glossary):
     for field in ("name", "zh", "relation", "why"):
         required(sentence.get(field), ident + " " + field)
     chunks = []
-    for row in sentence.get("rows", []):
+    if not isinstance(sentence.get("rows"), list) or not isinstance(glossary, dict):
+        raise ValueError(ident + " 句图缺少词块或词义表")
+    for row in sentence["rows"]:
         if not isinstance(row, list) or not row:
             raise ValueError(ident + " 句图缺少词块")
         for node in row:
@@ -46,7 +61,7 @@ def sentence_text(ident, sentence, glossary):
     if not full or full != sentence.get("en", full):
         raise ValueError(ident + " 词块未覆盖完整句")
     edges = sentence.get("edges", [])
-    if not isinstance(edges, list) or ((len(chunks) > 1 or len(WORDS.findall(full)) > 1) and not edges):
+    if not isinstance(edges, list) or (len(chunks) > 1 and not edges):
         raise ValueError(ident + " 缺少关系箭头")
     for edge in edges:
         if (not isinstance(edge, list) or len(edge) != 2 or edge[0] == edge[1]
@@ -62,15 +77,28 @@ def chart_details(block):
     if shape not in ("bar", "bars", "grouped", "pie") or not isinstance(data, list) or not data:
         raise ValueError("缺少图表类型或数据")
     required(block.get("title"), "图表标题")
-    unit = required(block.get("unit"), "图表单位")
-    percentage = any(marker in unit.casefold() for marker in ("%", "％", "百分", "percent"))
+    # Older booklets could spell out the unit in the basis alone. Never
+    # infer percentages from a total of 100 or from a chart's shape.
+    unit = block.get("unit")
+    basis = block.get("basis")
+    if "unit" not in block and isinstance(basis, str):
+        explicit = re.search(r"(?:单位|\bunits?)\s*[:：]\s*([^，,；;。\n]+)", basis, re.I)
+        if explicit:
+            unit = explicit[1]
+        elif re.search(r"[（(]\s*[%％]\s*[）)]|百分比|\bpercent(?:age)?s?\b(?!\s+points?)", basis, re.I):
+            unit = "%"
+    unit = required(unit, "图表单位")
+    percentage = "%" in unit or "％" in unit or unit.casefold() in {"百分比", "百分数", "percent", "percentage", "per cent"}
     names, values = [], []
     labels = block.get("labels")
     if not pie and (not isinstance(labels, list) or not labels
                     or any(type(v) not in (str, int) or not str(v).strip() for v in labels)
-                    or len(set(map(str, labels))) != len(labels)):
+                    or len({str(v).strip() for v in labels}) != len(labels)):
         raise ValueError("柱状图缺少横轴标签")
-    for name, row in data:
+    for entry in data:
+        if not isinstance(entry, list) or len(entry) != 2:
+            raise ValueError("每组图表数据须有类别名称和数值")
+        name, row = entry
         names.append(required(name, "类别名称"))
         if pie:
             values.append(row)
@@ -78,7 +106,7 @@ def chart_details(block):
             values.extend(row)
         else:
             raise ValueError("标签与数据数目不符")
-    if len(set(names)) != len(names) or any(type(v) not in (float, int) or not math.isfinite(v)
+    if len(set(names)) != len(names) or any(type(v) not in (float, int) or (type(v) is float and not math.isfinite(v))
                                             or v < 0 or (percentage and v > 100) for v in values):
         raise ValueError("图表名称重复或数值无效")
     if pie and (not percentage or not math.isclose(sum(values), 100, abs_tol=.05)):
@@ -86,15 +114,18 @@ def chart_details(block):
     def describe(basis):
         if not isinstance(basis, dict):
             return required(basis, "图表口径")
-        if set(basis) != set(names) or (pie and len(set(basis.values())) != 1):
-            raise ValueError("必须逐系列说明基数，饼图只用一个分母")
-        return "；".join(name + "：" + required(basis[name], "系列基数") for name in names)
+        if set(basis) != set(names):
+            raise ValueError("必须逐系列说明基数")
+        bases = {name: required(basis[name], "系列基数") for name in names}
+        if pie and len(set(bases.values())) != 1:
+            raise ValueError("饼图只用一个分母")
+        return "；".join(name + "：" + bases[name] for name in names)
 
     denominator = block.get("denominator", block.get("basis"))
     caption = "单位：" + unit + "　" + ("分母：" if percentage else "口径：") + describe(denominator)
     if "basis" in block and block["basis"] != denominator:
         caption += "　口径：" + describe(block["basis"])
-    limits = block.get("constraints")
+    limits = block.get("constraints", [])
     if isinstance(limits, str):
         limits = [limits]
     if not isinstance(limits, list):
@@ -104,88 +135,172 @@ def chart_details(block):
     return caption, ("%" if percentage else ""), (100 if percentage else max(values) or 1)
 
 
+def _check_pairs(prompts, keys, spec):
+    """A supplementary diagram may stand alone, but never substitute for another kind of key."""
+    if not prompts or any(keys.get(ident) != expected for ident, expected in prompts.items()):
+        raise ValueError("必须有手写题和逐号、逐类型对应的答案")
+    if any(kind != "diagrams" and ident not in prompts for ident, kind in keys.items()):
+        raise ValueError("题解没有对应的手写题")
+    if "coverage" not in spec:  # In-memory layout drafts need not be assigned to packages yet.
+        return
+    coverage = spec["coverage"]
+    if not isinstance(coverage, dict) or not coverage:
+        raise ValueError("正式单元与题号须逐项对应")
+    covered = set()
+    for pid, ids in coverage.items():
+        required(pid, "正式单元编号")
+        if (not isinstance(ids, list) or not ids or any(not isinstance(i, str) or i not in keys for i in ids)
+                or not prompts.keys() & set(ids)):
+            raise ValueError("正式单元没有对应的纸上题解和手写题 " + pid)
+        covered.update(ids)
+    if prompts.keys() - covered:
+        raise ValueError("手写题没有对应的正式单元")
+
+
+def _check_visible_answers(front, answers):
+    """Check complete keys in their own prompts and in shared pre-answer text."""
+    common = front.get(None, set())
+    visible = set().union(*front.values())
+    visible.update(ident.casefold().replace("-", " ").replace("_", " ") for ident in answers)
+    for ident, raw in answers.items():
+        answer = " ".join(raw.split()).casefold()
+        own = front.get(ident, set())
+        if answer in own:
+            raise ValueError("手写区不能预先给出答案")
+        # A single shared word, number or option label may be a legitimate hint.
+        # For longer keys, allow surrounding punctuation but not a partial word.
+        if len(WORDS.findall(answer)) < 2:
+            continue
+        phrase = re.escape(answer.rstrip(".?!。！？"))
+        pattern = re.compile(r"(?<![a-z0-9_-])(?<![a-z0-9]['’])" + phrase + r"(?![a-z0-9_-]|['’][a-z0-9])")
+        if answer in visible or any(pattern.search(text) for text in own | common):
+            raise ValueError("手写区不能预先给出答案")
+
+
 def validate_spec(spec):
-    """Validate the content printed on this paper, excluding unused author notes."""
-    body, diagrams = [], set()
-    prompts, keys, supporting = set(), set(), set()
+    """Check visible content only. Source evidence and publication permissions belong to the caller."""
+    if not isinstance(spec, dict) or not isinstance(spec.get("pages"), list):
+        raise ValueError("缺少纸页")
+    body, diagrams, front, answers = [], set(), {}, {}
+    prompts, keys = {}, {}
 
-    def collect(value):
+    def collect(value, *, before_answers=False, instruction=False, prompt=None):
         if isinstance(value, str):
-            body.append(" ".join(value.split()))
-        elif isinstance(value, list):
-            for item in value:
-                collect(item)
-        elif isinstance(value, dict):
-            for item in value.values():
-                collect(item)
+            text = " ".join(value.split())
+            body.append((text, instruction))
+            if before_answers:
+                if ANSWER_LABEL.search(text):
+                    raise ValueError("手写区不能预先给出答案")
+                front.setdefault(prompt, set()).add(text.casefold())
+        elif isinstance(value, (list, dict)):
+            for item in value if isinstance(value, list) else value.values():
+                collect(item, before_answers=before_answers, instruction=instruction, prompt=prompt)
 
-    collect(spec.get("title"))
-    collect(spec.get("series"))
+    def lookup(group, ident):
+        records = spec.get(group)
+        if not isinstance(records, dict) or not isinstance(records.get(ident), dict):
+            raise ValueError("未找到题号对应的内容 " + ident)
+        return records[ident]
+
+    collect(spec.get("title"), before_answers=True)
+    collect(spec.get("series"), before_answers=True)
     for page in spec["pages"]:
-        collect(page.get("title"))
-        collect(page.get("note"))
-        for block in page["blocks"]:
-            kind = block["type"]
-            for field in ("text", "guide", "branches", "rows", "usage", "variants", "difference", "root"):
-                collect(block.get(field))
+        if not isinstance(page, dict) or not isinstance(page.get("blocks"), list):
+            raise ValueError("纸页缺少内容")
+        blocks = page["blocks"]
+        # A cover can have no questions. The first answer page may start
+        # with a heading or a note before its first numbered key.
+        kinds = [b.get("type") for b in blocks if isinstance(b, dict)]
+        exercise_page = not keys and (any(k in tuple(PROMPT_KEYS) for k in kinds)
+                                      or not any(k in PROMPT_KEYS.values() for k in kinds))
+        for field in ("part", "title", "note"):
+            collect(page.get(field), before_answers=exercise_page, instruction=True)
+        for block in blocks:
+            kind = block.get("type") if isinstance(block, dict) else None
+            if not isinstance(kind, str) or kind not in BLOCK_TYPES:
+                raise ValueError("未知纸页内容 " + str(kind))
+            if kind in PROMPT_KEYS and keys:
+                raise ValueError("全部手写题须排在答案之前")
+            if kind in ("note", "label", "question", "written_key"):
+                required(block.get("text"), "题目或详解")
+                if kind != "question":
+                    collect(block["text"], before_answers=exercise_page and kind != "written_key",
+                            instruction=kind in ("note", "label"))
+            if kind == "written_key":
+                for field in ("usage", "variants", "difference"):
+                    if field in block:
+                        values = block[field] if isinstance(block[field], list) else [block[field]]
+                        if not values:
+                            raise ValueError("详解内容不能为空")
+                        for value in values:
+                            collect(required(value, "详解内容"))
             if kind == "chart":
                 chart_details(block)
-                for field in ("title", "basis", "denominator", "constraints", "data", "labels"):
-                    collect(block.get(field))
-            if kind in ("question", "written_key"):
-                required(block.get("id"), "题号")
-                required(block.get("text"), "题目或详解")
-            if kind in ("question", "term_quiz", "sentence_quiz", "written_key", "term_key", "diagrams"):
-                ids = [block["id"]] if kind in ("question", "written_key") else block.get("ids")
-                if not isinstance(ids, list) or not ids:
-                    raise ValueError("题组缺少编号")
-                found = prompts if kind in ("question", "term_quiz", "sentence_quiz") else keys
-                for ident in ids:
-                    if not re.fullmatch(r"[\w.-]+", required(ident, "题号")) or ident != ident.strip():
-                        raise ValueError("题号不能含正文或答案")
-                    if ident in found:
-                        raise ValueError("重复的题目或答案编号")
-                    found.add(ident)
-                if kind == "diagrams":
-                    supporting.update(ids)
-            if kind in ("term_quiz", "term_key", "sentence_quiz", "diagrams"):
+                for field in ("title", "unit", "basis", "denominator", "constraints", "data", "labels"):
+                    collect(block.get(field), before_answers=exercise_page, instruction=field == "constraints")
+            if kind in ("tree", "table"):
+                for field in (("root", "branches") if kind == "tree" else ("rows",)):
+                    collect(block.get(field), before_answers=exercise_page)
+            if kind not in PROMPT_KEYS and kind not in PROMPT_KEYS.values():
+                continue
+            ids = [block.get("id")] if kind in ("question", "written_key") else block.get("ids")
+            if not isinstance(ids, list) or not ids:
+                raise ValueError("题组缺少编号")
+            found = prompts if kind in PROMPT_KEYS else keys
+            if kind in ("term_quiz", "term_key"):
                 columns = block.get("columns", 2)
-                if kind.startswith("term_") and (type(columns) is not int or columns < 1
-                                                 or (WIDTH-19*(columns-1))/columns <= 30):
+                if type(columns) is not int or columns < 1 or 49 * columns >= WIDTH + 19:
                     raise ValueError("词组栏数没有可用的书写空间")
-                for ident in block["ids"]:
+            for ident in ids:
+                if (not re.fullmatch(r"[\w.-]+", required(ident, "题号")) or ident != ident.strip()
+                        or ANSWER_LABEL.search(ident)):
+                    raise ValueError("题号不能含正文或答案")
+                if ident in found:
+                    raise ValueError("重复的题目或答案编号")
+                found[ident] = PROMPT_KEYS.get(kind, kind)
+                if kind in ("question", "sentence_quiz"):
                     if kind == "sentence_quiz":
-                        collect(spec["sentences"][ident].get("cue"))
-                    if kind == "diagrams":
-                        sentence = spec["sentences"][ident]
-                        full = sentence_text(ident, sentence, spec["glossary"])
-                        diagrams.add(" ".join(full.split()))
-                        for field in ("name", "why", "relation", "focus", "zh"):
-                            collect(sentence.get(field))
-                        for row in sentence["rows"]:
-                            for node in row:
-                                collect(node[1:3])
-                                local = node[3] if len(node) == 4 else {}
-                                for word in WORDS.findall(node[0].lower()):
-                                    collect(local.get(word, spec["glossary"].get(word)))
-                    if kind in ("term_quiz", "term_key"):
-                        for field in (("zh", "en", "help") if kind == "term_key" else ("zh",)):
-                            collect(required(spec["terms"][ident].get(field), ident + " " + field))
-            counts = []
-            if kind == "question":
-                counts = [block.get("lines")]
-            if kind == "sentence_quiz":
-                counts = [spec["sentences"][ident].get("lines", 2) for ident in block["ids"]]
-            if any(type(n) is not int or n < 1 for n in counts):
-                raise ValueError("每道手写题至少保留一行")
-    if not prompts or prompts - keys or keys - prompts - supporting:
-        raise ValueError("必须有手写题和逐号对应的答案，补充句图可随详解另列")
-    if any(not prompts.intersection(ids) for ids in spec.get("coverage", {}).values()):
-        raise ValueError("正式单元没有对应的手写题")
-    for text in body:
+                        sentence = lookup("sentences", ident)
+                        collect(sentence.get("zh"), before_answers=True, prompt=ident)
+                        collect(sentence.get("cue"), before_answers=True, instruction=True, prompt=ident)
+                        count = sentence.get("lines", 2)
+                    else:
+                        collect(block["text"], before_answers=True, instruction=True, prompt=ident)
+                        collect(block.get("guide"), before_answers=True, instruction=True, prompt=ident)
+                        count = block.get("lines")
+                    if type(count) is not int or count < 1:
+                        raise ValueError("每道手写题至少保留一行")
+                elif kind == "written_key":
+                    answers[ident] = block["text"]
+                elif kind == "diagrams":
+                    sentence = lookup("sentences", ident)
+                    glossary = spec.get("glossary")
+                    full = sentence_text(ident, sentence, glossary)
+                    diagrams.add(" ".join(full.split()))
+                    if ident in prompts:
+                        answers[ident] = full
+                    for field in ("name", "why", "relation", "focus", "zh"):
+                        collect(sentence.get(field))
+                    for row in sentence["rows"]:
+                        for node in row:
+                            collect(node[1:3])
+                            local = node[3] if len(node) == 4 else {}
+                            for word in WORDS.findall(node[0].lower()):
+                                collect(local.get(word, glossary.get(word)))
+                elif kind in ("term_quiz", "term_key"):
+                    term = lookup("terms", ident)
+                    for field in (("zh", "en", "help") if kind == "term_key" else ("zh",)):
+                        collect(required(term.get(field), ident + " " + field), before_answers=kind == "term_quiz",
+                                prompt=ident)
+                    if kind == "term_key":
+                        answers[ident] = term["en"]
+    _check_pairs(prompts, keys, spec)
+    _check_visible_answers(front, answers)
+    for text, instruction in body:
         for full in diagrams:
             text = text.replace(full, " ")
-        if EXAMPLE.search(text):
+        if LABELLED_EXAMPLE.search(text) or any(
+                not (instruction and DIRECTION.match(match[0])) for match in EXAMPLE.finditer(text)):
             raise ValueError("正文英文例句没有对应的纸上句图")
 
 
@@ -238,6 +353,7 @@ def bits(node, glossary):
 
 class Book:
     def __init__(self, spec, stream, answers, total=0):
+        validate_spec(spec)
         self.s, self.answers, self.total = spec, answers, total
         self.c = new_canvas(stream)
         self.c.setTitle(spec["title"])
@@ -529,7 +645,6 @@ class Book:
         self.y+=13
 
     def render(self):
-        validate_spec(self.s)
         for page in self.s["pages"]:
             if page.get("flow") and self.page and BOTTOM-self.y>245 and self.section["part"]==page["part"]:
                 self.section=page
@@ -578,16 +693,18 @@ class Book:
                 elif kind=="diagrams":
                     for ident in b["ids"]: self.diagram(ident)
                 else: raise ValueError("未知纸页内容 "+kind)
-        self.c.save()
         missing=self.asked.keys()-self.keys.keys()
         if missing: raise ValueError(f"有题无答案：{sorted(missing)}")
         if not self.asked or not self.keys or max(self.asked.values()) >= min(self.keys.values()):
             raise ValueError("答案必须在全部手写练习之后另页排版")
+        self.c.save()
         return self.page,self.keys
 
 
 def main():
     spec=json.loads(Path(sys.argv[1]).read_text())
+    if not isinstance(spec, dict) or not spec.get("coverage"):
+        raise ValueError("正式单元与题号须逐项对应")
     fonts()
     total,answers=Book(spec,io.BytesIO(),{}).render()
     for pid,ids in spec["coverage"].items():

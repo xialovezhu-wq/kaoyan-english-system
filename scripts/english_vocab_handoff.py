@@ -19,7 +19,10 @@ def main(argv: list[str] | None = None) -> int:
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--source-id")
     mode.add_argument("--rank-handoff", type=Path, metavar="HANDOFF")
-    parser.add_argument("--submission", type=Path, help="JSON with handoff_id, observations and choices.")
+    parser.add_argument("--submission", type=Path, help=(
+        "JSON with handoff_id, observations and choices. A/B choices may include an example proposal "
+        "with the selector references, pos, translation, structure_breakdown and naturalness_check. "
+        "Each proposed example is rechecked against its frozen learner message. See example_checks for gaps."))
     parser.add_argument("--repo-root", type=Path, default=REPO)
     parser.add_argument("--state-dir", type=Path)
     parser.add_argument("--output-dir", type=Path)
