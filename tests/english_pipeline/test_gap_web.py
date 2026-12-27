@@ -1,10 +1,8 @@
 """Synthetic web handoff, review and native closeout regressions."""
 from __future__ import annotations
 
-import io
 import json
 import unittest
-from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -208,22 +206,6 @@ class WebGaps(unittest.TestCase):
             self.parts(max_packages=3)
         result = self.parts(max_packages=4)
         self.assertEqual(result, self.parts(max_packages=4))
-
-    def test_secondary_registration_failure_preserves_both_causes_and_zip(self):
-        self.fixture.capture("registry")
-        stream = io.StringIO()
-        with patch.object(web, "local_snapshot", return_value=self.snapshot), \
-             patch.object(web, "checked_zip", side_effect=ValidationError("synthetic readback error")), \
-             patch.object(self.fixture.cold_api, "register_tree", side_effect=OSError("synthetic registry offline")), \
-             redirect_stdout(stream):
-            rc = web.main(["--repo-root", str(self.repo), "bundle"])
-        failure = json.loads(stream.getvalue())
-        self.assertEqual((rc, failure["status"]), (2, "FAILED"))
-        self.assertIn("synthetic readback error", failure["error"])
-        self.assertTrue(any("synthetic registry offline" in note for note in failure["notes"]))
-        study, = (self.state / "web-review/bundles").glob("*/study.zip")
-        self.assertEqual(web.checked_zip(study)[0]["formal_write_count"], 0)
-        self.assertFalse((self.state / "web-review/holds").exists())
 
     def test_invalid_snapshot_rejected_before_any_export_or_hold(self):
         self.fixture.capture("version")

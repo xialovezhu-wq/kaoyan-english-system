@@ -790,6 +790,11 @@ def build(input_zip, advice_path, output=None, conversation=None, personal_summa
         inputs = (input_zip, advice_path, conversation, personal_summaries, vocab_draft)
         if target.exists() and any(target.samefile(p) for p in inputs if p is not None):
             raise ValueError("output ZIP must not overwrite an input file")
+    else:
+        can_read = getattr(output, "readable", lambda: hasattr(output, "read"))()
+        can_seek = getattr(output, "seekable", lambda: hasattr(output, "seek") and hasattr(output, "tell"))()
+        if not can_seek or (not can_read and not isinstance(getattr(output, "name", None), (str, PathLike))):
+            raise ValueError("output ZIP stream must support readback")
     with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED) as archive:
         stream = archive.fp
         for name, data in sorted(files.items()):
@@ -797,10 +802,21 @@ def build(input_zip, advice_path, output=None, conversation=None, personal_summa
             info.compress_type = zipfile.ZIP_DEFLATED
             info.external_attr = 0o100644 << 16
             archive.writestr(info, data)
-    # A path-backed ZIP is closed here. A caller-owned stream stays open.
+    # ZipFile closes path-backed outputs but leaves caller-owned streams open.
+    # Reopen the completed archive only after its central directory is written.
     try:
-        saved_manifest, saved = read_archive(output if stream.closed else stream)
-    except (OSError, zipfile.BadZipFile) as exc:
+        if getattr(stream, "closed", False):
+            saved_manifest, saved = read_archive(output)
+        elif isinstance(getattr(stream, "name", None), (str, PathLike)) and not getattr(
+                stream, "readable", lambda: hasattr(stream, "read"))():
+            saved_manifest, saved = read_archive(stream.name)
+        else:
+            position = stream.tell()
+            try:
+                saved_manifest, saved = read_archive(stream)
+            finally:
+                stream.seek(position)
+    except (OSError, EOFError, zipfile.BadZipFile) as exc:
         raise ValueError("could not reopen completed return ZIP") from exc
     if saved_manifest != manifest or saved != files:
         raise ValueError("completed return ZIP differs from validated manifest or deliverables")
